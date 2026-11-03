@@ -1,0 +1,21 @@
+{
+  "logic": "QF_LIA",
+  "claims": [
+    {
+      "claim_id": "patch_parent_matches_base",
+      "formula": "(let ((base_version 7) (patch_parent_version 7)) (= patch_parent_version base_version))"
+    },
+    {
+      "claim_id": "patch_result_advances_version",
+      "formula": "(let ((base_version 7) (result_version 8)) (= result_version (+ base_version 1)))"
+    },
+    {
+      "claim_id": "patch_size_bounded",
+      "formula": "(let ((changed_nodes 9) (maximum_changed_nodes 8)) (<= changed_nodes maximum_changed_nodes))"
+    }
+  ],
+  "expected_status": "unsat",
+  "expected_core": [
+    "patch_size_bounded"
+  ]
+}

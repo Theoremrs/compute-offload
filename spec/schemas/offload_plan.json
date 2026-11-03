@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://travisgilbert.dev/compute-offload/schemas/offload_plan.json",
+  "title": "offload_plan",
+  "type": "object",
+  "required": [
+    "graph_version",
+    "steps",
+    "rewrites",
+    "totals"
+  ],
+  "properties": {
+    "graph_version": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "steps": {
+      "type": "array"
+    },
+    "rewrites": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "axis",
+          "description",
+          "operation_ids"
+        ],
+        "properties": {
+          "axis": {
+            "enum": [
+              "symbolic_offload",
+              "predicate_pushdown",
+              "operator_fusion",
+              "model_cascade",
+              "computation_reuse",
+              "verification_offload",
+              "online_replan"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "operation_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "totals": {
+      "type": "object"
+    }
+  },
+  "additionalProperties": true
+}

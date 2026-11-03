@@ -1,0 +1,21 @@
+{
+  "logic": "QF_LIA",
+  "claims": [
+    {
+      "claim_id": "grant_is_tenant_bound",
+      "formula": "(let ((grant_tenant 101) (export_tenant 101)) (= grant_tenant export_tenant))"
+    },
+    {
+      "claim_id": "export_scope_within_grant",
+      "formula": "(let ((granted_scope 3) (exported_scope 4)) (<= exported_scope granted_scope))"
+    },
+    {
+      "claim_id": "export_row_count_non_negative",
+      "formula": "(let ((exported_rows 24)) (>= exported_rows 0))"
+    }
+  ],
+  "expected_status": "unsat",
+  "expected_core": [
+    "export_scope_within_grant"
+  ]
+}

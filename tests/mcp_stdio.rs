@@ -1,0 +1,367 @@
+//! Scripted stdio session against the real offload-mcp binary (D7 acceptance,
+//! extended for the W2 compact route and the W4 ledger tap).
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::time::Duration;
+
+use serde_json::Value;
+use wait_timeout::ChildExt;
+
+const MCP_CHILD_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn wait_with_output_bounded(mut child: Child) -> Output {
+    match child
+        .wait_timeout(MCP_CHILD_TIMEOUT)
+        .expect("wait for offload-mcp")
+    {
+        Some(_) => child
+            .wait_with_output()
+            .expect("collect offload-mcp output"),
+        None => {
+            let _ = child.kill();
+            let output = child
+                .wait_with_output()
+                .expect("reap timed-out offload-mcp");
+            panic!(
+                "offload-mcp did not exit within {:?}; stdout: {}",
+                MCP_CHILD_TIMEOUT,
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+}
+
+fn wait_bounded(child: &mut Child) -> ExitStatus {
+    match child
+        .wait_timeout(MCP_CHILD_TIMEOUT)
+        .expect("wait for offload-mcp")
+    {
+        Some(status) => status,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("offload-mcp did not exit within {MCP_CHILD_TIMEOUT:?}");
+        }
+    }
+}
+
+#[test]
+fn stdio_session_covers_all_tools() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_offload-mcp"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn offload-mcp");
+
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"plan","arguments":{"operations":[{"operation_id":"r","kind":"graph_page_rank","estimated_rows":3}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"decompose_and_plan","arguments":{"emission":{"operations":[{"operation_id":"filter","kind":"predicate_filter"},{"operation_id":"write","kind":"neural_synthesis","input_key":{"rows":{"$from":"filter","path":"/kept"}}}]}}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"execute_plan","arguments":{"operations":[{"operation_id":"filter","kind":"predicate_filter","input_key":{"rows":[["a","b",2],["b","c",3],["x","y",0]],"predicate":{"op":">","value":1,"field":"/2"}}},{"operation_id":"d","kind":"datalog_derivation","input_key":{"edges":{"$from":"filter","path":"/kept"}}}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ledger_totals","arguments":{"operations":[{"operation_id":"r","kind":"graph_page_rank","estimated_rows":3}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"route_operation","arguments":{"operations":[{"operation_id":"reach","kind":"datalog_derivation","input_key":{"edges":[["a","b"],["b","c"]]}}],"caller_surface":"stdio"}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"route_ledger","arguments":{}}}"#,
+    ];
+
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        for line in session {
+            writeln!(stdin, "{line}").expect("write line");
+        }
+        // Drop stdin to signal EOF so the server loop ends.
+    }
+
+    let output = wait_with_output_bounded(child);
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let responses: Vec<Value> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("valid json response"))
+        .collect();
+
+    // Eight requests carried an id; the notification produced no response.
+    assert_eq!(responses.len(), 8, "one response per id-bearing request");
+
+    assert_eq!(
+        responses[0]["result"]["serverInfo"]["name"],
+        "compute-offload"
+    );
+
+    let tool_names: Vec<&str> = responses[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tool_names,
+        [
+            "plan",
+            "decompose_and_plan",
+            "execute_plan",
+            "resume_plan",
+            "ledger_totals",
+            "route_operation",
+            "route_ledger"
+        ]
+    );
+
+    // plan
+    assert!(responses[2]["result"]["structuredContent"]["steps"].is_array());
+    // decompose_and_plan
+    assert!(responses[3]["result"]["structuredContent"]["plan"].is_object());
+    let steps = responses[3]["result"]["structuredContent"]["plan"]["steps"]
+        .as_array()
+        .unwrap();
+    let write = steps
+        .iter()
+        .find(|step| step["operation"]["operation_id"] == "write")
+        .unwrap();
+    assert_eq!(
+        write["operation"]["dependencies"],
+        serde_json::json!(["filter"])
+    );
+    // execute_plan
+    assert_eq!(responses[4]["result"]["isError"], false);
+    let receipts = responses[4]["result"]["structuredContent"]["receipts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0]["operation_id"], "filter");
+    assert_eq!(receipts[1]["operation_id"], "d");
+    assert_eq!(
+        responses[4]["result"]["structuredContent"]["resolved_inputs"]["d"]["edges"],
+        serde_json::json!([["a", "b", 2], ["b", "c", 3]])
+    );
+    assert!(receipts[1]["output"]["closure"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(["a", "c"])));
+    // ledger_totals
+    assert!(responses[5]["result"]["structuredContent"]["tokens_saved"].is_number());
+
+    // route_operation: compact facts + receipt digest + residual instruction (W2).
+    let route = &responses[6]["result"]["structuredContent"];
+    assert_eq!(responses[6]["result"]["isError"], false);
+    assert!(route["facts"].as_str().unwrap().contains("a,c"));
+    assert!(route["receipt_digest"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:"));
+    assert!(!route["receipt_digest"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:sha256:"));
+    assert!(route["injected_token_estimate"].is_number());
+    assert!(!route["residual_instruction"].as_str().unwrap().is_empty());
+
+    // route_ledger: the call above tapped a row with every field (W4).
+    let entries = responses[7]["result"]["structuredContent"]["entries"]
+        .as_array()
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["caller_surface"], "stdio");
+    assert!(entries[0]["operation_kinds"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("datalog_derivation")));
+    assert!(entries[0]["cpu_ms"].is_number());
+}
+
+#[test]
+fn execute_plan_runs_constraint_check_through_real_mcp_binary_when_solver_is_present() {
+    if !compute_offload::executors::smt_backend_available() {
+        return;
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_offload-mcp"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn offload-mcp");
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "execute_plan",
+            "arguments": {
+                "operations": [{
+                    "operation_id": "prove",
+                    "kind": "constraint_check",
+                    "input_key": {
+                        "script": "(set-logic QF_UF) (declare-const p Bool) (assert (! p :named positive)) (assert (! (not p) :named negative))"
+                    }
+                }]
+            }
+        }
+    });
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "{request}").expect("write execute_plan request");
+    }
+
+    let output = wait_with_output_bounded(child);
+    assert!(output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).expect("valid JSON response");
+    let receipt = &response["result"]["structuredContent"]["receipts"][0];
+    assert_eq!(response["result"]["isError"], false);
+    assert_eq!(receipt["output"]["status"], "unsat");
+    let mut core = receipt["output"]["core"]
+        .as_array()
+        .expect("unsat core array")
+        .iter()
+        .map(|value| value.as_str().expect("unsat core claim name"))
+        .collect::<Vec<_>>();
+    core.sort_unstable();
+    assert_eq!(core, ["negative", "positive"]);
+    assert!(receipt["output"]["backend_version"].is_string());
+}
+
+fn live_call(stdin: &mut impl Write, stdout: &mut impl BufRead, request: &Value) -> Value {
+    writeln!(stdin, "{request}").expect("write request");
+    stdin.flush().expect("flush request");
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("read response");
+    serde_json::from_str(&line).expect("valid JSON-RPC response")
+}
+
+#[test]
+fn real_binary_supports_pre_mrtr_resume_plan_fallback() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_offload-mcp"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn offload-mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let _init = live_call(
+        &mut stdin,
+        &mut stdout,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05"}
+        }),
+    );
+    let pending = live_call(
+        &mut stdin,
+        &mut stdout,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "execute_plan", "arguments": {
+                "operations": [{
+                    "operation_id": "write", "kind": "neural_synthesis",
+                    "quality_floor": 0.7, "input_key": {"prompt": "summarize"}
+                }]
+            }}
+        }),
+    );
+    let pending = &pending["result"]["structuredContent"];
+    assert_eq!(pending["status"], "pending_synthesis");
+
+    let resumed = live_call(
+        &mut stdin,
+        &mut stdout,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "resume_plan", "arguments": {
+                "request_state": pending["request_state"],
+                "results": [{
+                    "operation_id": "write",
+                    "output": {"text": "done"},
+                    "raw_confidence": 0.9,
+                    "observed_success": true
+                }]
+            }}
+        }),
+    );
+    assert_eq!(resumed["result"]["isError"], false);
+    assert_eq!(
+        resumed["result"]["structuredContent"]["receipts"][0]["operation_id"],
+        "write"
+    );
+    drop(stdin);
+    assert!(wait_bounded(&mut child).success());
+}
+
+#[test]
+fn real_binary_supports_native_mrtr_input_required_and_retry() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_offload-mcp"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn offload-mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let init = live_call(
+        &mut stdin,
+        &mut stdout,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2026-07-28"}
+        }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2026-07-28");
+
+    let pending = live_call(
+        &mut stdin,
+        &mut stdout,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "execute_plan", "arguments": {
+                "session_id": "native-mrtr-session",
+                "operations": [{
+                    "operation_id": "write", "kind": "neural_synthesis",
+                    "quality_floor": 0.7, "input_key": {"prompt": "summarize"}
+                }]
+            }}
+        }),
+    );
+    assert_eq!(pending["result"]["resultType"], "input_required");
+    assert!(pending["result"]["inputRequests"]["write"].is_object());
+
+    let resumed = live_call(
+        &mut stdin,
+        &mut stdout,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "execute_plan",
+                "arguments": {},
+                "requestState": pending["result"]["requestState"],
+                "inputResponses": {
+                    "write": {
+                        "role": "assistant",
+                        "content": {"type": "text", "text": "done"},
+                        "model": "fixture"
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(resumed["result"]["isError"], false);
+    let totals = live_call(
+        &mut stdin,
+        &mut stdout,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "ledger_totals", "arguments": {
+                "session_id": "native-mrtr-session"
+            }}
+        }),
+    );
+    assert_eq!(
+        totals["result"]["structuredContent"]["session_id"],
+        "native-mrtr-session"
+    );
+    assert_eq!(
+        totals["result"]["structuredContent"]["calibration_sample_count"],
+        0
+    );
+    drop(stdin);
+    assert!(wait_bounded(&mut child).success());
+}

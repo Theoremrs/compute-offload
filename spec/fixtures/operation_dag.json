@@ -1,0 +1,20 @@
+{
+  "operations": [
+    {
+      "operation_id": "reach",
+      "kind": "datalog_derivation",
+      "input_key": {
+        "edges": [
+          [
+            "a",
+            "b"
+          ],
+          [
+            "b",
+            "c"
+          ]
+        ]
+      }
+    }
+  ]
+}

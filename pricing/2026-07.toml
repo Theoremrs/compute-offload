@@ -1,0 +1,39 @@
+# Pricing table for the observed cost model.
+#
+# Source: representative public list prices as of 2026-07. Each entry maps a
+# model_id to unit prices. prompt_per_million and completion_per_million are US
+# dollars per 1,000,000 tokens; gpu_per_second is US dollars per GPU-second (for
+# self-hosted serverless inference). Confirm the serverless per-second rate at
+# run time rather than trusting this seed.
+#
+# The planner's built-in candidate model ids (cheap-model, frontier-model) are
+# present so a plan built from defaults can be priced without extra config.
+
+[models.cheap-model]
+prompt_per_million = 0.10
+completion_per_million = 0.30
+gpu_per_second = 0.0
+
+[models.frontier-model]
+prompt_per_million = 3.00
+completion_per_million = 15.00
+gpu_per_second = 0.0
+
+# Ids used by the crate's own tests.
+[models.small]
+prompt_per_million = 0.05
+completion_per_million = 0.15
+gpu_per_second = 0.0
+
+[models.frontier]
+prompt_per_million = 3.00
+completion_per_million = 15.00
+gpu_per_second = 0.0
+
+# Small-active MoE class model on RunPod serverless vLLM, priced by GPU-second.
+# The token prices are 0 because self-hosted cost is metered on GPU time, not
+# tokens. gpu_per_second is a seed; D8 confirms the live rate at run time.
+[models.moe-small-active-runpod]
+prompt_per_million = 0.0
+completion_per_million = 0.0
+gpu_per_second = 0.00040

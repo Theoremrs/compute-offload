@@ -1,0 +1,16 @@
+{
+  "graph_version": 0,
+  "steps": [],
+  "rewrites": [],
+  "totals": {
+    "baseline_prompt_tokens": 0.0,
+    "baseline_completion_tokens": 0.0,
+    "baseline_gpu_seconds": 0.0,
+    "selected_prompt_tokens": 0.0,
+    "selected_completion_tokens": 0.0,
+    "selected_gpu_seconds": 0.0,
+    "selected_cpu_ms": 0.0,
+    "tokens_saved": 0.0,
+    "gpu_seconds_saved": 0.0
+  }
+}

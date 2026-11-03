@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://travisgilbert.dev/compute-offload/schemas/cost_estimate.json",
+  "title": "cost_estimate",
+  "type": "object",
+  "required": [
+    "prompt_tokens",
+    "completion_tokens",
+    "gpu_seconds",
+    "cpu_ms",
+    "latency_ms",
+    "quality"
+  ],
+  "properties": {
+    "prompt_tokens": {
+      "type": "number"
+    },
+    "completion_tokens": {
+      "type": "number"
+    },
+    "gpu_seconds": {
+      "type": "number"
+    },
+    "cpu_ms": {
+      "type": "number"
+    },
+    "latency_ms": {
+      "type": "number"
+    },
+    "quality": {
+      "type": "number"
+    }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://travisgilbert.dev/compute-offload/schemas/ledger_entry.json",
+  "title": "ledger_entry",
+  "type": "object",
+  "required": [
+    "ledger_id",
+    "graph_version",
+    "operation_id",
+    "axis",
+    "selected_executor",
+    "baseline",
+    "selected",
+    "tokens_saved",
+    "gpu_seconds_saved",
+    "cost_source"
+  ],
+  "properties": {
+    "ledger_id": {
+      "type": "string"
+    },
+    "graph_version": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "operation_id": {
+      "type": "string"
+    },
+    "axis": {
+      "enum": [
+        "symbolic_offload",
+        "predicate_pushdown",
+        "operator_fusion",
+        "model_cascade",
+        "computation_reuse",
+        "verification_offload",
+        "online_replan"
+      ]
+    },
+    "selected_executor": {
+      "oneOf": [
+        {
+          "enum": [
+            "cache",
+            "cpu_affordance",
+            "cheap_model",
+            "expensive_model",
+            "verification_affordance"
+          ]
+        },
+        {
+          "type": "object",
+          "required": [
+            "learned"
+          ],
+          "properties": {
+            "learned": {
+              "type": "object",
+              "required": [
+                "executor_id",
+                "version"
+              ],
+              "properties": {
+                "executor_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "version": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "baseline": {
+      "type": "object",
+      "required": [
+        "prompt_tokens",
+        "completion_tokens",
+        "gpu_seconds",
+        "cpu_ms",
+        "latency_ms",
+        "quality"
+      ],
+      "properties": {
+        "prompt_tokens": {
+          "type": "number"
+        },
+        "completion_tokens": {
+          "type": "number"
+        },
+        "gpu_seconds": {
+          "type": "number"
+        },
+        "cpu_ms": {
+          "type": "number"
+        },
+        "latency_ms": {
+          "type": "number"
+        },
+        "quality": {
+          "type": "number"
+        }
+      }
+    },
+    "selected": {
+      "type": "object",
+      "required": [
+        "prompt_tokens",
+        "completion_tokens",
+        "gpu_seconds",
+        "cpu_ms",
+        "latency_ms",
+        "quality"
+      ],
+      "properties": {
+        "prompt_tokens": {
+          "type": "number"
+        },
+        "completion_tokens": {
+          "type": "number"
+        },
+        "gpu_seconds": {
+          "type": "number"
+        },
+        "cpu_ms": {
+          "type": "number"
+        },
+        "latency_ms": {
+          "type": "number"
+        },
+        "quality": {
+          "type": "number"
+        }
+      }
+    },
+    "tokens_saved": {
+      "type": "number"
+    },
+    "gpu_seconds_saved": {
+      "type": "number"
+    },
+    "cost_source": {
+      "enum": [
+        "static_default",
+        "observed"
+      ]
+    },
+    "injection_decision": {
+      "type": "object",
+      "required": [
+        "offload",
+        "offload_cost",
+        "pure_cost",
+        "injected_tokens"
+      ],
+      "properties": {
+        "offload": {
+          "type": "boolean"
+        },
+        "offload_cost": {
+          "type": "number"
+        },
+        "pure_cost": {
+          "type": "number"
+        },
+        "injected_tokens": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

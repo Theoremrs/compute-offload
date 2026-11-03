@@ -1,0 +1,1886 @@
+//! Reference executors for the CPU arms.
+//!
+//! The planner decides which executor should run each operation; this module is
+//! the "also does" half: shipped implementations that actually compute the exact
+//! answer on CPU and emit a measured [`ExecutionReceipt`]. A host wires its own
+//! executors for arms this crate does not ship (notably [`OperationKind::CodeExec`],
+//! which is a host sandbox concern) by implementing [`OperationExecutor`].
+//!
+//! Datalog delegates to rustyred-datalog's compiled or runtime backend and embeds
+//! its actual DerivationReceipt. That arm records elapsed latency and evaluator
+//! counters; CPU time is explicitly unobserved. Other executor accounting keeps
+//! its existing contract.
+
+#[cfg(feature = "cp")]
+pub mod cp;
+mod datalog;
+pub mod declared_entity;
+pub use ::datalog::DerivationReceipt;
+pub use datalog::{DatalogExecutor, DatalogInput};
+pub mod learned;
+pub mod sets;
+pub use sets::{AdamicAdarInput, SetExecutor, SetIntersectionInput, SetOperationOutput};
+pub mod smt;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+#[cfg(test)]
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use crate::binding::{binding_parts, collect_binding_targets, resolve_bindings, BindingError};
+use crate::graph::{stable_hash, GraphSnapshot};
+use crate::{
+    verify_claims_against_graph, CalibrationSample, ClaimCheck, CostEstimate, ExecutorKind,
+    FactBlock, GraphAffordanceEngine, GraphAffordanceRequest, OffloadLedger, Operation,
+    OperationKind, DEFAULT_FACT_TOKEN_BUDGET,
+};
+
+/// Context handed to every executor. Carries the graph snapshot the graph and
+/// verification arms read; other arms ignore it.
+#[derive(Clone, Debug, Default)]
+pub struct ExecutionContext {
+    pub snapshot: Option<GraphSnapshot>,
+}
+
+impl ExecutionContext {
+    pub fn with_snapshot(snapshot: GraphSnapshot) -> Self {
+        Self {
+            snapshot: Some(snapshot),
+        }
+    }
+}
+
+/// Availability of a cost component; absent wire fields retain the v0 contract.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationAvailability {
+    #[default]
+    Observed,
+    Unobserved,
+}
+impl ObservationAvailability {
+    pub fn is_observed(&self) -> bool {
+        *self == Self::Observed
+    }
+}
+
+/// The measured result of running one operation on an exact executor.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ExecutionReceipt {
+    pub operation_id: String,
+    pub kind: OperationKind,
+    pub executor: ExecutorKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitness: Option<f64>,
+    pub cost: CostEstimate,
+    #[serde(default, skip_serializing_if = "ObservationAvailability::is_observed")]
+    pub cpu_time_observation: ObservationAvailability,
+    pub output: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<BindingError>,
+    pub receipt_hash: String,
+}
+
+impl ExecutionReceipt {
+    /// Build a receipt for a CPU/exact executor (no model id).
+    fn finalize(op: &Operation, executor: ExecutorKind, cost: CostEstimate, output: Value) -> Self {
+        Self::finalize_with_model(op, executor, None, cost, output)
+    }
+
+    /// Build a receipt, recording the model id when a model executed the
+    /// operation. Hosts use this on the model path so the observed cost store
+    /// can key by model.
+    pub fn finalize_with_model(
+        op: &Operation,
+        executor: ExecutorKind,
+        model_id: Option<String>,
+        cost: CostEstimate,
+        output: Value,
+    ) -> Self {
+        let mut receipt = Self {
+            operation_id: op.operation_id.clone(),
+            kind: op.kind.clone(),
+            executor,
+            model_id,
+            executor_id: None,
+            executor_version: None,
+            fitness: None,
+            cost,
+            cpu_time_observation: ObservationAvailability::Observed,
+            output,
+            error: None,
+            receipt_hash: String::new(),
+        };
+        receipt.receipt_hash = receipt.computed_hash();
+        receipt
+    }
+
+    /// Frozen v0 encoding; named v0.1 receipts canonicalize object key order.
+    pub fn computed_hash(&self) -> String {
+        let mut payload = self.hash_payload();
+        // serde_json/preserve_order is unified by native server dependencies,
+        // while small WASM builds use sorted maps. Hash the same order in both.
+        if self.executor_id.is_some() || self.executor_version.is_some() || self.fitness.is_some() {
+            payload.sort_all_objects();
+        }
+        stable_hash(payload)
+    }
+
+    pub fn with_unobserved_cpu(mut self) -> Self {
+        self.cpu_time_observation = ObservationAvailability::Unobserved;
+        self.receipt_hash = self.computed_hash();
+        self
+    }
+
+    pub fn verify_hash(&self) -> bool {
+        self.receipt_hash == self.computed_hash()
+            // Retain verification of receipts minted by the former native
+            // insertion-order encoding. Every field still participates.
+            || self.receipt_hash == stable_hash(self.hash_payload())
+    }
+
+    pub fn finalize_learned(
+        op: &Operation,
+        executor_id: &str,
+        version: &str,
+        cost: CostEstimate,
+        output: Value,
+        fitness: f64,
+    ) -> Self {
+        let mut receipt = Self::finalize(
+            op,
+            ExecutorKind::Learned {
+                executor_id: executor_id.into(),
+                version: version.into(),
+            },
+            cost,
+            output,
+        );
+        receipt.executor_id = Some(executor_id.into());
+        receipt.executor_version = Some(version.into());
+        receipt.fitness = Some(fitness);
+        receipt.receipt_hash = receipt.computed_hash();
+        receipt
+    }
+
+    fn error(op: &Operation, executor: ExecutorKind, reason: &str) -> Self {
+        Self::finalize(
+            op,
+            executor,
+            CostEstimate {
+                quality: 0.0,
+                ..CostEstimate::default()
+            },
+            json!({ "error": reason }),
+        )
+    }
+
+    pub(crate) fn binding_error(
+        op: &Operation,
+        executor: ExecutorKind,
+        error: BindingError,
+    ) -> Self {
+        let mut receipt = Self::finalize(
+            op,
+            executor,
+            CostEstimate {
+                quality: 0.0,
+                ..CostEstimate::default()
+            },
+            json!({ "error": error }),
+        );
+        receipt.error = Some(error);
+        receipt.receipt_hash = receipt.computed_hash();
+        receipt
+    }
+
+    fn hash_payload(&self) -> Value {
+        let mut payload = json!({
+            "operation_id": self.operation_id, "kind": self.kind,
+            "executor": self.executor, "model_id": self.model_id,
+            "cost": self.cost, "output": self.output, "error": self.error,
+        });
+        if let Some(value) = &self.executor_id {
+            payload["executor_id"] = json!(value);
+        }
+        if let Some(value) = &self.executor_version {
+            payload["executor_version"] = json!(value);
+        }
+        if let Some(value) = self.fitness {
+            payload["fitness"] = json!(value);
+        }
+        if !self.cpu_time_observation.is_observed() {
+            payload["cpu_time_observation"] = json!(self.cpu_time_observation);
+        }
+        payload
+    }
+}
+
+/// The seam a host implements to run an operation on an exact engine. Shipped
+/// implementations cover the CPU arms; a host adds its own (for example a
+/// [`OperationKind::CodeExec`] sandbox) by implementing this trait and
+/// registering it.
+pub trait OperationExecutor {
+    fn supports(&self, kind: &OperationKind) -> bool;
+    fn execute(&self, op: &Operation, ctx: &ExecutionContext) -> ExecutionReceipt;
+}
+
+const DEFAULT_SMT_TIME_LIMIT_MS: u64 = 5_000;
+const DEFAULT_SMT_SEED: u64 = 0;
+
+/// Whether this host can currently execute the shipped SMT affordance.
+/// Discovery performs the required version probe, so a broken executable is
+/// not advertised to the planner merely because its filename is on `PATH`.
+pub fn smt_backend_available() -> bool {
+    default_smt_backend().is_some()
+}
+
+pub(crate) fn smt_backend_available_for(op: &Operation) -> bool {
+    matches!(
+        operation_backend_override(op, default_smt_backend().as_ref()),
+        Ok(Some(_))
+    )
+}
+
+fn default_smt_backend() -> Option<smt::SmtBackendConfig> {
+    static BACKEND: OnceLock<Option<smt::SmtBackendConfig>> = OnceLock::new();
+    BACKEND
+        .get_or_init(|| smt::discover_backend(DEFAULT_SMT_TIME_LIMIT_MS, DEFAULT_SMT_SEED))
+        .clone()
+}
+
+/// Exact `ConstraintCheck` executor backed by an SMT-LIB2 subprocess.
+pub struct SmtExecutor {
+    backend: smt::SmtBackendConfig,
+}
+
+impl SmtExecutor {
+    pub fn new(backend: smt::SmtBackendConfig) -> Self {
+        Self { backend }
+    }
+
+    pub fn discover() -> Option<Self> {
+        default_smt_backend().map(Self::new)
+    }
+
+    pub fn for_operation_override(op: &Operation) -> Option<Self> {
+        op.input_key.get("solver")?;
+        let config = operation_backend_override(op, None).ok()??;
+        Some(Self::new(config))
+    }
+
+    fn config_for(&self, op: &Operation) -> Result<smt::SmtBackendConfig, String> {
+        operation_backend_override(op, Some(&self.backend))?
+            .ok_or_else(|| "requested SMT backend is not installed on this host".to_string())
+    }
+
+    /// Execute with a host-owned cancellation boundary. The callback returns
+    /// the stable cancellation reason when execution must stop. Native solver
+    /// processes are terminated and reaped by the SMT dialogue before this
+    /// method publishes its terminal receipt.
+    pub fn execute_controlled(
+        &self,
+        op: &Operation,
+        ctx: &ExecutionContext,
+        cancellation: &dyn Fn() -> Option<String>,
+    ) -> ExecutionReceipt {
+        self.execute_inner(op, ctx, cancellation)
+    }
+
+    fn execute_inner(
+        &self,
+        op: &Operation,
+        _ctx: &ExecutionContext,
+        cancellation: &dyn Fn() -> Option<String>,
+    ) -> ExecutionReceipt {
+        if let Some(reason) = cancellation() {
+            return cancelled_smt_receipt(op, reason);
+        }
+        self.execute_prepared(op, cancellation)
+    }
+
+    fn execute_prepared(
+        &self,
+        op: &Operation,
+        cancellation: &dyn Fn() -> Option<String>,
+    ) -> ExecutionReceipt {
+        let config = match self.config_for(op) {
+            Ok(config) => config,
+            Err(error) => {
+                let backend = op
+                    .input_key
+                    .get("solver")
+                    .and_then(|solver| solver.get("backend"))
+                    .and_then(Value::as_str)
+                    .or_else(|| self.backend.backend_id())
+                    .unwrap_or("unavailable");
+                return ExecutionReceipt::finalize(
+                    op,
+                    ExecutorKind::CpuAffordance,
+                    CostEstimate::default(),
+                    json!({
+                        "status": "invalid",
+                        "formula_hash": stable_hash(&op.input_key),
+                        "backend": backend,
+                        "backend_version": Value::Null,
+                        "model": Value::Null,
+                        "core": [],
+                        "error": error,
+                        "limits": {
+                            "time_limit_ms": self.backend.time_limit_ms,
+                            "seed": self.backend.seed,
+                            "threads": 1
+                        }
+                    }),
+                );
+            }
+        };
+        let prepared = match smt::prepare_input(&op.input_key) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return ExecutionReceipt::finalize(
+                    op,
+                    ExecutorKind::CpuAffordance,
+                    CostEstimate::default(),
+                    json!({
+                        "status": "invalid",
+                        "formula_hash": stable_hash(&op.input_key),
+                        "backend": config.backend_id(),
+                        "backend_version": Value::Null,
+                        "model": Value::Null,
+                        "core": [],
+                        "error": error.receipt_message(),
+                        "limits": {
+                            "time_limit_ms": config.time_limit_ms,
+                            "seed": config.seed,
+                            "threads": 1
+                        }
+                    }),
+                );
+            }
+        };
+        let formula_hash = prepared.formula_hash().to_string();
+        let assertion_count = prepared.assertion_ids().len();
+        let output = match smt::run_dialogue_controlled(&config, &prepared, cancellation) {
+            Ok(outcome) if outcome.status == smt::SmtStatus::Cancelled => {
+                return cancelled_smt_receipt(
+                    op,
+                    outcome
+                        .cancellation_reason
+                        .unwrap_or_else(|| "caller cancelled solver execution".to_string()),
+                );
+            }
+            Ok(outcome) => json!({
+                "status": outcome.status,
+                "formula_hash": formula_hash,
+                "backend": outcome.backend,
+                "backend_version": outcome.backend_version,
+                "model": outcome.model,
+                "core": outcome.core,
+                "limits": {
+                    "time_limit_ms": config.time_limit_ms,
+                    "seed": config.seed,
+                    "threads": 1
+                }
+            }),
+            Err(error) => json!({
+                "status": "invalid",
+                "formula_hash": formula_hash,
+                "backend": config.backend_id(),
+                "backend_version": Value::Null,
+                "model": Value::Null,
+                "core": [],
+                "error": error.receipt_message(),
+                "limits": {
+                    "time_limit_ms": config.time_limit_ms,
+                    "seed": config.seed,
+                    "threads": 1
+                }
+            }),
+        };
+        if let Some(reason) = cancellation() {
+            return cancelled_smt_receipt(op, reason);
+        }
+        let quality = matches!(
+            output.get("status").and_then(Value::as_str),
+            Some("sat" | "unsat")
+        ) as u8 as f64;
+        ExecutionReceipt::finalize(
+            op,
+            ExecutorKind::CpuAffordance,
+            CostEstimate {
+                cpu_ms: assertion_count.max(1) as f64,
+                quality,
+                ..CostEstimate::default()
+            },
+            output,
+        )
+    }
+}
+
+fn cancelled_smt_receipt(op: &Operation, reason: String) -> ExecutionReceipt {
+    ExecutionReceipt::finalize(
+        op,
+        ExecutorKind::CpuAffordance,
+        CostEstimate::default(),
+        json!({
+            "status": "cancelled",
+            "code": "cancelled",
+            "reason": reason,
+        }),
+    )
+}
+
+fn operation_backend_override(
+    op: &Operation,
+    fallback: Option<&smt::SmtBackendConfig>,
+) -> Result<Option<smt::SmtBackendConfig>, String> {
+    let Some(value) = op.input_key.get("solver") else {
+        return Ok(fallback.cloned());
+    };
+    let overrides = value
+        .as_object()
+        .ok_or_else(|| "solver override must be an object".to_string())?;
+    if overrides.contains_key("binary") || overrides.contains_key("args") {
+        return Err(
+            "solver override cannot provide an executable path or process arguments".to_string(),
+        );
+    }
+    if let Some(field) = overrides
+        .keys()
+        .find(|field| !matches!(field.as_str(), "backend" | "time_limit_ms" | "seed"))
+    {
+        return Err(format!("unsupported solver override field `{field}`"));
+    }
+    let requested_backend = overrides.get("backend").map(|value| {
+        value
+            .as_str()
+            .filter(|backend| matches!(*backend, "z3" | "cvc5"))
+            .ok_or_else(|| "solver backend must be `z3` or `cvc5`".to_string())
+    });
+    let requested_backend = requested_backend.transpose()?;
+    let mut config = if let Some(backend) = requested_backend {
+        smt::discover_backend_named(backend, DEFAULT_SMT_TIME_LIMIT_MS, DEFAULT_SMT_SEED)
+    } else {
+        fallback.cloned()
+    };
+    let Some(config) = config.as_mut() else {
+        return Ok(None);
+    };
+    if let Some(time_limit_ms) = overrides.get("time_limit_ms") {
+        let time_limit_ms = time_limit_ms
+            .as_u64()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| "solver time_limit_ms must be a positive integer".to_string())?;
+        config.time_limit_ms = time_limit_ms.min(config.time_limit_ms);
+    }
+    if let Some(seed) = overrides.get("seed") {
+        config.seed = seed
+            .as_u64()
+            .ok_or_else(|| "solver seed must be an unsigned integer".to_string())?;
+    }
+    Ok(Some(config.clone()))
+}
+
+impl OperationExecutor for SmtExecutor {
+    fn supports(&self, kind: &OperationKind) -> bool {
+        matches!(kind, OperationKind::ConstraintCheck)
+    }
+
+    fn execute(&self, op: &Operation, ctx: &ExecutionContext) -> ExecutionReceipt {
+        self.execute_inner(op, ctx, &never_cancelled)
+    }
+}
+
+fn never_cancelled() -> Option<String> {
+    None
+}
+
+/// Predicate filter: keep the rows whose (optionally field-extracted) numeric
+/// value satisfies a comparison. Input shape:
+/// `{ "rows": [..], "predicate": { "op": ">", "value": 2, "field": null } }`.
+pub struct PredicateExecutor;
+
+impl OperationExecutor for PredicateExecutor {
+    fn supports(&self, kind: &OperationKind) -> bool {
+        matches!(kind, OperationKind::PredicateFilter)
+    }
+
+    fn execute(&self, op: &Operation, _ctx: &ExecutionContext) -> ExecutionReceipt {
+        let rows = op
+            .input_key
+            .get("rows")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let predicate = op.input_key.get("predicate");
+        let comparator = predicate
+            .and_then(|p| p.get("op"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let field = predicate
+            .and_then(|p| p.get("field"))
+            .and_then(Value::as_str);
+        let threshold = predicate
+            .and_then(|p| p.get("value"))
+            .and_then(Value::as_f64);
+
+        let kept: Vec<Value> = rows
+            .iter()
+            .filter(|row| {
+                let value = match field {
+                    Some(f) if f.starts_with('/') => row.pointer(f).and_then(Value::as_f64),
+                    Some(f) => row.get(f).and_then(Value::as_f64),
+                    None => row.as_f64(),
+                };
+                match (value, threshold) {
+                    (Some(x), Some(t)) => match comparator {
+                        ">" => x > t,
+                        ">=" => x >= t,
+                        "<" => x < t,
+                        "<=" => x <= t,
+                        "==" => (x - t).abs() < f64::EPSILON,
+                        "!=" => (x - t).abs() >= f64::EPSILON,
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            })
+            .cloned()
+            .collect();
+
+        let input_count = rows.len();
+        let output_count = kept.len();
+        let output = json!({
+            "kept": kept,
+            "input_count": input_count,
+            "output_count": output_count,
+        });
+        let cost = CostEstimate {
+            cpu_ms: input_count as f64,
+            quality: 1.0,
+            ..CostEstimate::default()
+        };
+        ExecutionReceipt::finalize(op, ExecutorKind::CpuAffordance, cost, output)
+    }
+}
+
+/// Source-reliability estimate via a Beta-Bernoulli posterior. Input shape:
+/// `{ "corroborations": u, "contradictions": u, "prior_alpha": 1, "prior_beta": 1 }`.
+/// Emits the posterior mean, variance, and a 95% credible interval (normal
+/// approximation on the Beta, clamped to [0, 1]).
+pub struct ReliabilityExecutor;
+
+impl OperationExecutor for ReliabilityExecutor {
+    fn supports(&self, kind: &OperationKind) -> bool {
+        matches!(kind, OperationKind::ProbabilisticReliability)
+    }
+
+    fn execute(&self, op: &Operation, _ctx: &ExecutionContext) -> ExecutionReceipt {
+        let field = |name: &str, default: f64| {
+            op.input_key
+                .get(name)
+                .and_then(Value::as_f64)
+                .unwrap_or(default)
+        };
+        let alpha = field("prior_alpha", 1.0) + field("corroborations", 0.0);
+        let beta = field("prior_beta", 1.0) + field("contradictions", 0.0);
+        let total = alpha + beta;
+        let mean = alpha / total;
+        let variance = (alpha * beta) / (total * total * (total + 1.0));
+        let sd = variance.sqrt();
+        let lower = (mean - 1.96 * sd).clamp(0.0, 1.0);
+        let upper = (mean + 1.96 * sd).clamp(0.0, 1.0);
+        let output = json!({
+            "posterior_alpha": alpha,
+            "posterior_beta": beta,
+            "mean": mean,
+            "variance": variance,
+            "credible_interval_95": [lower, upper],
+            "interval_method": "normal_approximation",
+        });
+        let cost = CostEstimate {
+            cpu_ms: 1.0,
+            quality: 1.0,
+            ..CostEstimate::default()
+        };
+        ExecutionReceipt::finalize(op, ExecutorKind::CpuAffordance, cost, output)
+    }
+}
+
+/// Graph algorithms, delegating to the crate's [`GraphAffordanceEngine`].
+/// Requires a snapshot in the [`ExecutionContext`]. ShortestPath reads
+/// `source`, `target`, and optional `max_depth` from the operation input.
+pub struct GraphExecutor;
+
+impl OperationExecutor for GraphExecutor {
+    fn supports(&self, kind: &OperationKind) -> bool {
+        matches!(
+            kind,
+            OperationKind::GraphPageRank
+                | OperationKind::GraphCommunity
+                | OperationKind::GraphShortestPath
+        )
+    }
+
+    fn execute(&self, op: &Operation, ctx: &ExecutionContext) -> ExecutionReceipt {
+        let Some(snapshot) = ctx.snapshot.as_ref() else {
+            return ExecutionReceipt::error(
+                op,
+                ExecutorKind::CpuAffordance,
+                "graph executor requires a snapshot in the ExecutionContext",
+            );
+        };
+        let request = match op.kind {
+            OperationKind::GraphPageRank => GraphAffordanceRequest::PageRank {
+                damping: 0.85,
+                max_iter: 100,
+                tolerance: 1e-6,
+            },
+            OperationKind::GraphCommunity => GraphAffordanceRequest::Communities,
+            OperationKind::GraphShortestPath => GraphAffordanceRequest::ShortestPath {
+                source: op
+                    .input_key
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                target: op
+                    .input_key
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                max_depth: op
+                    .input_key
+                    .get("max_depth")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8) as usize,
+            },
+            _ => {
+                return ExecutionReceipt::error(
+                    op,
+                    ExecutorKind::CpuAffordance,
+                    "graph executor does not support this operation kind",
+                );
+            }
+        };
+        let receipt = GraphAffordanceEngine::run(snapshot, request);
+        ExecutionReceipt::finalize(
+            op,
+            ExecutorKind::CpuAffordance,
+            receipt.cost,
+            receipt.payload,
+        )
+    }
+}
+
+/// Claim verification against the graph, delegating to
+/// [`verify_claims_against_graph`]. Input shape: `{ "checks": [ClaimCheck, ..] }`.
+pub struct VerificationExecutor;
+
+impl OperationExecutor for VerificationExecutor {
+    fn supports(&self, kind: &OperationKind) -> bool {
+        matches!(kind, OperationKind::VerificationCheck)
+    }
+
+    fn execute(&self, op: &Operation, ctx: &ExecutionContext) -> ExecutionReceipt {
+        let Some(snapshot) = ctx.snapshot.as_ref() else {
+            return ExecutionReceipt::error(
+                op,
+                ExecutorKind::Verification,
+                "verification executor requires a snapshot in the ExecutionContext",
+            );
+        };
+        let checks: Vec<ClaimCheck> = op
+            .input_key
+            .get("checks")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let receipt = verify_claims_against_graph(snapshot, &checks);
+        let output = serde_json::to_value(&receipt).unwrap_or(Value::Null);
+        let cost = CostEstimate {
+            cpu_ms: (snapshot.nodes.len() + snapshot.edges.len()) as f64,
+            quality: 1.0,
+            ..CostEstimate::default()
+        };
+        ExecutionReceipt::finalize(op, ExecutorKind::Verification, cost, output)
+    }
+}
+
+/// A set of executors, tried in registration order. `execute` returns `None`
+/// when no registered executor supports the operation kind (for example
+/// [`OperationKind::CodeExec`] with no host sandbox, or a model-only kind); the
+/// caller then routes the operation to a model, as the plan already selected.
+pub struct ExecutorRegistry {
+    executors: Vec<Box<dyn OperationExecutor>>,
+}
+
+impl ExecutorRegistry {
+    pub fn new() -> Self {
+        Self {
+            executors: Vec::new(),
+        }
+    }
+
+    /// The always-present CPU arms plus solver arms available in this build and
+    /// on this host.
+    pub fn with_default_cpu_arms() -> Self {
+        let mut registry = Self::new();
+        registry.register(Box::new(PredicateExecutor));
+        registry.register(Box::new(DatalogExecutor));
+        registry.register(Box::new(ReliabilityExecutor));
+        registry.register(Box::new(GraphExecutor));
+        registry.register(Box::new(SetExecutor));
+        registry.register(Box::new(VerificationExecutor));
+        if let Some(executor) = SmtExecutor::discover() {
+            registry.register(Box::new(executor));
+        }
+        #[cfg(feature = "cp")]
+        registry.register(Box::new(cp::ConstraintOptimizeExecutor::default()));
+        registry
+    }
+
+    pub fn register(&mut self, executor: Box<dyn OperationExecutor>) {
+        self.executors.push(executor);
+    }
+
+    pub fn executor_for(&self, kind: &OperationKind) -> Option<&dyn OperationExecutor> {
+        self.executors
+            .iter()
+            .find(|executor| executor.supports(kind))
+            .map(AsRef::as_ref)
+    }
+
+    pub fn execute(&self, op: &Operation, ctx: &ExecutionContext) -> Option<ExecutionReceipt> {
+        self.executor_for(&op.kind)
+            .map(|executor| executor.execute(op, ctx))
+    }
+}
+
+impl Default for ExecutorRegistry {
+    fn default() -> Self {
+        Self::with_default_cpu_arms()
+    }
+}
+
+/// A planned-and-executed run: the plan, the receipts from every operation an
+/// executor ran, and the ledger with measured CPU costs overlaid.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ExecutionRun {
+    pub plan: crate::OffloadPlan,
+    pub receipts: Vec<ExecutionReceipt>,
+    pub resolved_inputs: BTreeMap<String, Value>,
+    pub ledger: OffloadLedger,
+    #[serde(default)]
+    pub calibration_samples: Vec<CalibrationSample>,
+    #[serde(default)]
+    pub learned_feedback: Vec<crate::feedback::LearnedFeedback>,
+}
+
+/// Plan the operations, run each one that a shipped executor supports, and fold
+/// the measured costs back into the ledger. The single entry point the MCP
+/// server and Python binding share.
+pub fn execute_operations(
+    operations: Vec<Operation>,
+    snapshot: Option<GraphSnapshot>,
+    config: crate::PlannerConfig,
+) -> ExecutionRun {
+    let registry = ExecutorRegistry::with_default_cpu_arms();
+    execute_operations_with_registry(operations, snapshot, config, &registry)
+}
+
+/// Execute with host-provided executors in addition to the crate's public
+/// planning and binding semantics. Tests and hosts use this seam for synthesis
+/// and sandbox executors while the default entry point remains CPU-only.
+pub fn execute_operations_with_registry(
+    operations: Vec<Operation>,
+    snapshot: Option<GraphSnapshot>,
+    config: crate::PlannerConfig,
+    registry: &ExecutorRegistry,
+) -> ExecutionRun {
+    execute_operations_with_planner(
+        operations,
+        snapshot,
+        &crate::OperationPlanner::new(config),
+        registry,
+    )
+}
+
+/// Run the actual selected learned or exact arm, with the host calibrator.
+pub fn execute_operations_with_planner(
+    mut operations: Vec<Operation>,
+    snapshot: Option<GraphSnapshot>,
+    planner: &crate::OperationPlanner,
+    registry: &ExecutorRegistry,
+) -> ExecutionRun {
+    let config = &planner.config;
+    let ids: BTreeSet<String> = operations
+        .iter()
+        .map(|operation| operation.operation_id.clone())
+        .collect();
+    for operation in &mut operations {
+        let mut dependencies: BTreeSet<String> = operation.dependencies.iter().cloned().collect();
+        dependencies.extend(
+            collect_binding_targets(&operation.input_key)
+                .into_iter()
+                .filter(|target| ids.contains(target)),
+        );
+        operation.dependencies = dependencies.into_iter().collect();
+    }
+
+    let plan = planner.plan(operations);
+    let mut ledger = OffloadLedger::default();
+    ledger.record_plan(&plan);
+
+    let ctx = ExecutionContext { snapshot };
+    let mut receipts = Vec::new();
+    let mut learned_feedback = Vec::new();
+    let mut receipts_by_id = BTreeMap::new();
+    let mut resolved_inputs = BTreeMap::new();
+    for step in &plan.steps {
+        let op = match prepare_operation_input(step, &receipts_by_id, config, &mut ledger) {
+            Ok(operation) => operation,
+            Err(error) => {
+                resolved_inputs.insert(
+                    step.operation.operation_id.clone(),
+                    step.operation.input_key.clone(),
+                );
+                let receipt = ExecutionReceipt::binding_error(
+                    &step.operation,
+                    step.selected.executor.clone(),
+                    error,
+                );
+                receipts_by_id.insert(step.operation.operation_id.clone(), receipt.clone());
+                receipts.push(receipt);
+                continue;
+            }
+        };
+
+        resolved_inputs.insert(op.operation_id.clone(), op.input_key.clone());
+        let selected_local_affordance = matches!(
+            step.selected.executor,
+            ExecutorKind::CpuAffordance | ExecutorKind::Verification
+        ) && step.selected.affordance_id.as_deref()
+            == crate::cpu_affordance_id(&step.operation);
+        let receipt = if matches!(step.selected.executor, ExecutorKind::Learned { .. }) {
+            if let Some((learned_receipt, feedback)) = planner.runtime.registry.execute(
+                &op,
+                &step.selected.executor,
+                planner.runtime.calibrator.as_ref(),
+            ) {
+                learned_feedback.push(feedback);
+                if learned_receipt
+                    .fitness
+                    .is_some_and(|fitness| fitness + f64::EPSILON < op.quality_floor)
+                {
+                    ledger.record_measured(&learned_receipt);
+                    receipts.push(learned_receipt.clone());
+                    let mut residual = op.clone();
+                    learned::handoff_input(&mut residual, &learned_receipt);
+                    let handoff = execute_operations_with_planner(
+                        vec![residual],
+                        ctx.snapshot.clone(),
+                        planner,
+                        registry,
+                    );
+                    resolved_inputs.extend(handoff.resolved_inputs);
+                    learned_feedback.extend(handoff.learned_feedback);
+                    let mut handoff_receipts = handoff.receipts;
+                    let final_receipt = handoff_receipts.pop();
+                    for receipt in handoff_receipts {
+                        ledger.record_measured(&receipt);
+                        receipts.push(receipt);
+                    }
+                    final_receipt
+                } else {
+                    Some(learned_receipt)
+                }
+            } else {
+                // Binding may invalidate an executor's acceptance predicate.
+                // Replan the bound operation without the refusing executor;
+                // preserve eligibility/quality checks and never retry that arm.
+                let mut fallback_planner = planner.clone();
+                if let ExecutorKind::Learned { executor_id, .. } = &step.selected.executor {
+                    fallback_planner.runtime.registry.unregister(executor_id);
+                }
+                let mut residual = op.clone();
+                residual
+                    .candidates
+                    .retain(|candidate| candidate.executor != step.selected.executor);
+                let fallback = execute_operations_with_planner(
+                    vec![residual],
+                    ctx.snapshot.clone(),
+                    &fallback_planner,
+                    registry,
+                );
+                resolved_inputs.extend(fallback.resolved_inputs);
+                learned_feedback.extend(fallback.learned_feedback);
+                let mut fallback_receipts = fallback.receipts;
+                let final_receipt = fallback_receipts.pop();
+                for receipt in fallback_receipts {
+                    ledger.record_measured(&receipt);
+                    receipts.push(receipt);
+                }
+                final_receipt
+            }
+        } else if selected_local_affordance {
+            execute_registered_or_operation_override(registry, &op, &ctx)
+        } else if matches!(
+            op.kind,
+            OperationKind::ConstraintCheck | OperationKind::ConstraintOptimize
+        ) {
+            None
+        } else {
+            registry.execute(&op, &ctx)
+        };
+        if let Some(receipt) = receipt {
+            ledger.record_measured(&receipt);
+            receipts_by_id.insert(op.operation_id.clone(), receipt.clone());
+            receipts.push(receipt);
+        }
+    }
+    ExecutionRun {
+        plan,
+        receipts,
+        resolved_inputs,
+        ledger,
+        calibration_samples: Vec::new(),
+        learned_feedback,
+    }
+}
+
+fn execute_registered_or_operation_override(
+    registry: &ExecutorRegistry,
+    op: &Operation,
+    ctx: &ExecutionContext,
+) -> Option<ExecutionReceipt> {
+    registry.execute(op, ctx).or_else(|| {
+        SmtExecutor::for_operation_override(op).map(|executor| executor.execute(op, ctx))
+    })
+}
+
+pub(crate) fn prepare_operation_input(
+    step: &crate::PlannedOperation,
+    receipts_by_id: &BTreeMap<String, ExecutionReceipt>,
+    config: &crate::PlannerConfig,
+    ledger: &mut OffloadLedger,
+) -> Result<Operation, BindingError> {
+    let mut operation = step.operation.clone();
+    let binding_targets = collect_binding_targets(&operation.input_key);
+    operation.input_key = resolve_bindings(&operation.input_key, receipts_by_id)?;
+
+    if operation.kind != OperationKind::NeuralSynthesis {
+        return Ok(operation);
+    }
+    let dependency_receipts: Vec<&ExecutionReceipt> = operation
+        .dependencies
+        .iter()
+        .filter_map(|dependency| receipts_by_id.get(dependency))
+        .filter(|receipt| receipt.kind != OperationKind::NeuralSynthesis)
+        .collect();
+    if dependency_receipts.is_empty() {
+        return Ok(operation);
+    }
+
+    let facts: Vec<String> = if binding_targets.is_empty() {
+        dependency_receipts
+            .iter()
+            .flat_map(|receipt| fact_lines(&receipt.output))
+            .collect()
+    } else {
+        let symbolic_dependencies = dependency_receipts
+            .iter()
+            .map(|receipt| receipt.operation_id.as_str())
+            .collect::<BTreeSet<_>>();
+        bound_fact_lines(
+            &step.operation.input_key,
+            receipts_by_id,
+            &symbolic_dependencies,
+            None,
+        )
+    };
+    let block = FactBlock::canonical(facts, DEFAULT_FACT_TOKEN_BUDGET);
+    let cpu_cost =
+        dependency_receipts
+            .iter()
+            .fold(CostEstimate::default(), |mut total, receipt| {
+                total.prompt_tokens += receipt.cost.prompt_tokens;
+                total.completion_tokens += receipt.cost.completion_tokens;
+                total.gpu_seconds += receipt.cost.gpu_seconds;
+                total.cpu_ms += receipt.cost.cpu_ms;
+                total.latency_ms += receipt.cost.latency_ms;
+                total.quality = total.quality.max(receipt.cost.quality);
+                total
+            });
+    let decision = config.cost_weights.decide_injection(
+        cpu_cost,
+        block.injected_tokens,
+        step.selected.cost,
+        step.baseline.cost,
+    );
+    if let Some(entry) = ledger
+        .entries
+        .iter_mut()
+        .find(|entry| entry.operation_id == operation.operation_id)
+    {
+        entry.injection_decision = Some(decision);
+        if decision.offload {
+            entry.selected.prompt_tokens += block.injected_tokens as f64;
+            entry.tokens_saved = (entry.baseline.tokens() - entry.selected.tokens()).max(0.0);
+        }
+    }
+    if decision.offload {
+        operation.input_key = Value::String(synthesis_prompt(&step.operation.input_key, &block));
+    }
+    Ok(operation)
+}
+
+/// What the model was asked to do, followed by the exact facts to use. Bound
+/// values leave the request because they arrive as facts.
+fn synthesis_prompt(input: &Value, block: &FactBlock) -> String {
+    let mut facts = block.render();
+    if block.truncated {
+        facts.push_str(&format!(
+            "\n(showing {} of {} facts; the rest did not fit the token budget)",
+            block.facts.len(),
+            block.total_available
+        ));
+    }
+    let request = without_bindings(input).map(|request| match &request {
+        Value::String(text) => text.clone(),
+        Value::Object(fields) if fields.len() == 1 => fields
+            .get("instruction")
+            .or_else(|| fields.get("prompt"))
+            .and_then(Value::as_str)
+            .map_or_else(|| request.to_string(), str::to_string),
+        _ => request.to_string(),
+    });
+    match request {
+        Some(request) => format!("{request}\n\nExact facts:\n{facts}"),
+        None => facts,
+    }
+}
+
+fn without_bindings(value: &Value) -> Option<Value> {
+    match value {
+        Value::Null => None,
+        Value::Object(_) if binding_parts(value).is_some() => None,
+        Value::Object(fields) => {
+            let kept: serde_json::Map<String, Value> = fields
+                .iter()
+                .filter_map(|(key, nested)| Some((key.clone(), without_bindings(nested)?)))
+                .collect();
+            (!kept.is_empty()).then_some(Value::Object(kept))
+        }
+        Value::Array(items) => {
+            let kept: Vec<Value> = items.iter().filter_map(without_bindings).collect();
+            (!kept.is_empty()).then_some(Value::Array(kept))
+        }
+        other => Some(other.clone()),
+    }
+}
+
+/// One line per bound fact. A value under a named field keeps that name so the
+/// model can tell two bound numbers apart; relation pairs stay as `a,b` lines.
+fn bound_fact_lines(
+    value: &Value,
+    receipts_by_id: &BTreeMap<String, ExecutionReceipt>,
+    symbolic_dependencies: &BTreeSet<&str>,
+    label: Option<&str>,
+) -> Vec<String> {
+    if let Some((operation_id, path)) = binding_parts(value) {
+        if !symbolic_dependencies.contains(operation_id) {
+            return Vec::new();
+        }
+        let Some(receipt) = receipts_by_id.get(operation_id) else {
+            return Vec::new();
+        };
+        let bound = if path.is_empty() {
+            Some(&receipt.output)
+        } else {
+            receipt.output.pointer(path)
+        };
+        let Some(bound) = bound else {
+            return Vec::new();
+        };
+        return match (pair_lines(bound), label) {
+            (Some(lines), _) => lines,
+            (None, Some(label)) => vec![format!("{label}: {bound}")],
+            (None, None) => vec![bound.to_string()],
+        };
+    }
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .flat_map(|(key, nested)| {
+                bound_fact_lines(nested, receipts_by_id, symbolic_dependencies, Some(key))
+            })
+            .collect(),
+        Value::Array(items) => items
+            .iter()
+            .flat_map(|nested| {
+                bound_fact_lines(nested, receipts_by_id, symbolic_dependencies, label)
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn fact_lines(output: &Value) -> Vec<String> {
+    pair_lines(output).unwrap_or_else(|| vec![output.to_string()])
+}
+
+/// `a,b` lines when the value is a relation, directly or under `closure`.
+fn pair_lines(output: &Value) -> Option<Vec<String>> {
+    let pairs = output
+        .get("closure")
+        .and_then(Value::as_array)
+        .or_else(|| output.as_array())?;
+    let is_relation = pairs.iter().all(|pair| {
+        pair.as_array()
+            .is_some_and(|items| items.len() >= 2 && items[0].is_string() && items[1].is_string())
+    });
+    is_relation.then(|| {
+        pairs
+            .iter()
+            .filter_map(|pair| {
+                let pair = pair.as_array()?;
+                Some(format!("{},{}", pair[0].as_str()?, pair[1].as_str()?))
+            })
+            .collect()
+    })
+}
+
+impl OffloadLedger {
+    /// Overlay the measured cost from an execution receipt onto the matching
+    /// ledger entry, so totals reflect measured CPU cost rather than the
+    /// planner's estimate. No-op if the operation is not in the ledger.
+    pub fn record_measured(&mut self, receipt: &ExecutionReceipt) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.operation_id == receipt.operation_id)
+        {
+            let injected_tokens = entry
+                .injection_decision
+                .filter(|decision| decision.offload)
+                .map(|decision| decision.injected_tokens as f64)
+                .unwrap_or(0.0);
+            let prior_cpu = entry.selected.cpu_ms;
+            entry.selected = receipt.cost;
+            if !receipt.cpu_time_observation.is_observed() {
+                entry.selected.cpu_ms = prior_cpu;
+            }
+            entry.selected.prompt_tokens += injected_tokens;
+            entry.selected_executor = receipt.executor.clone();
+            entry.tokens_saved = (entry.baseline.tokens() - entry.selected.tokens()).max(0.0);
+            entry.gpu_seconds_saved =
+                (entry.baseline.gpu_seconds - receipt.cost.gpu_seconds).max(0.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{EdgeRecord, NodeRecord};
+    use crate::{CostEstimate, OffloadAxis, OperationPlanner, PhysicalCandidate, PlannerConfig};
+
+    #[test]
+    fn browser_voice_receipt_verifies_across_json_feature_sets() {
+        // Actual public-origin WebGPU playback, not a generated hash fixture.
+        let wire: Value =
+            serde_json::from_str(include_str!("../../fixtures/voice-webgpu-receipt.json")).unwrap();
+        let mut receipt: ExecutionReceipt =
+            serde_json::from_value(wire["execution"].clone()).unwrap();
+        assert_eq!(receipt.computed_hash(), receipt.receipt_hash);
+        assert!(receipt.verify_hash());
+        receipt.output["latency_ms"] = json!(15418);
+        assert!(!receipt.verify_hash());
+    }
+
+    #[test]
+    fn legacy_receipt_hash_remains_verifiable_but_not_mutable() {
+        let operation = Operation::new("legacy-order", OperationKind::NeuralSynthesis);
+        let mut receipt = ExecutionReceipt::finalize_with_model(
+            &operation,
+            ExecutorKind::Learned {
+                executor_id: "legacy".into(),
+                version: "v1".into(),
+            },
+            None,
+            CostEstimate::default(),
+            json!({"z": {"b": 1, "a": 2}, "a": 3}),
+        );
+        receipt.executor_id = Some("legacy".into());
+        receipt.executor_version = Some("v1".into());
+        receipt.receipt_hash = stable_hash(receipt.hash_payload());
+        assert!(receipt.verify_hash());
+        receipt.output["a"] = json!(4);
+        assert!(!receipt.verify_hash());
+    }
+
+    #[test]
+    fn receipt_cpu_observation_is_bound_by_current_and_legacy_hashes() {
+        let operation = Operation::new("cpu-observation", OperationKind::NeuralSynthesis);
+        let mut receipt = ExecutionReceipt::finalize_learned(
+            &operation,
+            "speech",
+            "v1",
+            CostEstimate::default(),
+            json!({}),
+            0.5,
+        );
+        let observed = receipt.clone();
+        receipt.cpu_time_observation = ObservationAvailability::Unobserved;
+        assert!(!receipt.verify_hash());
+        receipt.receipt_hash = stable_hash(receipt.hash_payload());
+        assert!(receipt.verify_hash());
+        receipt.cpu_time_observation = ObservationAvailability::Observed;
+        assert!(!receipt.verify_hash());
+        let mut current = observed.with_unobserved_cpu();
+        assert!(current.verify_hash());
+        current.cpu_time_observation = ObservationAvailability::Observed;
+        assert!(!current.verify_hash());
+    }
+
+    fn op_with_input(id: &str, kind: OperationKind, input: Value) -> Operation {
+        Operation {
+            input_key: input,
+            ..Operation::new(id, kind)
+        }
+    }
+
+    #[test]
+    fn predicate_executor_keeps_rows_above_threshold() {
+        let op = op_with_input(
+            "flt",
+            OperationKind::PredicateFilter,
+            json!({ "rows": [1, 2, 3, 4], "predicate": { "op": ">", "value": 2 } }),
+        );
+        let receipt = PredicateExecutor.execute(&op, &ExecutionContext::default());
+        assert_eq!(receipt.output["kept"], json!([3, 4]));
+        assert_eq!(receipt.output["output_count"], json!(2));
+        assert_eq!(receipt.cost.cpu_ms, 4.0);
+        assert_eq!(receipt.executor, ExecutorKind::CpuAffordance);
+    }
+
+    #[test]
+    fn reliability_executor_computes_beta_bernoulli_mean() {
+        let op = op_with_input(
+            "rel",
+            OperationKind::ProbabilisticReliability,
+            json!({ "corroborations": 3, "contradictions": 1 }),
+        );
+        let receipt = ReliabilityExecutor.execute(&op, &ExecutionContext::default());
+        // priors (1,1) + (3,1) -> Beta(4,2), mean 4/6.
+        assert_eq!(receipt.output["posterior_alpha"], json!(4.0));
+        assert_eq!(receipt.output["posterior_beta"], json!(2.0));
+        let mean = receipt.output["mean"].as_f64().unwrap();
+        assert!((mean - 4.0 / 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn datalog_executor_derives_transitive_closure() {
+        let op = op_with_input(
+            "dl",
+            OperationKind::DatalogDerivation,
+            json!({ "edges": [["a", "b"], ["b", "c"]] }),
+        );
+        let receipt = DatalogExecutor.execute(&op, &ExecutionContext::default());
+        let closure = receipt.output["closure"].as_array().unwrap();
+        // Base a->b, b->c plus the derived a->c.
+        assert!(closure.contains(&json!(["a", "c"])));
+        assert_eq!(receipt.output["derived_count"], json!(3));
+    }
+
+    #[test]
+    fn graph_executor_runs_pagerank_from_snapshot() {
+        let snapshot = GraphSnapshot {
+            version: 1,
+            nodes: vec![
+                NodeRecord::new("a", ["N"], json!({})),
+                NodeRecord::new("b", ["N"], json!({})),
+            ],
+            edges: vec![EdgeRecord::new("ab", "a", "LINKS", "b", json!({}))],
+        };
+        let op = Operation::new("rank", OperationKind::GraphPageRank);
+        let receipt = GraphExecutor.execute(&op, &ExecutionContext::with_snapshot(snapshot));
+        assert!(receipt.output["scores"]
+            .as_object()
+            .unwrap()
+            .contains_key("a"));
+        assert_eq!(receipt.cost.cpu_ms, 1.0); // one edge
+    }
+
+    #[test]
+    fn verification_executor_checks_claims() {
+        let snapshot = GraphSnapshot {
+            version: 3,
+            nodes: vec![NodeRecord::new("n:a", ["Thing"], json!({}))],
+            edges: vec![],
+        };
+        let op = op_with_input(
+            "ver",
+            OperationKind::VerificationCheck,
+            json!({ "checks": [{ "claim_id": "c1", "required_node_ids": ["n:a"] }] }),
+        );
+        let receipt = VerificationExecutor.execute(&op, &ExecutionContext::with_snapshot(snapshot));
+        assert_eq!(receipt.output["passed"], json!(true));
+        assert_eq!(receipt.executor, ExecutorKind::Verification);
+    }
+
+    #[test]
+    fn smt_executor_reports_minimal_named_conflict_when_backend_is_present() {
+        let Some(executor) = SmtExecutor::discover() else {
+            return;
+        };
+        let op = op_with_input(
+            "consistency",
+            OperationKind::ConstraintCheck,
+            json!({ "script": "
+                (set-logic QF_UF)
+                (declare-const p Bool)
+                (assert (! p :named claim-positive))
+                (assert (! (not p) :named claim-negative))
+                (assert (! true :named claim-compatible))
+            " }),
+        );
+
+        let receipt = executor.execute(&op, &ExecutionContext::default());
+
+        assert_eq!(receipt.output["status"], "unsat");
+        assert_eq!(
+            receipt.output["core"],
+            json!(["claim-positive", "claim-negative"])
+        );
+        assert_eq!(receipt.cost.quality, 1.0);
+        assert!(receipt.output["formula_hash"]
+            .as_str()
+            .is_some_and(|hash| hash.starts_with("sha256:")));
+        assert_eq!(receipt.output["limits"]["threads"], 1);
+    }
+
+    #[test]
+    fn smt_executor_proves_entailment_by_refuting_negation_when_backend_is_present() {
+        let Some(executor) = SmtExecutor::discover() else {
+            return;
+        };
+        let op = op_with_input(
+            "entailment",
+            OperationKind::ConstraintCheck,
+            json!({ "script": "
+                (set-logic QF_LIA)
+                (declare-const x Int)
+                (assert (! (> x 4) :named premise))
+                (assert (! (not (> x 0)) :named negated-conclusion))
+            " }),
+        );
+
+        let receipt = executor.execute(&op, &ExecutionContext::default());
+
+        assert_eq!(receipt.output["status"], "unsat");
+        assert_eq!(
+            receipt.output["core"],
+            json!(["premise", "negated-conclusion"])
+        );
+    }
+
+    #[test]
+    fn smt_executor_returns_counterexample_model_when_backend_is_present() {
+        let Some(executor) = SmtExecutor::discover() else {
+            return;
+        };
+        let op = op_with_input(
+            "counterexample",
+            OperationKind::ConstraintCheck,
+            json!({ "script": "
+                (set-logic QF_LIA)
+                (declare-const x Int)
+                (assert (! (not (> x 0)) :named negated-property))
+            " }),
+        );
+
+        let receipt = executor.execute(&op, &ExecutionContext::default());
+
+        assert_eq!(receipt.output["status"], "sat");
+        assert!(receipt.output["model"]["bindings"]["x"]["value"].is_number());
+    }
+
+    #[test]
+    fn smt_executor_names_disallowed_construct_in_invalid_receipt() {
+        let backend = smt::SmtBackendConfig::for_binary(PathBuf::from("z3"), 50, 0);
+        let op = op_with_input(
+            "invalid",
+            OperationKind::ConstraintCheck,
+            json!({ "script": "(assert true) (check-sat)" }),
+        );
+
+        let receipt = SmtExecutor::new(backend).execute(&op, &ExecutionContext::default());
+
+        assert_eq!(receipt.output["status"], "invalid");
+        assert_eq!(receipt.output["backend"], "z3");
+        assert!(receipt.output["backend_version"].is_null());
+        assert!(receipt.output["model"].is_null());
+        assert_eq!(receipt.output["core"], json!([]));
+        assert!(receipt.output["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("check-sat")));
+        assert_eq!(receipt.cost.quality, 0.0);
+    }
+
+    #[test]
+    fn invalid_solver_override_receipt_names_the_requested_backend() {
+        let backend = smt::SmtBackendConfig::for_binary(PathBuf::from("z3"), 50, 0);
+        let op = op_with_input(
+            "invalid-backend",
+            OperationKind::ConstraintCheck,
+            json!({
+                "claims": [{ "claim_id": "truth", "formula": "true" }],
+                "solver": { "backend": "not-a-solver" }
+            }),
+        );
+
+        let receipt = SmtExecutor::new(backend).execute(&op, &ExecutionContext::default());
+
+        assert_eq!(receipt.output["status"], "invalid");
+        assert_eq!(receipt.output["backend"], "not-a-solver");
+    }
+
+    #[test]
+    fn operation_backend_override_is_scoped_to_its_operation() {
+        let Some(backend_id) = ["z3", "cvc5"]
+            .into_iter()
+            .find_map(|backend| smt::discover_backend_named(backend, 500, 0).map(|_| backend))
+        else {
+            return;
+        };
+        let overridden = op_with_input(
+            "overridden",
+            OperationKind::ConstraintCheck,
+            json!({
+                "claims": [{ "claim_id": "truth", "formula": "true" }],
+                "solver": {
+                    "backend": backend_id,
+                    "time_limit_ms": 500,
+                    "seed": 0
+                }
+            }),
+        );
+        let sibling = op_with_input(
+            "sibling",
+            OperationKind::ConstraintCheck,
+            json!({ "claims": [{ "claim_id": "truth", "formula": "true" }] }),
+        );
+        let registry = ExecutorRegistry::new();
+        let context = ExecutionContext::default();
+
+        assert!(
+            execute_registered_or_operation_override(&registry, &overridden, &context).is_some()
+        );
+        assert!(execute_registered_or_operation_override(&registry, &sibling, &context).is_none());
+    }
+
+    #[test]
+    fn untrusted_solver_process_fields_neither_plan_nor_execute() {
+        let op = op_with_input(
+            "untrusted",
+            OperationKind::ConstraintCheck,
+            json!({
+                "claims": [{ "claim_id": "truth", "formula": "true" }],
+                "solver": { "binary": "/tmp/not-allowed", "args": ["--arbitrary"] }
+            }),
+        );
+
+        let run = execute_operations(vec![op], None, PlannerConfig::default());
+
+        assert!(matches!(
+            run.plan.steps[0].selected.executor,
+            ExecutorKind::CheapModel | ExecutorKind::ExpensiveModel
+        ));
+        assert!(run.receipts.is_empty());
+    }
+
+    #[test]
+    fn standing_constraint_fixtures_match_known_status_when_backend_is_present() {
+        let Some(executor) = SmtExecutor::discover() else {
+            return;
+        };
+        for fixture in [
+            "constraint_check_capsule_budget.json",
+            "constraint_check_graph_patch_safety.json",
+            "constraint_check_tenant_isolation.json",
+            "constraint_check_grant_export.json",
+        ] {
+            let document: Value = serde_json::from_str(
+                &std::fs::read_to_string(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("spec/fixtures")
+                        .join(fixture),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let op = op_with_input(
+                fixture,
+                OperationKind::ConstraintCheck,
+                json!({ "claims": document["claims"] }),
+            );
+            let receipt = executor.execute(&op, &ExecutionContext::default());
+            assert_eq!(
+                receipt.output["status"], document["expected_status"],
+                "fixture {fixture}"
+            );
+            if let Some(expected_core) = document.get("expected_core") {
+                assert_eq!(&receipt.output["core"], expected_core, "fixture {fixture}");
+            }
+        }
+    }
+
+    #[test]
+    fn ledger_totals_reflect_measured_cpu_cost_after_round_trip() {
+        let op = op_with_input(
+            "flt",
+            OperationKind::PredicateFilter,
+            json!({ "rows": [1, 2, 3, 4], "predicate": { "op": ">", "value": 2 } }),
+        );
+        let op = Operation {
+            estimated_rows: 4,
+            ..op
+        };
+        let plan = OperationPlanner::new(PlannerConfig::default()).plan(vec![op.clone()]);
+        assert_eq!(plan.steps[0].selected.executor, ExecutorKind::CpuAffordance);
+
+        let mut ledger = OffloadLedger::default();
+        ledger.record_plan(&plan);
+        let estimated_cpu = ledger.totals().selected_cpu_ms;
+
+        let receipt = ExecutorRegistry::with_default_cpu_arms()
+            .execute(&op, &ExecutionContext::default())
+            .expect("predicate executor runs");
+        ledger.record_measured(&receipt);
+        let measured_cpu = ledger.totals().selected_cpu_ms;
+
+        assert_ne!(
+            estimated_cpu, measured_cpu,
+            "measured should replace estimate"
+        );
+        assert_eq!(measured_cpu, receipt.cost.cpu_ms);
+        assert_eq!(measured_cpu, 4.0);
+    }
+
+    #[test]
+    fn code_exec_has_no_executor_and_plans_to_a_model() {
+        let registry = ExecutorRegistry::with_default_cpu_arms();
+        assert!(registry.executor_for(&OperationKind::CodeExec).is_none());
+
+        let op = Operation::new("code", OperationKind::CodeExec);
+        let plan = OperationPlanner::new(PlannerConfig::default()).plan(vec![op]);
+        let step = &plan.steps[0];
+        // Fell back to a model, but the receipt still records the symbolic axis.
+        assert!(matches!(
+            step.selected.executor,
+            ExecutorKind::CheapModel | ExecutorKind::ExpensiveModel
+        ));
+        assert_eq!(step.ledger_entry.axis, OffloadAxis::SymbolicOffload);
+        assert!(matches!(
+            step.ledger_entry.selected_executor,
+            ExecutorKind::CheapModel | ExecutorKind::ExpensiveModel
+        ));
+    }
+
+    struct SynthesisEchoExecutor;
+
+    impl OperationExecutor for SynthesisEchoExecutor {
+        fn supports(&self, kind: &OperationKind) -> bool {
+            *kind == OperationKind::NeuralSynthesis
+        }
+
+        fn execute(&self, op: &Operation, _ctx: &ExecutionContext) -> ExecutionReceipt {
+            ExecutionReceipt::finalize_with_model(
+                op,
+                ExecutorKind::CheapModel,
+                Some("fixture-synthesis".to_string()),
+                CostEstimate {
+                    quality: 1.0,
+                    ..CostEstimate::default()
+                },
+                json!({"received": op.input_key}),
+            )
+        }
+    }
+
+    fn registry_with_synthesis() -> ExecutorRegistry {
+        let mut registry = ExecutorRegistry::with_default_cpu_arms();
+        registry.register(Box::new(SynthesisEchoExecutor));
+        registry
+    }
+
+    #[test]
+    fn three_operation_pipeline_threads_results_in_topological_order() {
+        let filter = op_with_input(
+            "filter",
+            OperationKind::PredicateFilter,
+            json!({
+                "rows": [["a", "b", 2], ["b", "c", 3], ["x", "y", 0]],
+                "predicate": {"op": ">", "value": 1, "field": "/2"}
+            }),
+        );
+        let datalog = op_with_input(
+            "reach",
+            OperationKind::DatalogDerivation,
+            json!({"edges": {"$from": "filter", "path": "/kept"}}),
+        );
+        let synthesis = op_with_input(
+            "write",
+            OperationKind::NeuralSynthesis,
+            json!({"closure": {"$from": "reach", "path": "/closure"}}),
+        );
+
+        let run = execute_operations_with_registry(
+            vec![synthesis, datalog, filter],
+            None,
+            PlannerConfig::default(),
+            &registry_with_synthesis(),
+        );
+        let ids: Vec<&str> = run
+            .receipts
+            .iter()
+            .map(|receipt| receipt.operation_id.as_str())
+            .collect();
+        assert_eq!(ids, ["filter", "reach", "write"]);
+        assert_eq!(
+            run.resolved_inputs["reach"]["edges"],
+            json!([["a", "b", 2], ["b", "c", 3]])
+        );
+        assert!(run.resolved_inputs["write"]
+            .as_str()
+            .unwrap()
+            .contains("a,c"));
+    }
+
+    #[test]
+    fn execution_run_serialization_is_deterministic() {
+        let filter = op_with_input(
+            "filter",
+            OperationKind::PredicateFilter,
+            json!({
+                "rows": [["a", "b", 2], ["b", "c", 3]],
+                "predicate": {"op": ">", "value": 1, "field": "/2"}
+            }),
+        );
+        let reach = op_with_input(
+            "reach",
+            OperationKind::DatalogDerivation,
+            json!({"edges": {"$from": "filter", "path": "/kept"}}),
+        );
+        let write = op_with_input(
+            "write",
+            OperationKind::NeuralSynthesis,
+            json!({"closure": {"$from": "reach", "path": "/closure"}}),
+        );
+        let operations = vec![write, reach, filter];
+        let first = execute_operations_with_registry(
+            operations.clone(),
+            None,
+            PlannerConfig::default(),
+            &registry_with_synthesis(),
+        );
+        let second = execute_operations_with_registry(
+            operations,
+            None,
+            PlannerConfig::default(),
+            &registry_with_synthesis(),
+        );
+        for run in [&first, &second] {
+            let wire = serde_json::to_vec(run).unwrap();
+            let replay: ExecutionRun = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(serde_json::to_vec(&replay).unwrap(), wire);
+            assert!(replay.receipts.iter().all(ExecutionReceipt::verify_hash));
+        }
+        assert_eq!(first.resolved_inputs, second.resolved_inputs);
+        for (left, right) in first.receipts.iter().zip(&second.receipts) {
+            assert_eq!(left.operation_id, right.operation_id);
+            assert_eq!(left.executor, right.executor);
+            let mut a = left.output.clone();
+            let mut b = right.output.clone();
+            if left.kind == OperationKind::DatalogDerivation {
+                // Recorded elapsed time is evidence, not part of the pure result.
+                a["derivation_receipt"]["stats"]["wall_time_ns"] = json!(0);
+                b["derivation_receipt"]["stats"]["wall_time_ns"] = json!(0);
+            }
+            assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn missing_path_becomes_zero_quality_consumer_receipt() {
+        let filter = op_with_input(
+            "filter",
+            OperationKind::PredicateFilter,
+            json!({"rows": [1, 2], "predicate": {"op": ">", "value": 0}}),
+        );
+        let consumer = op_with_input(
+            "consumer",
+            OperationKind::DatalogDerivation,
+            json!({"edges": {"$from": "filter", "path": "/absent"}}),
+        );
+
+        let run = execute_operations(vec![consumer, filter], None, PlannerConfig::default());
+        let receipt = run
+            .receipts
+            .iter()
+            .find(|receipt| receipt.operation_id == "consumer")
+            .unwrap();
+        assert_eq!(receipt.cost.quality, 0.0);
+        assert_eq!(
+            receipt.error,
+            Some(BindingError::PathMissing {
+                operation_id: "filter".to_string(),
+                path: "/absent".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn injected_facts_keep_the_instruction_and_their_field_names() {
+        let reach = op_with_input(
+            "reach",
+            OperationKind::DatalogDerivation,
+            json!({"edges": [["a", "b"], ["b", "c"]]}),
+        );
+        let write = Operation {
+            input_key: json!({
+                "instruction": "Summarize the graph.",
+                "pair_count": {"$from": "reach", "path": "/derived_count"},
+            }),
+            ..Operation::new("write", OperationKind::NeuralSynthesis)
+        };
+        let run = execute_operations_with_registry(
+            vec![reach, write],
+            None,
+            PlannerConfig::default(),
+            &registry_with_synthesis(),
+        );
+        assert_eq!(
+            run.resolved_inputs["write"],
+            json!("Summarize the graph.\n\nExact facts:\npair_count: 3")
+        );
+    }
+
+    #[test]
+    fn a_truncated_fact_block_tells_the_model_it_is_partial() {
+        let block = FactBlock::canonical(["a,b".to_string(), "c,d".to_string()], 2);
+        assert!(block.truncated);
+        assert_eq!(
+            synthesis_prompt(&json!({"instruction": "Summarize."}), &block),
+            "Summarize.\n\nExact facts:\na,b\n(showing 1 of 2 facts; the rest did not fit the token budget)"
+        );
+    }
+
+    #[test]
+    fn small_fact_block_injects_and_is_priced_on_synthesis_ledger() {
+        let reach = op_with_input(
+            "reach",
+            OperationKind::DatalogDerivation,
+            json!({"edges": [["a", "b"], ["b", "c"]]}),
+        );
+        let write = Operation {
+            dependencies: vec!["reach".to_string()],
+            input_key: json!({"prompt": "original"}),
+            ..Operation::new("write", OperationKind::NeuralSynthesis)
+        };
+        let run = execute_operations_with_registry(
+            vec![reach, write],
+            None,
+            PlannerConfig::default(),
+            &registry_with_synthesis(),
+        );
+        let entry = run
+            .ledger
+            .entries
+            .iter()
+            .find(|entry| entry.operation_id == "write")
+            .unwrap();
+        let decision = entry.injection_decision.unwrap();
+        assert!(decision.offload);
+        assert!(decision.injected_tokens > 0);
+        assert_eq!(
+            entry.selected.prompt_tokens,
+            decision.injected_tokens as f64
+        );
+        assert_eq!(
+            entry.tokens_saved,
+            (entry.baseline.tokens() - entry.selected.tokens()).max(0.0)
+        );
+        assert!(run.resolved_inputs["write"]
+            .as_str()
+            .unwrap()
+            .contains("a,c"));
+        assert!(run.ledger.totals().selected_prompt_tokens >= decision.injected_tokens as f64);
+    }
+
+    #[test]
+    fn oversized_fact_block_declines_and_preserves_original_synthesis_input() {
+        let edges: Vec<Value> = (0..40)
+            .map(|index| json!([format!("n{index}"), format!("n{}", index + 1)]))
+            .collect();
+        let reach = op_with_input(
+            "reach",
+            OperationKind::DatalogDerivation,
+            json!({"edges": edges}),
+        );
+        let write = Operation {
+            dependencies: vec!["reach".to_string()],
+            input_key: json!({"prompt": "unchanged"}),
+            candidates: vec![
+                PhysicalCandidate::model(
+                    ExecutorKind::CheapModel,
+                    "cheap",
+                    CostEstimate {
+                        prompt_tokens: 10.0,
+                        quality: 0.8,
+                        ..CostEstimate::default()
+                    },
+                ),
+                PhysicalCandidate::model(
+                    ExecutorKind::ExpensiveModel,
+                    "frontier",
+                    CostEstimate {
+                        prompt_tokens: 20.0,
+                        quality: 0.95,
+                        ..CostEstimate::default()
+                    },
+                ),
+            ],
+            ..Operation::new("write", OperationKind::NeuralSynthesis)
+        };
+        let run = execute_operations_with_registry(
+            vec![reach, write],
+            None,
+            PlannerConfig::default(),
+            &registry_with_synthesis(),
+        );
+        let decision = run
+            .ledger
+            .entries
+            .iter()
+            .find(|entry| entry.operation_id == "write")
+            .unwrap()
+            .injection_decision
+            .unwrap();
+        assert!(!decision.offload);
+        assert_eq!(run.resolved_inputs["write"], json!({"prompt": "unchanged"}));
+    }
+}

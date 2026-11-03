@@ -1,0 +1,15 @@
+{
+  "executor": "cpu_affordance",
+  "affordance_id": "graph.pagerank",
+  "cost": {
+    "prompt_tokens": 0.0,
+    "completion_tokens": 0.0,
+    "gpu_seconds": 0.0,
+    "cpu_ms": 6.0,
+    "latency_ms": 0.0,
+    "quality": 1.0
+  },
+  "notes": [
+    "cpu-exact"
+  ]
+}

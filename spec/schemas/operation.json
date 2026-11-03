@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://travisgilbert.dev/compute-offload/schemas/operation.json",
+  "title": "operation",
+  "type": "object",
+  "required": [
+    "operation_id",
+    "kind",
+    "description",
+    "input_key",
+    "estimated_rows",
+    "selectivity",
+    "quality_floor",
+    "dependencies",
+    "candidates"
+  ],
+  "properties": {
+    "operation_id": {
+      "type": "string"
+    },
+    "kind": {
+      "enum": [
+        "predicate_filter",
+        "datalog_derivation",
+        "probabilistic_reliability",
+        "constraint_check",
+        "graph_page_rank",
+        "graph_community",
+        "graph_shortest_path",
+        "neural_synthesis",
+        "verification_check",
+        "code_synthesis_surrogate",
+        "code_exec",
+        "set_intersection",
+        "adamic_adar"
+      ]
+    },
+    "description": {
+      "type": "string"
+    },
+    "input_key": true,
+    "estimated_rows": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "selectivity": {
+      "type": "number"
+    },
+    "quality_floor": {
+      "type": "number"
+    },
+    "fusion_key": {
+      "type": "string"
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "candidates": {
+      "type": "array"
+    }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,30 @@
+{
+  "operation_id": "reach",
+  "kind": "datalog_derivation",
+  "executor": "cpu_affordance",
+  "cost": {
+    "prompt_tokens": 0.0,
+    "completion_tokens": 0.0,
+    "gpu_seconds": 0.0,
+    "cpu_ms": 6.0,
+    "latency_ms": 0.0,
+    "quality": 1.0
+  },
+  "output": {
+    "closure": [
+      [
+        "a",
+        "b"
+      ],
+      [
+        "a",
+        "c"
+      ],
+      [
+        "b",
+        "c"
+      ]
+    ]
+  },
+  "receipt_hash": "sha256:ghi"
+}

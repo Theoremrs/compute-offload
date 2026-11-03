@@ -1,0 +1,26 @@
+{
+  "ledger_id": "sha256:abc",
+  "graph_version": 9,
+  "operation_id": "rank",
+  "axis": "symbolic_offload",
+  "selected_executor": "cpu_affordance",
+  "baseline": {
+    "prompt_tokens": 600.0,
+    "completion_tokens": 250.0,
+    "gpu_seconds": 0.08,
+    "cpu_ms": 0.0,
+    "latency_ms": 1200.0,
+    "quality": 0.92
+  },
+  "selected": {
+    "prompt_tokens": 0.0,
+    "completion_tokens": 0.0,
+    "gpu_seconds": 0.0,
+    "cpu_ms": 6.0,
+    "latency_ms": 0.0,
+    "quality": 1.0
+  },
+  "tokens_saved": 850.0,
+  "gpu_seconds_saved": 0.08,
+  "cost_source": "static_default"
+}

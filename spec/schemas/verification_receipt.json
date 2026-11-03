@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://travisgilbert.dev/compute-offload/schemas/verification_receipt.json",
+  "title": "verification_receipt",
+  "type": "object",
+  "required": [
+    "receipt_hash",
+    "graph_version",
+    "passed",
+    "checked_claims",
+    "issues"
+  ],
+  "properties": {
+    "receipt_hash": {
+      "type": "string"
+    },
+    "graph_version": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "checked_claims": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "claim_id",
+          "reason"
+        ],
+        "properties": {
+          "claim_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

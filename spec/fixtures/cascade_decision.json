@@ -1,0 +1,17 @@
+{
+  "selected_model_id": "frontier",
+  "selected_cost": {
+    "prompt_tokens": 600.0,
+    "completion_tokens": 250.0,
+    "gpu_seconds": 0.08,
+    "cpu_ms": 0.0,
+    "latency_ms": 1200.0,
+    "quality": 0.92
+  },
+  "calibrated_confidence": 1.0,
+  "escalated_models": [
+    "cheap"
+  ],
+  "quality_floor_met": true,
+  "calibrator_version": 1
+}

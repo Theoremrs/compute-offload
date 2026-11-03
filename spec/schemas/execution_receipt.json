@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://travisgilbert.dev/compute-offload/schemas/execution_receipt.json",
+  "title": "execution_receipt",
+  "type": "object",
+  "required": [
+    "operation_id",
+    "kind",
+    "executor",
+    "cost",
+    "output",
+    "receipt_hash"
+  ],
+  "properties": {
+    "operation_id": {
+      "type": "string"
+    },
+    "kind": {
+      "enum": [
+        "predicate_filter",
+        "datalog_derivation",
+        "probabilistic_reliability",
+        "constraint_check",
+        "graph_page_rank",
+        "graph_community",
+        "graph_shortest_path",
+        "neural_synthesis",
+        "verification_check",
+        "code_synthesis_surrogate",
+        "code_exec",
+        "set_intersection",
+        "adamic_adar"
+      ]
+    },
+    "executor": {
+      "oneOf": [
+        {
+          "enum": [
+            "cache",
+            "cpu_affordance",
+            "cheap_model",
+            "expensive_model",
+            "verification_affordance"
+          ]
+        },
+        {
+          "type": "object",
+          "required": [
+            "learned"
+          ],
+          "properties": {
+            "learned": {
+              "type": "object",
+              "required": [
+                "executor_id",
+                "version"
+              ],
+              "properties": {
+                "executor_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "version": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "model_id": {
+      "type": "string"
+    },
+    "cost": {
+      "type": "object",
+      "required": [
+        "prompt_tokens",
+        "completion_tokens",
+        "gpu_seconds",
+        "cpu_ms",
+        "latency_ms",
+        "quality"
+      ],
+      "properties": {
+        "prompt_tokens": {
+          "type": "number"
+        },
+        "completion_tokens": {
+          "type": "number"
+        },
+        "gpu_seconds": {
+          "type": "number"
+        },
+        "cpu_ms": {
+          "type": "number"
+        },
+        "latency_ms": {
+          "type": "number"
+        },
+        "quality": {
+          "type": "number"
+        }
+      }
+    },
+    "output": true,
+    "error": {
+      "type": "object",
+      "required": [
+        "error",
+        "detail"
+      ],
+      "properties": {
+        "error": {
+          "enum": [
+            "unknown_producer",
+            "path_missing",
+            "producer_failed"
+          ]
+        },
+        "detail": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": true
+    },
+    "receipt_hash": {
+      "type": "string"
+    },
+    "executor_id": {
+      "type": "string"
+    },
+    "executor_version": {
+      "type": "string"
+    },
+    "fitness": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "cpu_time_observation": {
+      "enum": [
+        "observed",
+        "unobserved"
+      ],
+      "description": "Omitted retains the v0 observed contract. Unobserved CPU never replaces an estimate or trains the cost store."
+    }
+  },
+  "additionalProperties": true,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "executor": {
+            "type": "object",
+            "required": [
+              "learned"
+            ]
+          }
+        },
+        "required": [
+          "executor"
+        ]
+      },
+      "then": {
+        "required": [
+          "executor_id",
+          "executor_version"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "fitness"
+            ]
+          },
+          {
+            "properties": {
+              "executor": {
+                "properties": {
+                  "learned": {
+                    "properties": {
+                      "executor_id": {
+                        "enum": [
+                          "tts.chatterbox",
+                          "stt.parakeet-unified"
+                        ]
+                      }
+                    }
+                  }
+                }
+              },
+              "output": {
+                "type": "object",
+                "required": [
+                  "learned_domain",
+                  "fitness_status"
+                ],
+                "properties": {
+                  "learned_domain": {
+                    "const": "speech"
+                  },
+                  "fitness_status": {
+                    "const": "unmeasured"
+                  }
+                }
+              },
+              "cost": {
+                "properties": {
+                  "quality": {
+                    "const": 0
+                  }
+                }
+              }
+            },
+            "not": {
+              "required": [
+                "fitness"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

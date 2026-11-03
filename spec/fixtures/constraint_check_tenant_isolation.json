@@ -1,0 +1,18 @@
+{
+  "logic": "QF_LIA",
+  "claims": [
+    {
+      "claim_id": "request_matches_record_tenant",
+      "formula": "(let ((request_tenant 101) (record_tenant 101)) (= request_tenant record_tenant))"
+    },
+    {
+      "claim_id": "tenant_partitions_distinct",
+      "formula": "(let ((tenant_a 101) (tenant_b 202)) (distinct tenant_a tenant_b))"
+    },
+    {
+      "claim_id": "cross_tenant_reads_absent",
+      "formula": "(let ((cross_tenant_reads 0)) (= cross_tenant_reads 0))"
+    }
+  ],
+  "expected_status": "sat"
+}

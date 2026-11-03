@@ -1,0 +1,1935 @@
+//! Typed constraint-optimisation templates backed by Pumpkin 0.3.
+//!
+//! Pumpkin is deliberately contained in this module. The public input and
+//! receipt types, plus [`ConstraintSolverBackend`], are owned by
+//! `compute-offload`; upgrading Pumpkin cannot leak its pre-1.0 types into the
+//! planner or protocol surfaces.
+//!
+//! Values are represented in milli-units. Inputs whose field is suffixed with
+//! `_scaled` are already multiplied by [`INTEGER_SCALE_FACTOR`]; receipts carry
+//! both that exact integer and a fixed three-decimal rendering.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write as _};
+use std::fs;
+use std::io::{self, Write as IoWrite};
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use pumpkin_solver::conflict_resolvers::resolvers::ResolutionResolver;
+use pumpkin_solver::core::optimisation::linear_sat_unsat::LinearSatUnsat;
+use pumpkin_solver::core::optimisation::OptimisationDirection;
+use pumpkin_solver::core::options::SolverOptions;
+use pumpkin_solver::core::predicates::PredicateConstructor;
+use pumpkin_solver::core::proof::ProofLog;
+use pumpkin_solver::core::results::{
+    OptimisationResult, ProblemSolution, Solution, SolutionReference,
+};
+use pumpkin_solver::core::termination::TimeBudget;
+use pumpkin_solver::core::variables::{DomainId, TransformableVariable};
+use pumpkin_solver::core::DefaultBrancher;
+use pumpkin_solver::propagators::disjunctive::ArgDisjunctiveTask;
+use pumpkin_solver::Solver;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::{ExecutionContext, ExecutionReceipt, OperationExecutor};
+use crate::{CostEstimate, ExecutorKind, Operation, OperationKind};
+
+/// Fixed-point scale for all valuation fields.
+pub const INTEGER_SCALE_FACTOR: u64 = 1_000;
+
+const BACKEND_ID: &str = "pumpkin";
+const BACKEND_VERSION: &str = "0.3.0";
+pub const DEFAULT_CP_TIME_LIMIT_MS: u64 = 5_000;
+const PROOF_MEDIA_TYPE: &str = "application/vnd.pumpkin.drcp";
+pub const PROOF_ARTIFACT_DIR_ENV: &str = "COMPUTE_OFFLOAD_PROOF_ARTIFACT_DIR";
+static PROOF_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_PROOF_ARTIFACT_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PackProblem {
+    pub items: Vec<PackItem>,
+    pub budget: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PackItem {
+    pub id: String,
+    pub cost: u64,
+    /// Value in milli-units (the unscaled value multiplied by 1000).
+    pub value_scaled: u64,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub excludes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ScheduleProblem {
+    pub tasks: Vec<ScheduleTask>,
+    pub capacity: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ScheduleTask {
+    pub id: String,
+    pub duration: u64,
+    #[serde(default = "default_one")]
+    pub demand: u64,
+    #[serde(default)]
+    pub earliest_start: u64,
+    #[serde(default)]
+    pub latest_start: Option<u64>,
+    #[serde(default)]
+    pub pinned_start: Option<u64>,
+    #[serde(default)]
+    pub precedences: Vec<String>,
+    /// Tasks with the same group use Pumpkin's `disjunctive_strict` global.
+    #[serde(default)]
+    pub disjunctive_group: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AssignProblem {
+    pub tasks: Vec<String>,
+    pub agents: Vec<Agent>,
+    #[serde(default)]
+    pub forbidden: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Agent {
+    pub id: String,
+    #[serde(default = "default_one")]
+    pub capacity: u64,
+    /// Per-task value in milli-units. Missing tasks have value zero.
+    #[serde(default)]
+    pub values_scaled: BTreeMap<String, u64>,
+}
+
+const fn default_one() -> u64 {
+    1
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "template", rename_all = "snake_case")]
+pub enum ConstraintOptimizeInput {
+    Pack(PackProblem),
+    Schedule(ScheduleProblem),
+    Assign(AssignProblem),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CpStatus {
+    Optimal,
+    Feasible,
+    Infeasible,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CpErrorCode {
+    InvalidInput,
+    NumericOverflow,
+    BackendFailure,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CpError {
+    pub code: CpErrorCode,
+    pub field: String,
+    pub message: String,
+}
+
+impl CpError {
+    fn invalid(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: CpErrorCode::InvalidInput,
+            field: field.into(),
+            message: message.into(),
+        }
+    }
+
+    fn overflow(field: impl Into<String>, value: u64) -> Self {
+        let field = field.into();
+        Self {
+            code: CpErrorCode::NumericOverflow,
+            message: format!("{field}={value} exceeds Pumpkin's signed 32-bit domain"),
+            field,
+        }
+    }
+
+    fn backend(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: CpErrorCode::BackendFailure,
+            field: field.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for CpError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.field, self.message)
+    }
+}
+
+impl std::error::Error for CpError {}
+
+/// Content-addressed reference to a stored DRCP proof. Proof bytes never ride
+/// the operation receipt; callers retrieve them through
+/// [`load_proof_artifact`], which verifies both the reference hash and length.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ProofArtifactRef {
+    pub content_ref: String,
+    pub media_type: String,
+    pub byte_len: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CpOutcome {
+    pub status: CpStatus,
+    pub template: String,
+    pub objective: Option<Value>,
+    pub solution: Value,
+    pub constraint_slack: Value,
+    pub proof: Option<ProofArtifactRef>,
+    pub work_units: u64,
+    pub time_limit_ms: u64,
+}
+
+/// Executor-local seam which prevents Pumpkin's pre-1.0 API from escaping.
+pub trait ConstraintSolverBackend {
+    fn optimise_pack(&self, problem: &PackProblem) -> Result<CpOutcome, CpError>;
+    fn optimise_schedule(&self, problem: &ScheduleProblem) -> Result<CpOutcome, CpError>;
+    fn optimise_assign(&self, problem: &AssignProblem) -> Result<CpOutcome, CpError>;
+
+    fn time_limit_ms(&self) -> Option<u64> {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PumpkinBackend {
+    time_limit_ms: u64,
+}
+
+impl Default for PumpkinBackend {
+    fn default() -> Self {
+        Self {
+            time_limit_ms: DEFAULT_CP_TIME_LIMIT_MS,
+        }
+    }
+}
+
+impl PumpkinBackend {
+    pub fn with_time_limit_ms(time_limit_ms: u64) -> Self {
+        Self { time_limit_ms }
+    }
+}
+
+#[derive(Debug)]
+pub struct ConstraintOptimizeExecutor<B = PumpkinBackend> {
+    backend: B,
+}
+
+impl Default for ConstraintOptimizeExecutor<PumpkinBackend> {
+    fn default() -> Self {
+        Self {
+            backend: PumpkinBackend::default(),
+        }
+    }
+}
+
+impl<B> ConstraintOptimizeExecutor<B> {
+    pub fn with_backend(backend: B) -> Self {
+        Self { backend }
+    }
+}
+
+impl<B: ConstraintSolverBackend> OperationExecutor for ConstraintOptimizeExecutor<B> {
+    fn supports(&self, kind: &OperationKind) -> bool {
+        matches!(kind, OperationKind::ConstraintOptimize)
+    }
+
+    fn execute(&self, op: &Operation, _ctx: &ExecutionContext) -> ExecutionReceipt {
+        let request = serde_json::from_value::<ConstraintOptimizeInput>(op.input_key.clone())
+            .map_err(|error| CpError::invalid("input_key", error.to_string()));
+        let result = request.and_then(|request| match request {
+            ConstraintOptimizeInput::Pack(problem) => self.backend.optimise_pack(&problem),
+            ConstraintOptimizeInput::Schedule(problem) => self.backend.optimise_schedule(&problem),
+            ConstraintOptimizeInput::Assign(problem) => self.backend.optimise_assign(&problem),
+        });
+
+        match result {
+            Ok(outcome) => {
+                let quality = match outcome.status {
+                    CpStatus::Optimal | CpStatus::Infeasible => 1.0,
+                    CpStatus::Feasible => 0.9,
+                    CpStatus::Unknown => 0.0,
+                };
+                let cost = CostEstimate {
+                    cpu_ms: outcome.work_units as f64,
+                    quality,
+                    ..CostEstimate::default()
+                };
+                ExecutionReceipt::finalize(
+                    op,
+                    ExecutorKind::CpuAffordance,
+                    cost,
+                    json!({
+                        "backend": { "id": BACKEND_ID, "version": BACKEND_VERSION },
+                        "integer_scale_factor": INTEGER_SCALE_FACTOR,
+                        "status": outcome.status,
+                        "template": outcome.template,
+                        "objective": outcome.objective,
+                        "solution": outcome.solution,
+                        "constraint_slack": outcome.constraint_slack,
+                        "proof": outcome.proof,
+                        "work_units": outcome.work_units,
+                        "limits": { "time_limit_ms": outcome.time_limit_ms },
+                    }),
+                )
+            }
+            Err(error) => ExecutionReceipt::finalize(
+                op,
+                ExecutorKind::CpuAffordance,
+                CostEstimate {
+                    quality: 0.0,
+                    ..CostEstimate::default()
+                },
+                json!({
+                    "backend": { "id": BACKEND_ID, "version": BACKEND_VERSION },
+                    "integer_scale_factor": INTEGER_SCALE_FACTOR,
+                    "status": "invalid",
+                    "objective": Value::Null,
+                    "solution": {},
+                    "constraint_slack": { "constraints": [] },
+                    "proof": Value::Null,
+                    "limits": { "time_limit_ms": self.backend.time_limit_ms() },
+                    "error": error,
+                }),
+            ),
+        }
+    }
+}
+
+impl ConstraintSolverBackend for PumpkinBackend {
+    fn time_limit_ms(&self) -> Option<u64> {
+        Some(self.time_limit_ms)
+    }
+
+    fn optimise_pack(&self, problem: &PackProblem) -> Result<CpOutcome, CpError> {
+        validate_pack(problem)?;
+
+        let item_index = index_unique(problem.items.iter().map(|item| item.id.as_str()), "items")?;
+        let exclusions = collect_exclusions(problem, &item_index)?;
+        let objective_upper = checked_sum(
+            "items.value_scaled",
+            problem.items.iter().map(|item| item.value_scaled),
+        )?;
+        let budget = checked_i32("budget", problem.budget)?;
+
+        let (raw, proof) = with_proof(problem, |solver| {
+            let decisions = problem
+                .items
+                .iter()
+                .enumerate()
+                .map(|(index, _)| solver.new_named_bounded_integer(0, 1, format!("pack_{index}")))
+                .collect::<Vec<_>>();
+            let objective = solver.new_named_bounded_integer(0, objective_upper, "pack_objective");
+
+            let budget_terms = decisions
+                .iter()
+                .zip(&problem.items)
+                .map(|(decision, item)| {
+                    checked_i32("items.cost", item.cost).map(|cost| decision.scaled(cost))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let tag = solver.new_constraint_tag();
+            let _ = solver
+                .add_constraint(pumpkin_solver::less_than_or_equals(
+                    budget_terms,
+                    budget,
+                    tag,
+                ))
+                .post();
+
+            let mut objective_terms = decisions
+                .iter()
+                .zip(&problem.items)
+                .map(|(decision, item)| {
+                    checked_i32("items.value_scaled", item.value_scaled)
+                        .map(|value| decision.scaled(value))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            objective_terms.push(objective.scaled(-1));
+            let tag = solver.new_constraint_tag();
+            let _ = solver
+                .add_constraint(pumpkin_solver::equals(objective_terms, 0, tag))
+                .post();
+
+            for (decision, item) in decisions.iter().zip(&problem.items) {
+                if item.pinned {
+                    let tag = solver.new_constraint_tag();
+                    let _ = solver.add_clause([decision.equality_predicate(1)], tag);
+                }
+            }
+
+            for &(left, right) in &exclusions {
+                let tag = solver.new_constraint_tag();
+                let _ = solver.add_clause(
+                    [
+                        decisions[left].disequality_predicate(1),
+                        decisions[right].disequality_predicate(1),
+                    ],
+                    tag,
+                );
+            }
+
+            let (status, solution) = optimise(
+                solver,
+                objective,
+                OptimisationDirection::Maximise,
+                self.time_limit_ms,
+            );
+            let work_units = (decisions.len()
+                + 1
+                + 2
+                + exclusions.len()
+                + problem.items.iter().filter(|item| item.pinned).count())
+                as u64;
+            let Some(solution) = solution else {
+                return Ok(RawOutcome::empty(status, work_units));
+            };
+
+            let mut chosen = decisions
+                .iter()
+                .zip(&problem.items)
+                .filter(|(decision, _)| solution.get_integer_value(**decision) == 1)
+                .map(|(_, item)| item.id.clone())
+                .collect::<Vec<_>>();
+            chosen.sort();
+            let chosen_set = chosen.iter().cloned().collect::<BTreeSet<_>>();
+            let used_budget = problem
+                .items
+                .iter()
+                .filter(|item| chosen_set.contains(&item.id))
+                .map(|item| item.cost)
+                .sum::<u64>();
+            let remaining_budget = problem.budget.saturating_sub(used_budget);
+            let objective_scaled = solution.get_integer_value(objective) as u64;
+
+            let mut item_slack = problem
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !chosen_set.contains(&item.id))
+                .map(|(index, item)| {
+                    let excluded_by = exclusions
+                        .iter()
+                        .filter_map(|&(left, right)| {
+                            let other = if left == index {
+                                right
+                            } else if right == index {
+                                left
+                            } else {
+                                return None;
+                            };
+                            let other_id = &problem.items[other].id;
+                            chosen_set.contains(other_id).then(|| other_id.clone())
+                        })
+                        .collect::<Vec<_>>();
+                    json!({
+                        "item_id": item.id,
+                        "cost": item.cost,
+                        "cost_minus_remaining_budget": item.cost as i128 - remaining_budget as i128,
+                        "fits_remaining_budget": item.cost <= remaining_budget,
+                        "excluded_by_selected": excluded_by,
+                    })
+                })
+                .collect::<Vec<_>>();
+            item_slack
+                .sort_by(|left, right| left["item_id"].as_str().cmp(&right["item_id"].as_str()));
+
+            let mut constraint_slack = vec![
+                json!({
+                    "id": "budget",
+                    "slack": remaining_budget,
+                }),
+                json!({
+                    "id": "objective_definition",
+                    "kind": "equality",
+                    "lhs": objective_scaled,
+                    "rhs": objective_scaled,
+                    "slack": 0,
+                }),
+            ];
+            for (index, item) in problem.items.iter().enumerate() {
+                if item.pinned {
+                    constraint_slack.push(json!({
+                        "id": format!("pinned:{}", item.id),
+                        "kind": "equality",
+                        "lhs": solution.get_integer_value(decisions[index]),
+                        "rhs": 1,
+                        "slack": (solution.get_integer_value(decisions[index]) - 1).unsigned_abs(),
+                    }));
+                }
+            }
+            for &(left, right) in &exclusions {
+                let used = solution.get_integer_value(decisions[left])
+                    + solution.get_integer_value(decisions[right]);
+                constraint_slack.push(json!({
+                    "id": format!(
+                        "excludes:{}:{}",
+                        problem.items[left].id,
+                        problem.items[right].id
+                    ),
+                    "kind": "less_than_or_equal",
+                    "lhs": used,
+                    "rhs": 1,
+                    "slack": (1 - used).max(0),
+                }));
+            }
+            constraint_slack.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+
+            Ok(RawOutcome {
+                status,
+                objective: Some(scaled_objective(objective_scaled)),
+                solution: json!({
+                    "chosen": chosen,
+                    "used_budget": used_budget,
+                    "remaining_budget": remaining_budget,
+                }),
+                slack: json!({
+                    "constraints": constraint_slack,
+                    "items": item_slack,
+                }),
+                work_units,
+            })
+        })?;
+
+        raw.finish("pack", proof, self.time_limit_ms)
+    }
+
+    fn optimise_schedule(&self, problem: &ScheduleProblem) -> Result<CpOutcome, CpError> {
+        validate_schedule(problem)?;
+        let task_index = index_unique(problem.tasks.iter().map(|task| task.id.as_str()), "tasks")?;
+        let capacity = checked_i32("capacity", problem.capacity)?;
+        let duration_sum = checked_sum(
+            "tasks.duration",
+            problem.tasks.iter().map(|task| task.duration),
+        )? as u64;
+        let latest_bound = problem
+            .tasks
+            .iter()
+            .flat_map(|task| {
+                [
+                    Some(task.earliest_start),
+                    task.latest_start,
+                    task.pinned_start,
+                ]
+            })
+            .flatten()
+            .max()
+            .unwrap_or(0)
+            .checked_add(duration_sum)
+            .ok_or_else(|| CpError::overflow("schedule.horizon", u64::MAX))?;
+        let horizon = checked_i32("schedule.horizon", latest_bound)?;
+
+        let (raw, proof) = with_proof(problem, |solver| {
+            let starts = problem
+                .tasks
+                .iter()
+                .enumerate()
+                .map(|(index, task)| {
+                    let lower = checked_i32("tasks.earliest_start", task.earliest_start)?;
+                    let upper = checked_i32(
+                        "tasks.latest_start",
+                        task.latest_start.unwrap_or(latest_bound),
+                    )?;
+                    if lower > upper {
+                        return Err(CpError::invalid(
+                            format!("tasks[{index}].latest_start"),
+                            "must not be below earliest_start",
+                        ));
+                    }
+                    Ok(solver.new_named_bounded_integer(lower, upper, format!("schedule_{index}")))
+                })
+                .collect::<Result<Vec<_>, CpError>>()?;
+            let makespan = solver.new_named_bounded_integer(0, horizon, "schedule_makespan");
+
+            let durations = problem
+                .tasks
+                .iter()
+                .map(|task| checked_i32("tasks.duration", task.duration))
+                .collect::<Result<Vec<_>, _>>()?;
+            let demands = problem
+                .tasks
+                .iter()
+                .map(|task| checked_i32("tasks.demand", task.demand))
+                .collect::<Result<Vec<_>, _>>()?;
+
+            if !starts.is_empty() {
+                let tag = solver.new_constraint_tag();
+                let _ = solver
+                    .add_constraint(pumpkin_solver::cumulative(
+                        starts.clone(),
+                        durations.clone(),
+                        demands,
+                        capacity,
+                        tag,
+                    ))
+                    .post();
+            }
+
+            let mut groups = BTreeMap::<&str, Vec<usize>>::new();
+            for (index, task) in problem.tasks.iter().enumerate() {
+                if let Some(group) = task.disjunctive_group.as_deref() {
+                    groups.entry(group).or_default().push(index);
+                }
+            }
+            for indices in groups.values().filter(|indices| indices.len() > 1) {
+                let tasks = indices
+                    .iter()
+                    .map(|&index| ArgDisjunctiveTask {
+                        start_time: starts[index],
+                        processing_time: durations[index],
+                    })
+                    .collect::<Vec<_>>();
+                let tag = solver.new_constraint_tag();
+                let _ = solver
+                    .add_constraint(pumpkin_solver::disjunctive_strict(tasks, tag))
+                    .post();
+            }
+
+            let mut precedence_count = 0usize;
+            for (task_index_value, task) in problem.tasks.iter().enumerate() {
+                for predecessor in &task.precedences {
+                    let predecessor_index = task_index[predecessor.as_str()];
+                    let terms = vec![
+                        starts[predecessor_index].scaled(1),
+                        starts[task_index_value].scaled(-1),
+                    ];
+                    let tag = solver.new_constraint_tag();
+                    let _ = solver
+                        .add_constraint(pumpkin_solver::less_than_or_equals(
+                            terms,
+                            -durations[predecessor_index],
+                            tag,
+                        ))
+                        .post();
+                    precedence_count += 1;
+                }
+            }
+
+            for (start, task) in starts.iter().zip(&problem.tasks) {
+                if let Some(pinned_start) = task.pinned_start {
+                    let pinned_start = checked_i32("tasks.pinned_start", pinned_start)?;
+                    let tag = solver.new_constraint_tag();
+                    let _ = solver
+                        .add_constraint(pumpkin_solver::equals(vec![*start], pinned_start, tag))
+                        .post();
+                }
+            }
+
+            for (start, duration) in starts.iter().zip(&durations) {
+                let tag = solver.new_constraint_tag();
+                let _ = solver
+                    .add_constraint(pumpkin_solver::less_than_or_equals(
+                        vec![start.scaled(1), makespan.scaled(-1)],
+                        -*duration,
+                        tag,
+                    ))
+                    .post();
+            }
+
+            let (status, solution) = optimise(
+                solver,
+                makespan,
+                OptimisationDirection::Minimise,
+                self.time_limit_ms,
+            );
+            let work_units = (starts.len()
+                + 1
+                + starts.len()
+                + precedence_count
+                + groups.values().filter(|indices| indices.len() > 1).count()
+                + usize::from(!starts.is_empty())
+                + problem
+                    .tasks
+                    .iter()
+                    .filter(|task| task.pinned_start.is_some())
+                    .count()) as u64;
+            let Some(solution) = solution else {
+                return Ok(RawOutcome::empty(status, work_units));
+            };
+
+            let mut scheduled = starts
+                .iter()
+                .zip(&problem.tasks)
+                .map(|(start, task)| {
+                    let start = solution.get_integer_value(*start) as u64;
+                    json!({
+                        "task_id": task.id,
+                        "start": start,
+                        "end": start + task.duration,
+                    })
+                })
+                .collect::<Vec<_>>();
+            scheduled
+                .sort_by(|left, right| left["task_id"].as_str().cmp(&right["task_id"].as_str()));
+
+            let makespan_value = solution.get_integer_value(makespan) as u64;
+            let peak_usage = peak_usage(&scheduled, problem);
+            let mut constraints = vec![json!({
+                "id": "capacity",
+                "kind": "cumulative_capacity",
+                "lhs": peak_usage,
+                "rhs": problem.capacity,
+                "slack": problem.capacity.saturating_sub(peak_usage),
+            })];
+            for (group, indices) in &groups {
+                if indices.len() < 2 {
+                    continue;
+                }
+                let mut intervals = indices
+                    .iter()
+                    .map(|index| {
+                        let task = &problem.tasks[*index];
+                        (
+                            schedule_start(&scheduled, &task.id),
+                            schedule_end(&scheduled, &task.id),
+                            task.id.as_str(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                intervals
+                    .sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.2.cmp(right.2)));
+                let minimum_gap = intervals
+                    .windows(2)
+                    .map(|pair| pair[1].0.saturating_sub(pair[0].1))
+                    .min()
+                    .unwrap_or(0);
+                constraints.push(json!({
+                    "id": format!("disjunctive:{group}"),
+                    "kind": "disjunctive",
+                    "lhs": minimum_gap,
+                    "rhs": 0,
+                    "slack": minimum_gap,
+                }));
+            }
+            for task in &problem.tasks {
+                let task_start = schedule_start(&scheduled, &task.id);
+                let task_end = schedule_end(&scheduled, &task.id);
+                for predecessor in &task.precedences {
+                    let predecessor_end = schedule_end(&scheduled, predecessor);
+                    constraints.push(json!({
+                        "id": format!("precedence:{predecessor}->{}", task.id),
+                        "kind": "less_than_or_equal",
+                        "lhs": predecessor_end,
+                        "rhs": task_start,
+                        "slack": task_start.saturating_sub(predecessor_end),
+                    }));
+                }
+                if let Some(pinned_start) = task.pinned_start {
+                    constraints.push(json!({
+                        "id": format!("pinned_start:{}", task.id),
+                        "kind": "equality",
+                        "lhs": task_start,
+                        "rhs": pinned_start,
+                        "slack": task_start.abs_diff(pinned_start),
+                    }));
+                }
+                constraints.push(json!({
+                    "id": format!("makespan:{}", task.id),
+                    "kind": "less_than_or_equal",
+                    "lhs": task_end,
+                    "rhs": makespan_value,
+                    "slack": makespan_value.saturating_sub(task_end),
+                }));
+            }
+            constraints.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+
+            Ok(RawOutcome {
+                status,
+                objective: Some(json!({ "kind": "makespan", "value": makespan_value })),
+                solution: json!({ "tasks": scheduled, "makespan": makespan_value }),
+                slack: json!({ "constraints": constraints }),
+                work_units,
+            })
+        })?;
+
+        raw.finish("schedule", proof, self.time_limit_ms)
+    }
+
+    fn optimise_assign(&self, problem: &AssignProblem) -> Result<CpOutcome, CpError> {
+        validate_assign(problem)?;
+        let task_index = index_unique(problem.tasks.iter().map(String::as_str), "tasks")?;
+        let agent_index = index_unique(
+            problem.agents.iter().map(|agent| agent.id.as_str()),
+            "agents",
+        )?;
+        let agent_upper = i32::try_from(problem.agents.len() - 1)
+            .map_err(|_| CpError::overflow("agents.len", problem.agents.len() as u64))?;
+        let objective_upper = checked_sum(
+            "agents.values_scaled",
+            problem.tasks.iter().map(|task| {
+                problem
+                    .agents
+                    .iter()
+                    .map(|agent| agent.values_scaled.get(task).copied().unwrap_or(0))
+                    .max()
+                    .unwrap_or(0)
+            }),
+        )?;
+        let forbidden = problem
+            .forbidden
+            .iter()
+            .map(|(task, agent)| {
+                Ok((
+                    *task_index.get(task.as_str()).ok_or_else(|| {
+                        CpError::invalid("forbidden", format!("unknown task `{task}`"))
+                    })?,
+                    *agent_index.get(agent.as_str()).ok_or_else(|| {
+                        CpError::invalid("forbidden", format!("unknown agent `{agent}`"))
+                    })?,
+                ))
+            })
+            .collect::<Result<BTreeSet<_>, CpError>>()?;
+
+        let (raw, proof) = with_proof(problem, |solver| {
+            let assignments = problem
+                .tasks
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    solver.new_named_bounded_integer(0, agent_upper, format!("assign_{index}"))
+                })
+                .collect::<Vec<_>>();
+            let objective =
+                solver.new_named_bounded_integer(0, objective_upper, "assign_objective");
+            let mut choices = Vec::with_capacity(problem.tasks.len());
+            let mut selected_values = Vec::with_capacity(problem.tasks.len());
+
+            for (task_position, task) in problem.tasks.iter().enumerate() {
+                let task_choices = problem
+                    .agents
+                    .iter()
+                    .enumerate()
+                    .map(|(agent_position, _)| {
+                        let choice = solver
+                            .new_named_literal(format!("assign_{task_position}_{agent_position}"));
+                        let tag = solver.new_constraint_tag();
+                        let _ = solver
+                            .add_constraint(pumpkin_solver::equals(
+                                vec![assignments[task_position].offset(-(agent_position as i32))],
+                                0,
+                                tag,
+                            ))
+                            .reify(choice);
+                        choice
+                    })
+                    .collect::<Vec<_>>();
+                let tag = solver.new_constraint_tag();
+                let _ = solver.add_clause(
+                    task_choices
+                        .iter()
+                        .map(|choice| choice.get_true_predicate()),
+                    tag,
+                );
+
+                let score_values = problem
+                    .agents
+                    .iter()
+                    .map(|agent| agent.values_scaled.get(task).copied().unwrap_or(0))
+                    .collect::<Vec<_>>();
+                let min_score = checked_i32(
+                    "agents.values_scaled",
+                    score_values.iter().copied().min().unwrap_or(0),
+                )?;
+                let max_score = checked_i32(
+                    "agents.values_scaled",
+                    score_values.iter().copied().max().unwrap_or(0),
+                )?;
+                let score_variables = score_values
+                    .iter()
+                    .enumerate()
+                    .map(|(agent_position, score)| {
+                        checked_i32("agents.values_scaled", *score).map(|score| {
+                            solver.new_named_bounded_integer(
+                                score,
+                                score,
+                                format!("score_{task_position}_{agent_position}"),
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>, CpError>>()?;
+                let selected_value = solver.new_named_bounded_integer(
+                    min_score,
+                    max_score,
+                    format!("selected_score_{task_position}"),
+                );
+                let tag = solver.new_constraint_tag();
+                let _ = solver
+                    .add_constraint(pumpkin_solver::element(
+                        assignments[task_position],
+                        score_variables,
+                        selected_value,
+                        tag,
+                    ))
+                    .post();
+
+                choices.push(task_choices);
+                selected_values.push(selected_value);
+            }
+
+            for (agent_position, agent) in problem.agents.iter().enumerate() {
+                let capacity = checked_i32("agents.capacity", agent.capacity)?;
+                let terms = choices
+                    .iter()
+                    .map(|task_choices| task_choices[agent_position])
+                    .collect::<Vec<_>>();
+                let tag = solver.new_constraint_tag();
+                let _ = solver
+                    .add_constraint(pumpkin_solver::less_than_or_equals(terms, capacity, tag))
+                    .post();
+            }
+
+            for &(task_position, agent_position) in &forbidden {
+                let tag = solver.new_constraint_tag();
+                let _ = solver.add_clause(
+                    [(!choices[task_position][agent_position]).get_true_predicate()],
+                    tag,
+                );
+            }
+
+            let mut objective_terms = selected_values
+                .iter()
+                .map(|value| value.scaled(1))
+                .collect::<Vec<_>>();
+            objective_terms.push(objective.scaled(-1));
+            let tag = solver.new_constraint_tag();
+            let _ = solver
+                .add_constraint(pumpkin_solver::equals(objective_terms, 0, tag))
+                .post();
+
+            let (status, solution) = optimise(
+                solver,
+                objective,
+                OptimisationDirection::Maximise,
+                self.time_limit_ms,
+            );
+            let work_units = (assignments.len()
+                + 1
+                + problem.tasks.len() * problem.agents.len() * 2
+                + selected_values.len()
+                + problem.agents.len()
+                + forbidden.len()
+                + 1) as u64;
+            let Some(solution) = solution else {
+                return Ok(RawOutcome::empty(status, work_units));
+            };
+
+            let mut assignment_output = assignments
+                .iter()
+                .zip(&problem.tasks)
+                .map(|(assignment, task)| {
+                    let agent_position = solution.get_integer_value(*assignment) as usize;
+                    let agent = &problem.agents[agent_position];
+                    json!({
+                        "task_id": task,
+                        "agent_id": agent.id,
+                        "value_scaled": agent.values_scaled.get(task).copied().unwrap_or(0),
+                    })
+                })
+                .collect::<Vec<_>>();
+            assignment_output
+                .sort_by(|left, right| left["task_id"].as_str().cmp(&right["task_id"].as_str()));
+
+            let objective_scaled = solution.get_integer_value(objective) as u64;
+            let mut constraints = problem
+                .agents
+                .iter()
+                .enumerate()
+                .map(|(agent_position, agent)| {
+                    let used = assignments
+                        .iter()
+                        .filter(|assignment| {
+                            solution.get_integer_value(**assignment) as usize == agent_position
+                        })
+                        .count() as u64;
+                    json!({
+                        "id": format!("capacity:{}", agent.id),
+                        "kind": "less_than_or_equal",
+                        "lhs": used,
+                        "rhs": agent.capacity,
+                        "slack": agent.capacity.saturating_sub(used),
+                    })
+                })
+                .collect::<Vec<_>>();
+            for (task_position, task) in problem.tasks.iter().enumerate() {
+                let assigned_position =
+                    solution.get_integer_value(assignments[task_position]) as usize;
+                let selected_choice_position = choices[task_position]
+                    .iter()
+                    .position(|choice| solution.get_literal_value(*choice))
+                    .unwrap_or(problem.agents.len());
+                let selected_value =
+                    solution.get_integer_value(selected_values[task_position]) as u64;
+                let element_value = problem.agents[assigned_position]
+                    .values_scaled
+                    .get(task)
+                    .copied()
+                    .unwrap_or(0);
+                constraints.push(json!({
+                    "id": format!("selection:{task}"),
+                    "kind": "equality",
+                    "lhs": assigned_position,
+                    "rhs": selected_choice_position,
+                    "slack": assigned_position.abs_diff(selected_choice_position),
+                }));
+                constraints.push(json!({
+                    "id": format!("element_value:{task}"),
+                    "kind": "equality",
+                    "lhs": selected_value,
+                    "rhs": element_value,
+                    "slack": selected_value.abs_diff(element_value),
+                }));
+            }
+            for &(task_position, agent_position) in &forbidden {
+                let task = &problem.tasks[task_position];
+                let agent = &problem.agents[agent_position].id;
+                let selected = solution.get_integer_value(assignments[task_position]) as usize
+                    == agent_position;
+                constraints.push(json!({
+                    "id": format!("forbidden:{task}:{agent}"),
+                    "kind": "less_than_or_equal",
+                    "lhs": u8::from(selected),
+                    "rhs": 0,
+                    "slack": u8::from(!selected),
+                }));
+            }
+            let selected_value_sum = selected_values
+                .iter()
+                .map(|value| solution.get_integer_value(*value) as u64)
+                .sum::<u64>();
+            constraints.push(json!({
+                "id": "objective_definition",
+                "kind": "equality",
+                "lhs": selected_value_sum,
+                "rhs": objective_scaled,
+                "slack": selected_value_sum.abs_diff(objective_scaled),
+            }));
+            constraints.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+
+            Ok(RawOutcome {
+                status,
+                objective: Some(scaled_objective(objective_scaled)),
+                solution: json!({ "assignments": assignment_output }),
+                slack: json!({ "constraints": constraints }),
+                work_units,
+            })
+        })?;
+
+        raw.finish("assign", proof, self.time_limit_ms)
+    }
+}
+
+#[derive(Debug)]
+struct RawOutcome {
+    status: CpStatus,
+    objective: Option<Value>,
+    solution: Value,
+    slack: Value,
+    work_units: u64,
+}
+
+impl RawOutcome {
+    fn empty(status: CpStatus, work_units: u64) -> Self {
+        Self {
+            status,
+            objective: None,
+            solution: json!({}),
+            slack: json!({ "constraints": [] }),
+            work_units,
+        }
+    }
+
+    fn finish(
+        self,
+        template: &str,
+        proof: Vec<u8>,
+        time_limit_ms: u64,
+    ) -> Result<CpOutcome, CpError> {
+        let proof = if matches!(self.status, CpStatus::Optimal | CpStatus::Infeasible) {
+            Some(store_proof_artifact(&proof)?)
+        } else {
+            None
+        };
+        Ok(CpOutcome {
+            status: self.status,
+            template: template.to_string(),
+            objective: self.objective,
+            solution: self.solution,
+            constraint_slack: self.slack,
+            proof,
+            work_units: self.work_units,
+            time_limit_ms,
+        })
+    }
+}
+
+fn optimise(
+    solver: &mut Solver,
+    objective: DomainId,
+    direction: OptimisationDirection,
+    time_limit_ms: u64,
+) -> (CpStatus, Option<Solution>) {
+    fn continue_search(
+        _: &Solver,
+        _: SolutionReference<'_>,
+        _: &DefaultBrancher,
+        _: &ResolutionResolver,
+    ) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
+    let mut brancher = solver.default_brancher();
+    let mut resolver = ResolutionResolver::default();
+    let mut termination = TimeBudget::starting_now(Duration::from_millis(time_limit_ms));
+    match solver.optimise(
+        &mut brancher,
+        &mut termination,
+        &mut resolver,
+        LinearSatUnsat::new(direction, objective, continue_search),
+    ) {
+        OptimisationResult::Optimal(solution) => (CpStatus::Optimal, Some(solution)),
+        OptimisationResult::Satisfiable(solution) => (CpStatus::Feasible, Some(solution)),
+        OptimisationResult::Stopped(solution, ()) => (CpStatus::Feasible, Some(solution)),
+        OptimisationResult::Unsatisfiable => (CpStatus::Infeasible, None),
+        OptimisationResult::Unknown => (CpStatus::Unknown, None),
+    }
+}
+
+fn with_proof<T: Serialize, R>(
+    problem: &T,
+    run: impl FnOnce(&mut Solver) -> Result<R, CpError>,
+) -> Result<(R, Vec<u8>), CpError> {
+    let model_bytes = serde_json::to_vec(problem)
+        .map_err(|error| CpError::backend("proof", error.to_string()))?;
+    let sequence = PROOF_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let (directory, path) = proof_path(&sha256_hex(&model_bytes), sequence)?;
+    let proof_log =
+        ProofLog::cp(&path, true).map_err(|error| CpError::backend("proof", error.to_string()))?;
+    let mut solver = Solver::with_options(SolverOptions {
+        proof_log,
+        ..SolverOptions::default()
+    });
+
+    let result = run(&mut solver);
+    drop(solver);
+    let proof_result =
+        fs::read(&path).map_err(|error| CpError::backend("proof", error.to_string()));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_dir(&directory);
+    let result = result?;
+    Ok((result, proof_result?))
+}
+
+fn proof_path(model_hash: &str, sequence: u64) -> Result<(PathBuf, PathBuf), CpError> {
+    let directory = std::env::temp_dir().join(format!(
+        "compute-offload-pumpkin-{}-{sequence}",
+        std::process::id()
+    ));
+    create_private_directory(&directory, "proof")?;
+    let path = directory.join(format!("{model_hash}.drcp"));
+    Ok((directory, path))
+}
+
+#[cfg(unix)]
+fn create_private_directory(path: &std::path::Path, stage: &'static str) -> Result<(), CpError> {
+    try_create_private_directory(path).map_err(|error| CpError::backend(stage, error.to_string()))
+}
+
+#[cfg(unix)]
+fn try_create_private_directory(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_directory(_path: &std::path::Path, stage: &'static str) -> Result<(), CpError> {
+    Err(CpError::backend(
+        stage,
+        "proof artifacts require Unix owner-only directory permissions",
+    ))
+}
+
+#[cfg(unix)]
+fn set_private_permissions(path: &std::path::Path) -> Result<(), CpError> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|error| CpError::backend("proof_artifact", error.to_string()))
+}
+
+#[cfg(not(unix))]
+fn set_private_permissions(_path: &std::path::Path) -> Result<(), CpError> {
+    Err(CpError::backend(
+        "proof_artifact",
+        "proof artifacts require Unix owner-only directory permissions",
+    ))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut output = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
+fn sha256_ref(bytes: &[u8]) -> String {
+    format!("sha256:{}", sha256_hex(bytes))
+}
+
+fn proof_artifact_root() -> Result<PathBuf, CpError> {
+    if let Some(path) = std::env::var_os(PROOF_ARTIFACT_DIR_ENV).filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    if let Some(path) = DEFAULT_PROOF_ARTIFACT_ROOT.get() {
+        return Ok(path.clone());
+    }
+
+    for _ in 0..100 {
+        let sequence = PROOF_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "compute-offload-proof-artifacts-{}-{timestamp}-{sequence}",
+            std::process::id()
+        ));
+        match try_create_private_directory(&path) {
+            Ok(()) => {
+                if DEFAULT_PROOF_ARTIFACT_ROOT.set(path.clone()).is_ok() {
+                    return Ok(path);
+                }
+                let _ = fs::remove_dir(&path);
+                return DEFAULT_PROOF_ARTIFACT_ROOT.get().cloned().ok_or_else(|| {
+                    CpError::backend("proof_artifact", "artifact root initialization raced")
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(CpError::backend("proof_artifact", error.to_string()));
+            }
+        }
+    }
+    Err(CpError::backend(
+        "proof_artifact",
+        "could not allocate a private artifact root",
+    ))
+}
+
+fn proof_artifact_path(content_ref: &str) -> Result<PathBuf, CpError> {
+    let digest = content_ref
+        .strip_prefix("sha256:")
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            CpError::backend(
+                "proof_artifact",
+                format!("invalid content reference `{content_ref}`"),
+            )
+        })?;
+    Ok(proof_artifact_root()?
+        .join("sha256")
+        .join(format!("{digest}.drcp")))
+}
+
+fn ensure_artifact_directory(directory: &std::path::Path) -> Result<(), CpError> {
+    fs::create_dir_all(directory)
+        .map_err(|error| CpError::backend("proof_artifact", error.to_string()))?;
+    let metadata = fs::symlink_metadata(directory)
+        .map_err(|error| CpError::backend("proof_artifact", error.to_string()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(CpError::backend(
+            "proof_artifact",
+            "artifact directory must be a real directory, not a symlink",
+        ));
+    }
+    set_private_permissions(directory)
+}
+
+fn store_proof_artifact(content: &[u8]) -> Result<ProofArtifactRef, CpError> {
+    let reference = ProofArtifactRef {
+        content_ref: sha256_ref(content),
+        media_type: PROOF_MEDIA_TYPE.to_string(),
+        byte_len: content.len() as u64,
+    };
+    let path = proof_artifact_path(&reference.content_ref)?;
+    let directory = path.parent().ok_or_else(|| {
+        CpError::backend("proof_artifact", "artifact path has no parent directory")
+    })?;
+    ensure_artifact_directory(directory)?;
+    let sequence = PROOF_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = directory.join(format!(
+        ".{}.{}.{sequence}.tmp",
+        sha256_hex(content),
+        std::process::id()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| CpError::backend("proof_artifact", error.to_string()))?;
+    if let Err(error) = file.write_all(content).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&temporary);
+        return Err(CpError::backend("proof_artifact", error.to_string()));
+    }
+    drop(file);
+    fs::rename(&temporary, &path).map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        CpError::backend("proof_artifact", error.to_string())
+    })?;
+    let stored = load_proof_artifact(&reference)?;
+    if stored != content {
+        return Err(CpError::backend(
+            "proof_artifact",
+            format!("stored bytes do not match {}", reference.content_ref),
+        ));
+    }
+    Ok(reference)
+}
+
+/// Retrieve a DRCP artifact and verify its declared byte length and SHA-256
+/// content address before returning any bytes to the caller.
+pub fn load_proof_artifact(reference: &ProofArtifactRef) -> Result<Vec<u8>, CpError> {
+    if reference.media_type != PROOF_MEDIA_TYPE {
+        return Err(CpError::backend(
+            "proof_artifact",
+            format!("unsupported proof media type `{}`", reference.media_type),
+        ));
+    }
+    let path = proof_artifact_path(&reference.content_ref)?;
+    let content = fs::read(&path).map_err(|error| {
+        CpError::backend(
+            "proof_artifact",
+            format!("failed to read {}: {error}", path.display()),
+        )
+    })?;
+    if content.len() as u64 != reference.byte_len {
+        return Err(CpError::backend(
+            "proof_artifact",
+            format!(
+                "byte length mismatch for {}: expected {}, found {}",
+                reference.content_ref,
+                reference.byte_len,
+                content.len()
+            ),
+        ));
+    }
+    let observed = sha256_ref(&content);
+    if observed != reference.content_ref {
+        return Err(CpError::backend(
+            "proof_artifact",
+            format!(
+                "hash mismatch for {}: observed {observed}",
+                reference.content_ref
+            ),
+        ));
+    }
+    Ok(content)
+}
+
+fn checked_i32(field: &str, value: u64) -> Result<i32, CpError> {
+    i32::try_from(value).map_err(|_| CpError::overflow(field, value))
+}
+
+fn checked_sum(field: &str, values: impl IntoIterator<Item = u64>) -> Result<i32, CpError> {
+    let value = values.into_iter().try_fold(0u64, |total, value| {
+        total
+            .checked_add(value)
+            .ok_or_else(|| CpError::overflow(field, u64::MAX))
+    })?;
+    checked_i32(field, value)
+}
+
+fn index_unique<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    field: &str,
+) -> Result<BTreeMap<&'a str, usize>, CpError> {
+    let mut index = BTreeMap::new();
+    for (position, id) in ids.into_iter().enumerate() {
+        if id.is_empty() {
+            return Err(CpError::invalid(field, "ids must not be empty"));
+        }
+        if index.insert(id, position).is_some() {
+            return Err(CpError::invalid(field, format!("duplicate id `{id}`")));
+        }
+    }
+    Ok(index)
+}
+
+fn validate_pack(problem: &PackProblem) -> Result<(), CpError> {
+    let _ = checked_i32("budget", problem.budget)?;
+    let _ = index_unique(problem.items.iter().map(|item| item.id.as_str()), "items")?;
+    for item in &problem.items {
+        let _ = checked_i32("items.cost", item.cost)?;
+        let _ = checked_i32("items.value_scaled", item.value_scaled)?;
+    }
+    Ok(())
+}
+
+fn collect_exclusions(
+    problem: &PackProblem,
+    item_index: &BTreeMap<&str, usize>,
+) -> Result<BTreeSet<(usize, usize)>, CpError> {
+    let mut exclusions = BTreeSet::new();
+    for (left, item) in problem.items.iter().enumerate() {
+        for excluded in &item.excludes {
+            let right = *item_index.get(excluded.as_str()).ok_or_else(|| {
+                CpError::invalid(
+                    format!("items[{left}].excludes"),
+                    format!("unknown item `{excluded}`"),
+                )
+            })?;
+            exclusions.insert(if left <= right {
+                (left, right)
+            } else {
+                (right, left)
+            });
+        }
+    }
+    Ok(exclusions)
+}
+
+fn validate_schedule(problem: &ScheduleProblem) -> Result<(), CpError> {
+    let task_index = index_unique(problem.tasks.iter().map(|task| task.id.as_str()), "tasks")?;
+    let _ = checked_i32("capacity", problem.capacity)?;
+    for (index, task) in problem.tasks.iter().enumerate() {
+        let _ = checked_i32("tasks.duration", task.duration)?;
+        let _ = checked_i32("tasks.demand", task.demand)?;
+        let _ = checked_i32("tasks.earliest_start", task.earliest_start)?;
+        if let Some(latest_start) = task.latest_start {
+            let _ = checked_i32("tasks.latest_start", latest_start)?;
+        }
+        if let Some(pinned_start) = task.pinned_start {
+            let _ = checked_i32("tasks.pinned_start", pinned_start)?;
+        }
+        for predecessor in &task.precedences {
+            if !task_index.contains_key(predecessor.as_str()) {
+                return Err(CpError::invalid(
+                    format!("tasks[{index}].precedences"),
+                    format!("unknown task `{predecessor}`"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_assign(problem: &AssignProblem) -> Result<(), CpError> {
+    let _ = index_unique(problem.tasks.iter().map(String::as_str), "tasks")?;
+    let _ = index_unique(
+        problem.agents.iter().map(|agent| agent.id.as_str()),
+        "agents",
+    )?;
+    if !problem.tasks.is_empty() && problem.agents.is_empty() {
+        return Err(CpError::invalid(
+            "agents",
+            "at least one agent is required when tasks are present",
+        ));
+    }
+    if problem.tasks.is_empty() {
+        return Err(CpError::invalid(
+            "tasks",
+            "at least one task is required for optimisation",
+        ));
+    }
+    for agent in &problem.agents {
+        let _ = checked_i32("agents.capacity", agent.capacity)?;
+        for (task, value) in &agent.values_scaled {
+            if !problem.tasks.contains(task) {
+                return Err(CpError::invalid(
+                    "agents.values_scaled",
+                    format!("unknown task `{task}`"),
+                ));
+            }
+            let _ = checked_i32("agents.values_scaled", *value)?;
+        }
+    }
+    Ok(())
+}
+
+fn scaled_objective(value_scaled: u64) -> Value {
+    json!({
+        "kind": "value",
+        "scaled": value_scaled,
+        "scale_factor": INTEGER_SCALE_FACTOR,
+        "decimal": format_scaled(value_scaled),
+    })
+}
+
+fn format_scaled(value_scaled: u64) -> String {
+    format!(
+        "{}.{:03}",
+        value_scaled / INTEGER_SCALE_FACTOR,
+        value_scaled % INTEGER_SCALE_FACTOR
+    )
+}
+
+fn schedule_start(scheduled: &[Value], task_id: &str) -> u64 {
+    scheduled
+        .iter()
+        .find(|entry| entry["task_id"] == task_id)
+        .and_then(|entry| entry["start"].as_u64())
+        .unwrap_or(0)
+}
+
+fn schedule_end(scheduled: &[Value], task_id: &str) -> u64 {
+    scheduled
+        .iter()
+        .find(|entry| entry["task_id"] == task_id)
+        .and_then(|entry| entry["end"].as_u64())
+        .unwrap_or(0)
+}
+
+fn peak_usage(scheduled: &[Value], problem: &ScheduleProblem) -> u64 {
+    let events = scheduled
+        .iter()
+        .flat_map(|entry| [entry["start"].as_u64(), entry["end"].as_u64()])
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    events
+        .iter()
+        .map(|time| {
+            problem
+                .tasks
+                .iter()
+                .filter(|task| {
+                    let start = schedule_start(scheduled, &task.id);
+                    let end = schedule_end(scheduled, &task.id);
+                    start <= *time && *time < end
+                })
+                .map(|task| task.demand)
+                .sum::<u64>()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack_item(id: &str, cost: u64, value_scaled: u64) -> PackItem {
+        PackItem {
+            id: id.to_string(),
+            cost,
+            value_scaled,
+            pinned: false,
+            excludes: vec![],
+        }
+    }
+
+    fn schedule_task(id: &str, duration: u64) -> ScheduleTask {
+        ScheduleTask {
+            id: id.to_string(),
+            duration,
+            demand: 1,
+            earliest_start: 0,
+            latest_start: None,
+            pinned_start: None,
+            precedences: vec![],
+            disjunctive_group: None,
+        }
+    }
+
+    fn agent(id: &str, capacity: u64, values: &[(&str, u64)]) -> Agent {
+        Agent {
+            id: id.to_string(),
+            capacity,
+            values_scaled: values
+                .iter()
+                .map(|(task, value)| ((*task).to_string(), *value))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn pack_known_optimum_and_slack() {
+        let problem = PackProblem {
+            items: vec![
+                pack_item("a", 3, 5_000),
+                pack_item("b", 2, 3_000),
+                pack_item("c", 4, 6_000),
+            ],
+            budget: 5,
+        };
+        let outcome = PumpkinBackend::default().optimise_pack(&problem).unwrap();
+
+        assert_eq!(outcome.status, CpStatus::Optimal);
+        assert_eq!(outcome.objective.as_ref().unwrap()["scaled"], 8_000);
+        assert_eq!(outcome.objective.as_ref().unwrap()["decimal"], "8.000");
+        assert_eq!(outcome.solution["chosen"], json!(["a", "b"]));
+        assert_eq!(outcome.solution["remaining_budget"], 0);
+        assert!(outcome
+            .proof
+            .as_ref()
+            .is_some_and(|proof| proof.content_ref.starts_with("sha256:")));
+        assert_eq!(outcome.constraint_slack["constraints"][0]["id"], "budget");
+        assert_eq!(outcome.constraint_slack["constraints"][0]["slack"], 0);
+    }
+
+    #[test]
+    fn pack_infeasible_emits_content_addressed_proof() {
+        let mut item = pack_item("pinned", 6, 2_000);
+        item.pinned = true;
+        let outcome = PumpkinBackend::default()
+            .optimise_pack(&PackProblem {
+                items: vec![item],
+                budget: 5,
+            })
+            .unwrap();
+
+        assert_eq!(outcome.status, CpStatus::Infeasible);
+        let proof = outcome.proof.unwrap();
+        let content = load_proof_artifact(&proof).unwrap();
+        assert_eq!(proof.content_ref, sha256_ref(&content));
+        assert_eq!(proof.byte_len, content.len() as u64);
+        assert!(!content.is_empty());
+        let serialized = serde_json::to_value(&proof).unwrap();
+        assert!(serialized.get("content").is_none());
+    }
+
+    #[test]
+    fn proof_retrieval_rejects_hash_mismatch() {
+        let content = format!(
+            "drcp-integrity-{}-{}",
+            std::process::id(),
+            PROOF_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        )
+        .into_bytes();
+        let reference = store_proof_artifact(&content).unwrap();
+        let path = proof_artifact_path(&reference.content_ref).unwrap();
+        let mut tampered = content.clone();
+        tampered[0] ^= 1;
+        fs::write(&path, &tampered).unwrap();
+
+        let error = load_proof_artifact(&reference).unwrap_err();
+        assert_eq!(error.code, CpErrorCode::BackendFailure);
+        assert!(error.message.contains("hash mismatch"));
+
+        fs::write(&path, &content).unwrap();
+        assert_eq!(load_proof_artifact(&reference).unwrap(), content);
+    }
+
+    #[test]
+    fn concurrent_proof_publication_is_content_addressed() {
+        let content = format!(
+            "drcp-concurrent-{}-{}",
+            std::process::id(),
+            PROOF_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        )
+        .into_bytes();
+        let handles = (0..8)
+            .map(|_| {
+                let content = content.clone();
+                std::thread::spawn(move || store_proof_artifact(&content).unwrap())
+            })
+            .collect::<Vec<_>>();
+        let references = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+
+        assert!(references
+            .iter()
+            .all(|reference| reference == &references[0]));
+        assert_eq!(load_proof_artifact(&references[0]).unwrap(), content);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_directory_rejects_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let sequence = PROOF_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "compute-offload-proof-symlink-test-{}-{sequence}",
+            std::process::id()
+        ));
+        let target = base.join("target");
+        let link = base.join("link");
+        fs::create_dir(&base).unwrap();
+        fs::create_dir(&target).unwrap();
+        symlink(&target, &link).unwrap();
+
+        let error = ensure_artifact_directory(&link).unwrap_err();
+
+        assert_eq!(error.code, CpErrorCode::BackendFailure);
+        assert!(error.message.contains("not a symlink"));
+        fs::remove_file(&link).unwrap();
+        fs::remove_dir(&target).unwrap();
+        fs::remove_dir(&base).unwrap();
+    }
+
+    #[test]
+    fn pinned_pack_item_can_force_suboptimal_feasible_choice() {
+        let mut pinned = pack_item("pinned", 4, 1_000);
+        pinned.pinned = true;
+        let outcome = PumpkinBackend::default()
+            .optimise_pack(&PackProblem {
+                items: vec![pinned, pack_item("valuable", 5, 10_000)],
+                budget: 5,
+            })
+            .unwrap();
+
+        assert_eq!(outcome.status, CpStatus::Optimal);
+        assert_eq!(outcome.solution["chosen"], json!(["pinned"]));
+        assert_eq!(outcome.objective.unwrap()["scaled"], 1_000);
+    }
+
+    #[test]
+    fn schedule_known_optimum_uses_precedence_and_disjunctive_global() {
+        let mut first = schedule_task("first", 3);
+        first.disjunctive_group = Some("machine".to_string());
+        let mut second = schedule_task("second", 2);
+        second.precedences = vec!["first".to_string()];
+        second.disjunctive_group = Some("machine".to_string());
+        let outcome = PumpkinBackend::default()
+            .optimise_schedule(&ScheduleProblem {
+                tasks: vec![first, second],
+                capacity: 2,
+            })
+            .unwrap();
+
+        assert_eq!(outcome.status, CpStatus::Optimal);
+        assert_eq!(outcome.objective.unwrap()["value"], 5);
+        assert_eq!(outcome.solution["tasks"][0]["start"], 0);
+        assert_eq!(outcome.solution["tasks"][1]["start"], 3);
+        let ids = outcome.constraint_slack["constraints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                "capacity",
+                "disjunctive:machine",
+                "makespan:first",
+                "makespan:second",
+                "precedence:first->second",
+            ]
+        );
+    }
+
+    #[test]
+    fn schedule_infeasible_when_pins_exceed_capacity() {
+        let mut first = schedule_task("first", 2);
+        first.pinned_start = Some(0);
+        let mut second = schedule_task("second", 2);
+        second.pinned_start = Some(0);
+        let outcome = PumpkinBackend::default()
+            .optimise_schedule(&ScheduleProblem {
+                tasks: vec![first, second],
+                capacity: 1,
+            })
+            .unwrap();
+
+        assert_eq!(outcome.status, CpStatus::Infeasible);
+        assert!(outcome.proof.is_some());
+    }
+
+    #[test]
+    fn assign_known_optimum_uses_element_scores() {
+        let outcome = PumpkinBackend::default()
+            .optimise_assign(&AssignProblem {
+                tasks: vec!["t1".to_string(), "t2".to_string()],
+                agents: vec![
+                    agent("a", 1, &[("t1", 5_000), ("t2", 1_000)]),
+                    agent("b", 1, &[("t1", 2_000), ("t2", 4_000)]),
+                ],
+                forbidden: vec![],
+            })
+            .unwrap();
+
+        assert_eq!(outcome.status, CpStatus::Optimal);
+        assert_eq!(outcome.objective.unwrap()["scaled"], 9_000);
+        assert_eq!(outcome.solution["assignments"][0]["agent_id"], "a");
+        assert_eq!(outcome.solution["assignments"][1]["agent_id"], "b");
+        let ids = outcome.constraint_slack["constraints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                "capacity:a",
+                "capacity:b",
+                "element_value:t1",
+                "element_value:t2",
+                "objective_definition",
+                "selection:t1",
+                "selection:t2",
+            ]
+        );
+        let constraints = outcome.constraint_slack["constraints"].as_array().unwrap();
+        assert!(constraints.iter().all(|row| row["slack"] == 0));
+        let t1_value = constraints
+            .iter()
+            .find(|row| row["id"] == "element_value:t1")
+            .unwrap();
+        assert_eq!(t1_value["lhs"], 5_000);
+        assert_eq!(t1_value["rhs"], 5_000);
+    }
+
+    #[test]
+    fn assign_infeasible_when_all_capacities_are_zero() {
+        let outcome = PumpkinBackend::default()
+            .optimise_assign(&AssignProblem {
+                tasks: vec!["t1".to_string()],
+                agents: vec![agent("a", 0, &[("t1", 5_000)])],
+                forbidden: vec![],
+            })
+            .unwrap();
+
+        assert_eq!(outcome.status, CpStatus::Infeasible);
+        assert!(outcome.proof.is_some());
+    }
+
+    #[test]
+    fn same_problem_has_identical_solution_and_proof() {
+        let problem = PackProblem {
+            items: vec![pack_item("a", 1, 2_000), pack_item("b", 1, 1_000)],
+            budget: 1,
+        };
+        let first = PumpkinBackend::default().optimise_pack(&problem).unwrap();
+        let second = PumpkinBackend::default().optimise_pack(&problem).unwrap();
+
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn same_operation_has_identical_serialized_receipt() {
+        let problem = PackProblem {
+            items: vec![pack_item("a", 1, 2_000), pack_item("b", 1, 1_000)],
+            budget: 1,
+        };
+        let mut operation = Operation::new("deterministic", OperationKind::ConstraintOptimize);
+        operation.input_key = serde_json::to_value(ConstraintOptimizeInput::Pack(problem)).unwrap();
+        let executor = ConstraintOptimizeExecutor::default();
+
+        let first = executor.execute(&operation, &ExecutionContext::default());
+        let second = executor.execute(&operation, &ExecutionContext::default());
+
+        assert_eq!(
+            serde_json::to_vec(&first).unwrap(),
+            serde_json::to_vec(&second).unwrap()
+        );
+        assert_eq!(first.receipt_hash, second.receipt_hash);
+    }
+
+    #[test]
+    fn zero_budget_terminates_without_claiming_optimality() {
+        let problem = PackProblem {
+            items: (0..128)
+                .map(|index| pack_item(&format!("item-{index}"), 1, index + 1))
+                .collect(),
+            budget: 64,
+        };
+        let started = std::time::Instant::now();
+
+        let outcome = PumpkinBackend::with_time_limit_ms(0)
+            .optimise_pack(&problem)
+            .unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(matches!(
+            outcome.status,
+            CpStatus::Unknown | CpStatus::Feasible
+        ));
+        assert_eq!(outcome.time_limit_ms, 0);
+        assert!(outcome.proof.is_none());
+    }
+
+    #[test]
+    fn non_terminal_search_does_not_publish_an_orphan_proof() {
+        let proof = format!(
+            "drcp-non-terminal-{}-{}",
+            std::process::id(),
+            PROOF_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        )
+        .into_bytes();
+        let content_ref = sha256_ref(&proof);
+
+        let outcome = RawOutcome::empty(CpStatus::Unknown, 1)
+            .finish("pack", proof, 0)
+            .unwrap();
+
+        assert!(outcome.proof.is_none());
+        assert!(!proof_artifact_path(&content_ref).unwrap().exists());
+    }
+
+    #[test]
+    fn template_deserialization_is_typed() {
+        let input = serde_json::from_value::<ConstraintOptimizeInput>(json!({
+            "template": "pack",
+            "items": [{
+                "id": "a",
+                "cost": 1,
+                "value_scaled": 1250,
+                "pinned": false,
+                "excludes": [],
+            }],
+            "budget": 1,
+        }))
+        .unwrap();
+
+        assert!(matches!(input, ConstraintOptimizeInput::Pack(_)));
+        assert_eq!(format_scaled(1_250), "1.250");
+    }
+
+    #[test]
+    fn malformed_input_receipt_keeps_the_complete_cp_shape() {
+        let mut operation = Operation::new("invalid", OperationKind::ConstraintOptimize);
+        operation.input_key = json!({ "template": "pack", "budget": "not-an-integer" });
+
+        let receipt =
+            ConstraintOptimizeExecutor::default().execute(&operation, &ExecutionContext::default());
+
+        assert_eq!(receipt.output["status"], "invalid");
+        assert_eq!(receipt.output["backend"]["id"], BACKEND_ID);
+        assert!(receipt.output["objective"].is_null());
+        assert_eq!(receipt.output["solution"], json!({}));
+        assert_eq!(
+            receipt.output["constraint_slack"],
+            json!({ "constraints": [] })
+        );
+        assert!(receipt.output["proof"].is_null());
+        assert_eq!(
+            receipt.output["limits"]["time_limit_ms"],
+            DEFAULT_CP_TIME_LIMIT_MS
+        );
+        assert_eq!(receipt.cost.quality, 0.0);
+    }
+}

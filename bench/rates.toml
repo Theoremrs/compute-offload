@@ -1,0 +1,34 @@
+# Benchmark pricing rates.
+#
+# One row per served model. All values are US dollars. in_rate, out_rate, and
+# cached_in_rate are per 1,000,000 tokens; gpu_second_rate is per GPU-second
+# (self-hosted serverless inference). Every row carries a source and a
+# retrieved_on date. The benchmark fails loudly if a run's pricing model is
+# absent here: there is no hardcoded fallback.
+
+[rates.claude-haiku-4-5]
+provider = "anthropic"
+in_rate = 1.00
+out_rate = 5.00
+cached_in_rate = 0.10
+gpu_second_rate = 0.0
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+retrieved_on = "2026-07-02"
+
+[rates.moe-small-active-runpod]
+provider = "runpod"
+in_rate = 0.0
+out_rate = 0.0
+cached_in_rate = 0.0
+gpu_second_rate = 0.00040
+source = "RunPod serverless vLLM per-second rate (seed; confirm at run time)"
+retrieved_on = "2026-07-02"
+
+[rates."qwen2.5:0.5b"]
+provider = "ollama-local"
+in_rate = 0.0
+out_rate = 0.0
+cached_in_rate = 0.0
+gpu_second_rate = 0.00040
+source = "local Ollama; dollars are a projection at the target serverless GPU-second rate"
+retrieved_on = "2026-07-02"

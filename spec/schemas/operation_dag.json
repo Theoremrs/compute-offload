@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://travisgilbert.dev/compute-offload/schemas/operation_dag.json",
+  "title": "operation_dag",
+  "type": "object",
+  "required": [
+    "operations"
+  ],
+  "properties": {
+    "operations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "operation_id",
+          "kind"
+        ],
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "enum": [
+              "predicate_filter",
+              "datalog_derivation",
+              "probabilistic_reliability",
+              "constraint_check",
+              "graph_page_rank",
+              "graph_community",
+              "graph_shortest_path",
+              "neural_synthesis",
+              "verification_check",
+              "code_synthesis_surrogate",
+              "code_exec",
+              "set_intersection",
+              "adamic_adar"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

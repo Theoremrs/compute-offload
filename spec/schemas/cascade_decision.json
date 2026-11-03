@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://travisgilbert.dev/compute-offload/schemas/cascade_decision.json",
+  "title": "cascade_decision",
+  "type": "object",
+  "required": [
+    "selected_model_id",
+    "selected_cost",
+    "calibrated_confidence",
+    "escalated_models",
+    "quality_floor_met",
+    "calibrator_version"
+  ],
+  "properties": {
+    "selected_model_id": {
+      "type": "string"
+    },
+    "selected_cost": {
+      "type": "object",
+      "required": [
+        "prompt_tokens",
+        "completion_tokens",
+        "gpu_seconds",
+        "cpu_ms",
+        "latency_ms",
+        "quality"
+      ],
+      "properties": {
+        "prompt_tokens": {
+          "type": "number"
+        },
+        "completion_tokens": {
+          "type": "number"
+        },
+        "gpu_seconds": {
+          "type": "number"
+        },
+        "cpu_ms": {
+          "type": "number"
+        },
+        "latency_ms": {
+          "type": "number"
+        },
+        "quality": {
+          "type": "number"
+        }
+      }
+    },
+    "calibrated_confidence": {
+      "type": "number"
+    },
+    "escalated_models": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "quality_floor_met": {
+      "type": "boolean"
+    },
+    "calibrator_version": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": true
+}

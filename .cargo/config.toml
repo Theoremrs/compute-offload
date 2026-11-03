@@ -1,0 +1,6 @@
+[env]
+# pumpkin-solver 0.3.0 otherwise compiles its bundled C/C++ proof-checker
+# test binaries from build.rs, even when consumed only as a library. The
+# runtime solver and DRCP writer are Rust; compute-offload does not use those
+# upstream integration-test checkers.
+NO_CHECKERS = { value = "true", force = true }

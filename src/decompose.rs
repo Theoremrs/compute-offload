@@ -1,0 +1,765 @@
+//! Operation extraction layer: the planner as a tool.
+//!
+//! Standalone adoption dies at "who writes the operation list?" This module is
+//! the answer: an LLM emits a JSON operation DAG, [`validate_operation_dag`]
+//! turns it into typed [`Operation`]s (rejecting unknown kinds, dependency
+//! cycles, and out-of-range quality floors), and [`decompose_and_plan`] validates
+//! then plans in one call. The model that would have done the symbolic work
+//! inline instead describes it; the planner routes it; the exact engine computes
+//! it.
+//!
+//! The wire contract (JSON Schema, worked examples, and this prompt) lives in
+//! `spec/decompose-contract.md`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::binding::collect_binding_targets;
+use crate::{OffloadPlan, Operation, OperationKind, OperationPlanner, PlannerConfig};
+
+/// System prompt instructing a model to emit a conforming operation DAG. The
+/// host appends the natural-language task and expects JSON back.
+pub const DECOMPOSE_SYSTEM_PROMPT: &str = r#"You are an operation planner for a compute-offload engine. Given a task, emit
+a JSON object describing the work as a DAG of operations, so a router can send
+each operation to its cheapest sufficient executor (an exact CPU engine, a cache,
+a cheap model, or an expensive model) instead of doing everything in one large
+model call.
+
+Emit ONLY a JSON object of this shape, with no prose:
+
+{
+  "operations": [
+    {
+      "operation_id": "unique-stable-id",
+      "kind": "<one of the kinds below>",
+      "description": "short human description",
+      "input_key": { "any": "json or a result binding the executor needs" },
+      "estimated_rows": 100,
+      "selectivity": 0.1,
+      "quality_floor": 0.7,
+      "fusion_key": "optional-batch-key",
+      "dependencies": ["other-operation-id"]
+    }
+  ]
+}
+
+Kinds:
+- predicate_filter: a cheap boolean filter over rows. Put it before expensive
+  work so the expensive step runs on pruned input. Set selectivity in [0,1].
+- datalog_derivation: exact logical derivation. Existing reachability uses
+  input_key.edges. Fixed substrate rules use input_key.rule_id and facts;
+  other programs use input_key.rules (egglog relational text) and relations
+  (a map of relation names to scalar tuples). Never mix these input modes.
+- probabilistic_reliability: Beta-Bernoulli reliability from corroborations and
+  contradictions.
+- constraint_check: an exact SMT consistency, entailment, or counterexample
+  check. Use input_key as either [{"claim_id":"...","formula":"..."}] or an
+  SMT-LIB2 script string. An object wrapper with `claims` or `script` is also
+  accepted when a per-operation `solver` override is needed. That override may
+  choose only the host-discovered `z3` or `cvc5` backend and may lower the time
+  limit or pin the seed; executable paths and process arguments are forbidden.
+  User set-option and query commands are forbidden because the executor owns
+  limits and the solver dialogue.
+- constraint_optimize: exact discrete optimization. input_key must select one
+  typed template: pack, schedule, or assign. For pack use
+  {"template":"pack","budget":u64,"items":[{"id":"...","cost":u64,
+  "value_scaled":u64,"pinned":bool,"excludes":["..."]}]}.
+- graph_page_rank, graph_community, graph_shortest_path: exact graph algorithms.
+- verification_check: verify claims against a graph of facts.
+- code_synthesis_surrogate: reuse of a cached code-synthesis result.
+- code_exec: host-sandboxed code execution.
+- neural_synthesis: work that genuinely needs a language model. Set quality_floor
+  to the minimum acceptable quality in [0,1]. Give operations that can batch the
+  same fusion_key.
+
+Rules:
+- Every operation_id must be unique and non-empty.
+- dependencies must reference operation_ids that exist in this DAG.
+- A prior result may be bound anywhere inside input_key as
+  {"$from":"producer-operation-id","path":"/rfc6901/json/pointer"}.
+  Use an empty path to bind the producer's entire output. Every binding derives
+  a dependency edge, so repeating that edge in dependencies is optional.
+- The DAG must be acyclic.
+- quality_floor, when present, must be in [0,1].
+Prefer exact kinds over neural_synthesis whenever the work is symbolic."#;
+
+/// A typed rejection from [`validate_operation_dag`]. Serializable so it rides a
+/// receipt or an API response as a diagnostic.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "error", content = "detail")]
+pub enum DecomposeError {
+    NotAnObject,
+    MissingOperations,
+    OperationsNotArray,
+    EmptyOperations,
+    InvalidOperation {
+        index: usize,
+        reason: String,
+    },
+    MissingOperationId {
+        index: usize,
+    },
+    UnknownKind {
+        index: usize,
+        kind: String,
+    },
+    QualityFloorOutOfRange {
+        operation_id: String,
+        floor: f64,
+    },
+    DuplicateOperationId {
+        operation_id: String,
+    },
+    UnknownDependency {
+        operation_id: String,
+        dependency: String,
+    },
+    InvalidBinding {
+        operation_id: String,
+        pointer: String,
+        reason: String,
+    },
+    UnknownBindingTarget {
+        operation_id: String,
+        target: String,
+    },
+    DependencyCycle {
+        involved: Vec<String>,
+    },
+}
+
+impl fmt::Display for DecomposeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAnObject => write!(f, "emission must be a JSON object"),
+            Self::MissingOperations => write!(f, "emission is missing the 'operations' field"),
+            Self::OperationsNotArray => write!(f, "'operations' must be an array"),
+            Self::EmptyOperations => write!(f, "'operations' must not be empty"),
+            Self::InvalidOperation { index, reason } => {
+                write!(f, "operation {index} is invalid: {reason}")
+            }
+            Self::MissingOperationId { index } => {
+                write!(f, "operation {index} is missing a non-empty operation_id")
+            }
+            Self::UnknownKind { index, kind } => {
+                write!(f, "operation {index} has unknown kind '{kind}'")
+            }
+            Self::QualityFloorOutOfRange {
+                operation_id,
+                floor,
+            } => write!(
+                f,
+                "operation '{operation_id}' has quality_floor {floor} outside [0,1]"
+            ),
+            Self::DuplicateOperationId { operation_id } => {
+                write!(f, "duplicate operation_id '{operation_id}'")
+            }
+            Self::UnknownDependency {
+                operation_id,
+                dependency,
+            } => write!(
+                f,
+                "operation '{operation_id}' depends on unknown '{dependency}'"
+            ),
+            Self::InvalidBinding {
+                operation_id,
+                pointer,
+                reason,
+            } => write!(
+                f,
+                "operation '{operation_id}' has invalid binding at '{pointer}': {reason}"
+            ),
+            Self::UnknownBindingTarget {
+                operation_id,
+                target,
+            } => write!(
+                f,
+                "operation '{operation_id}' binds from unknown '{target}'"
+            ),
+            Self::DependencyCycle { involved } => {
+                write!(f, "dependency cycle involving {}", involved.join(", "))
+            }
+        }
+    }
+}
+
+impl std::error::Error for DecomposeError {}
+
+/// Validate an LLM-emitted operation DAG into typed [`Operation`]s.
+///
+/// Rejects: non-object emissions, missing/empty operations, missing or empty
+/// operation_ids, unknown kinds, quality floors outside `[0,1]`, duplicate ids,
+/// dependencies on ids that do not exist, and dependency cycles. A DAG that
+/// validates is guaranteed to topologically order in the planner without the
+/// reorder fallback firing.
+pub fn validate_operation_dag(value: &Value) -> Result<Vec<Operation>, DecomposeError> {
+    let object = value.as_object().ok_or(DecomposeError::NotAnObject)?;
+    let operations_value = object
+        .get("operations")
+        .ok_or(DecomposeError::MissingOperations)?;
+    let array = operations_value
+        .as_array()
+        .ok_or(DecomposeError::OperationsNotArray)?;
+    if array.is_empty() {
+        return Err(DecomposeError::EmptyOperations);
+    }
+
+    let mut operations = Vec::with_capacity(array.len());
+    let mut ids = BTreeSet::new();
+    for (index, raw) in array.iter().enumerate() {
+        let op_object = raw
+            .as_object()
+            .ok_or_else(|| DecomposeError::InvalidOperation {
+                index,
+                reason: "operation must be an object".to_string(),
+            })?;
+
+        let kind_str = op_object
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DecomposeError::InvalidOperation {
+                index,
+                reason: "missing string field 'kind'".to_string(),
+            })?;
+        // The enum's own serde is the single source of truth for valid kinds.
+        if serde_json::from_value::<OperationKind>(Value::String(kind_str.to_string())).is_err() {
+            return Err(DecomposeError::UnknownKind {
+                index,
+                kind: kind_str.to_string(),
+            });
+        }
+
+        let operation_id = op_object
+            .get("operation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or(DecomposeError::MissingOperationId { index })?
+            .to_string();
+
+        if let Some(floor) = op_object.get("quality_floor").and_then(Value::as_f64) {
+            if !(0.0..=1.0).contains(&floor) {
+                return Err(DecomposeError::QualityFloorOutOfRange {
+                    operation_id,
+                    floor,
+                });
+            }
+        }
+
+        let operation: Operation =
+            serde_json::from_value(raw.clone()).map_err(|e| DecomposeError::InvalidOperation {
+                index,
+                reason: e.to_string(),
+            })?;
+        validate_binding_shapes(&operation.input_key, "").map_err(|(pointer, reason)| {
+            DecomposeError::InvalidBinding {
+                operation_id: operation_id.clone(),
+                pointer,
+                reason,
+            }
+        })?;
+
+        if !ids.insert(operation_id.clone()) {
+            return Err(DecomposeError::DuplicateOperationId { operation_id });
+        }
+        operations.push(operation);
+    }
+
+    for operation in &operations {
+        for dependency in &operation.dependencies {
+            if !ids.contains(dependency) {
+                return Err(DecomposeError::UnknownDependency {
+                    operation_id: operation.operation_id.clone(),
+                    dependency: dependency.clone(),
+                });
+            }
+        }
+    }
+
+    for operation in &mut operations {
+        let mut dependencies: BTreeSet<String> = operation.dependencies.iter().cloned().collect();
+        for target in collect_binding_targets(&operation.input_key) {
+            if !ids.contains(&target) {
+                return Err(DecomposeError::UnknownBindingTarget {
+                    operation_id: operation.operation_id.clone(),
+                    target,
+                });
+            }
+            dependencies.insert(target);
+        }
+        operation.dependencies = dependencies.into_iter().collect();
+    }
+
+    detect_cycle(&operations)?;
+    Ok(operations)
+}
+
+fn escape_pointer_segment(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
+}
+
+fn validate_binding_shapes(value: &Value, pointer: &str) -> Result<(), (String, String)> {
+    match value {
+        Value::Object(object) if object.contains_key("$from") => {
+            if object.len() != 2 || !object.contains_key("path") {
+                return Err((
+                    pointer.to_string(),
+                    "binding objects must contain exactly '$from' and 'path'".to_string(),
+                ));
+            }
+            if object
+                .get("$from")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|target| !target.is_empty())
+                .is_none()
+            {
+                return Err((
+                    pointer.to_string(),
+                    "'$from' must be a non-empty string".to_string(),
+                ));
+            }
+            let Some(path) = object.get("path").and_then(Value::as_str) else {
+                return Err((
+                    pointer.to_string(),
+                    "'path' must be a string containing an RFC 6901 JSON Pointer".to_string(),
+                ));
+            };
+            if !path.is_empty() && !path.starts_with('/') {
+                return Err((
+                    pointer.to_string(),
+                    "non-empty binding paths must start with '/' per RFC 6901".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        Value::Object(object) => {
+            for (key, child) in object {
+                let child_pointer = format!("{pointer}/{}", escape_pointer_segment(key));
+                validate_binding_shapes(child, &child_pointer)?;
+            }
+            Ok(())
+        }
+        Value::Array(array) => {
+            for (index, child) in array.iter().enumerate() {
+                validate_binding_shapes(child, &format!("{pointer}/{index}"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Kahn topological pass used only for cycle detection.
+fn detect_cycle(operations: &[Operation]) -> Result<(), DecomposeError> {
+    let mut indegree: BTreeMap<&str, usize> = operations
+        .iter()
+        .map(|op| (op.operation_id.as_str(), 0usize))
+        .collect();
+    let mut successors: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for op in operations {
+        for dependency in &op.dependencies {
+            successors
+                .entry(dependency.as_str())
+                .or_default()
+                .push(op.operation_id.as_str());
+            if let Some(degree) = indegree.get_mut(op.operation_id.as_str()) {
+                *degree += 1;
+            }
+        }
+    }
+
+    let mut ready: Vec<&str> = indegree
+        .iter()
+        .filter(|(_, &degree)| degree == 0)
+        .map(|(&id, _)| id)
+        .collect();
+    let mut visited = 0usize;
+    while let Some(node) = ready.pop() {
+        visited += 1;
+        if let Some(succs) = successors.get(node) {
+            for &successor in succs {
+                if let Some(degree) = indegree.get_mut(successor) {
+                    *degree -= 1;
+                    if *degree == 0 {
+                        ready.push(successor);
+                    }
+                }
+            }
+        }
+    }
+
+    if visited != operations.len() {
+        let involved: Vec<String> = indegree
+            .iter()
+            .filter(|(_, &degree)| degree > 0)
+            .map(|(&id, _)| id.to_string())
+            .collect();
+        return Err(DecomposeError::DependencyCycle { involved });
+    }
+    Ok(())
+}
+
+/// The result of validating and planning a raw LLM emission: a plan on success,
+/// a rejection diagnostic on failure. Exactly one is present.
+#[derive(Clone, Debug, Serialize)]
+pub struct DecomposeAndPlan {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<OffloadPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<DecomposeError>,
+}
+
+/// Validate a raw LLM emission, then plan the remaining DAG. Returns the plan
+/// plus rejection diagnostics.
+pub fn decompose_and_plan(value: &Value, graph_version: u64) -> DecomposeAndPlan {
+    match validate_operation_dag(value) {
+        Ok(operations) => {
+            let plan = OperationPlanner::new(PlannerConfig {
+                graph_version,
+                ..PlannerConfig::default()
+            })
+            .plan(operations);
+            DecomposeAndPlan {
+                plan: Some(plan),
+                rejection: None,
+            }
+        }
+        Err(error) => DecomposeAndPlan {
+            plan: None,
+            rejection: Some(error),
+        },
+    }
+}
+
+/// One documented example emission, keyed to a cost-test bucket. The same eleven
+/// examples appear in `spec/decompose-contract.md`.
+pub struct WorkedExample {
+    pub name: &'static str,
+    pub bucket: u8,
+    pub emission: Value,
+}
+
+/// The eleven worked examples spanning the three cost-test buckets. Bucket 1 is
+/// pure symbolic (exact CPU answer), bucket 2 is the model-only control (offload
+/// cannot help), bucket 3 is mixed (the full pushdown-plus-offload win).
+pub fn worked_examples() -> Vec<WorkedExample> {
+    use serde_json::json;
+    vec![
+        WorkedExample {
+            name: "b1_pagerank",
+            bucket: 1,
+            emission: json!({ "operations": [
+                { "operation_id": "rank", "kind": "graph_page_rank",
+                  "description": "rank nodes by centrality", "estimated_rows": 500 }
+            ]}),
+        },
+        WorkedExample {
+            name: "b1_transitive_closure",
+            bucket: 1,
+            emission: json!({ "operations": [
+                { "operation_id": "reach", "kind": "datalog_derivation",
+                  "description": "derive reachability",
+                  "input_key": { "edges": [["a", "b"], ["b", "c"]] } }
+            ]}),
+        },
+        WorkedExample {
+            name: "b1_reliability",
+            bucket: 1,
+            emission: json!({ "operations": [
+                { "operation_id": "rel", "kind": "probabilistic_reliability",
+                  "description": "source reliability posterior",
+                  "input_key": { "corroborations": 8, "contradictions": 2 } }
+            ]}),
+        },
+        WorkedExample {
+            name: "b1_predicate_only",
+            bucket: 1,
+            emission: json!({ "operations": [
+                { "operation_id": "flt", "kind": "predicate_filter",
+                  "description": "keep rows above threshold", "estimated_rows": 1000,
+                  "selectivity": 0.05,
+                  "input_key": { "rows": [1, 2, 3], "predicate": { "op": ">", "value": 1 } } }
+            ]}),
+        },
+        WorkedExample {
+            name: "b1_constraint_consistency",
+            bucket: 1,
+            emission: json!({ "operations": [
+                { "operation_id": "consistent", "kind": "constraint_check",
+                  "description": "check named assertions for consistency",
+                  "input_key": [
+                    { "claim_id": "positive-budget", "formula": "(>= 8 0)" },
+                    { "claim_id": "within-cap", "formula": "(<= 8 12)" }
+                  ] }
+            ]}),
+        },
+        WorkedExample {
+            name: "b1_constraint_entailment",
+            bucket: 1,
+            emission: json!({ "operations": [
+                { "operation_id": "entailed", "kind": "constraint_check",
+                  "description": "prove x is positive by refuting its negation",
+                  "input_key": "(set-logic QF_LIA) (declare-const x Int) (assert (> x 4)) (assert (not (> x 0)))" }
+            ]}),
+        },
+        WorkedExample {
+            name: "b1_capsule_pack",
+            bucket: 1,
+            emission: json!({ "operations": [
+                { "operation_id": "pack", "kind": "constraint_optimize",
+                  "description": "select the highest-value capsules under budget",
+                  "input_key": { "template": "pack", "budget": 8, "items": [
+                    { "id": "grounding", "cost": 5, "value_scaled": 9000, "pinned": false, "excludes": [] },
+                    { "id": "history", "cost": 3, "value_scaled": 4000, "pinned": false, "excludes": [] }
+                  ] } }
+            ]}),
+        },
+        WorkedExample {
+            name: "b2_control_single_synthesis",
+            bucket: 2,
+            emission: json!({ "operations": [
+                { "operation_id": "write", "kind": "neural_synthesis",
+                  "description": "summarize the finding", "quality_floor": 0.8,
+                  "estimated_rows": 1 }
+            ]}),
+        },
+        WorkedExample {
+            name: "b2_control_fused_synthesis",
+            bucket: 2,
+            emission: json!({ "operations": [
+                { "operation_id": "classify_a", "kind": "neural_synthesis",
+                  "description": "classify item A", "quality_floor": 0.7,
+                  "fusion_key": "classify" },
+                { "operation_id": "classify_b", "kind": "neural_synthesis",
+                  "description": "classify item B", "quality_floor": 0.7,
+                  "fusion_key": "classify" }
+            ]}),
+        },
+        WorkedExample {
+            name: "b3_pushdown_then_synthesis",
+            bucket: 3,
+            emission: json!({ "operations": [
+                { "operation_id": "flt", "kind": "predicate_filter",
+                  "description": "prune to relevant rows", "estimated_rows": 1000,
+                  "selectivity": 0.1,
+                  "input_key": { "rows": [1, 2, 3],
+                    "predicate": { "op": ">", "value": 1 } } },
+                { "operation_id": "synth", "kind": "neural_synthesis",
+                  "description": "synthesize over the pruned set", "quality_floor": 0.7,
+                  "estimated_rows": 1000,
+                  "input_key": { "rows": { "$from": "flt", "path": "/kept" } } }
+            ]}),
+        },
+        WorkedExample {
+            name: "b3_full_stack",
+            bucket: 3,
+            emission: json!({ "operations": [
+                { "operation_id": "flt", "kind": "predicate_filter",
+                  "description": "prune candidates", "estimated_rows": 800, "selectivity": 0.2 },
+                { "operation_id": "rank", "kind": "graph_page_rank",
+                  "description": "rank the pruned candidates", "dependencies": ["flt"] },
+                { "operation_id": "verify", "kind": "verification_check",
+                  "description": "verify claims against the graph", "dependencies": ["rank"],
+                  "input_key": { "checks": [] } },
+                { "operation_id": "synth", "kind": "neural_synthesis",
+                  "description": "write the grounded answer", "quality_floor": 0.75,
+                  "dependencies": ["verify"] }
+            ]}),
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn every_worked_example_validates_and_plans() {
+        for example in worked_examples() {
+            let operations = validate_operation_dag(&example.emission)
+                .unwrap_or_else(|e| panic!("example {} failed to validate: {e}", example.name));
+            assert!(
+                !operations.is_empty(),
+                "example {} produced no operations",
+                example.name
+            );
+            let outcome = decompose_and_plan(&example.emission, 1);
+            assert!(
+                outcome.plan.is_some() && outcome.rejection.is_none(),
+                "example {} did not plan",
+                example.name
+            );
+            assert!((1..=3).contains(&example.bucket));
+        }
+    }
+
+    #[test]
+    fn malformed_cycle_is_rejected() {
+        let emission = json!({ "operations": [
+            { "operation_id": "a", "kind": "predicate_filter", "dependencies": ["b"] },
+            { "operation_id": "b", "kind": "predicate_filter", "dependencies": ["a"] }
+        ]});
+        let error = validate_operation_dag(&emission).unwrap_err();
+        assert!(matches!(error, DecomposeError::DependencyCycle { .. }));
+    }
+
+    #[test]
+    fn malformed_unknown_kind_is_rejected() {
+        let emission = json!({ "operations": [
+            { "operation_id": "x", "kind": "quantum_entanglement" }
+        ]});
+        let error = validate_operation_dag(&emission).unwrap_err();
+        assert!(matches!(
+            error,
+            DecomposeError::UnknownKind { kind, .. } if kind == "quantum_entanglement"
+        ));
+    }
+
+    #[test]
+    fn malformed_quality_floor_is_rejected() {
+        let emission = json!({ "operations": [
+            { "operation_id": "x", "kind": "neural_synthesis", "quality_floor": 1.5 }
+        ]});
+        let error = validate_operation_dag(&emission).unwrap_err();
+        assert!(matches!(
+            error,
+            DecomposeError::QualityFloorOutOfRange { floor, .. } if floor == 1.5
+        ));
+    }
+
+    #[test]
+    fn unknown_dependency_and_missing_id_are_rejected() {
+        let missing_id = json!({ "operations": [{ "kind": "predicate_filter" }] });
+        assert!(matches!(
+            validate_operation_dag(&missing_id).unwrap_err(),
+            DecomposeError::MissingOperationId { .. }
+        ));
+
+        let dangling = json!({ "operations": [
+            { "operation_id": "a", "kind": "predicate_filter", "dependencies": ["ghost"] }
+        ]});
+        assert!(matches!(
+            validate_operation_dag(&dangling).unwrap_err(),
+            DecomposeError::UnknownDependency { dependency, .. } if dependency == "ghost"
+        ));
+    }
+
+    #[test]
+    fn binding_derives_and_deduplicates_dependency_edge() {
+        let emission = json!({"operations": [
+            {"operation_id": "source", "kind": "predicate_filter"},
+            {"operation_id": "sink", "kind": "neural_synthesis",
+             "dependencies": ["source"],
+             "input_key": {"nested": [{"$from": "source", "path": "/kept"}]}}
+        ]});
+        let operations = validate_operation_dag(&emission).unwrap();
+        assert_eq!(operations[1].dependencies, ["source"]);
+
+        let implicit = json!({"operations": [
+            {"operation_id": "source", "kind": "predicate_filter"},
+            {"operation_id": "sink", "kind": "neural_synthesis",
+             "input_key": {"$from": "source", "path": ""}}
+        ]});
+        let operations = validate_operation_dag(&implicit).unwrap();
+        assert_eq!(operations[1].dependencies, ["source"]);
+    }
+
+    #[test]
+    fn malformed_and_unknown_bindings_are_typed_rejections() {
+        let malformed = json!({"operations": [
+            {"operation_id": "sink", "kind": "neural_synthesis",
+             "input_key": {"$from": 42, "path": ""}}
+        ]});
+        assert!(matches!(
+            validate_operation_dag(&malformed).unwrap_err(),
+            DecomposeError::InvalidBinding { operation_id, .. } if operation_id == "sink"
+        ));
+
+        let invalid_pointer = json!({"operations": [
+            {"operation_id": "source", "kind": "predicate_filter"},
+            {"operation_id": "sink", "kind": "neural_synthesis",
+             "input_key": {"$from": "source", "path": "kept"}}
+        ]});
+        assert!(matches!(
+            validate_operation_dag(&invalid_pointer).unwrap_err(),
+            DecomposeError::InvalidBinding { operation_id, .. } if operation_id == "sink"
+        ));
+
+        let unknown = json!({"operations": [
+            {"operation_id": "sink", "kind": "neural_synthesis",
+             "input_key": {"$from": "ghost", "path": ""}}
+        ]});
+        assert!(matches!(
+            validate_operation_dag(&unknown).unwrap_err(),
+            DecomposeError::UnknownBindingTarget { operation_id, target }
+                if operation_id == "sink" && target == "ghost"
+        ));
+    }
+
+    // Property test: any DAG that validates topologically orders in the plan,
+    // with every operation appearing after all of its dependencies (the reorder
+    // fallback never fires). Deterministic generator: each node may depend only
+    // on lower-indexed nodes, so the DAG is acyclic by construction.
+    #[test]
+    fn validated_dags_plan_in_topological_order() {
+        let kinds = [
+            "predicate_filter",
+            "graph_page_rank",
+            "neural_synthesis",
+            "datalog_derivation",
+            "verification_check",
+        ];
+        // Simple reproducible LCG so the "random" DAGs are deterministic.
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+
+        for trial in 0..64 {
+            let node_count = 2 + (next() % 6) as usize;
+            let mut ops = Vec::new();
+            for i in 0..node_count {
+                let mut dependencies = Vec::new();
+                for j in 0..i {
+                    // ~40% chance to depend on each earlier node.
+                    if next() % 5 < 2 {
+                        dependencies.push(format!("op{j}"));
+                    }
+                }
+                let kind = kinds[(next() as usize) % kinds.len()];
+                ops.push(json!({
+                    "operation_id": format!("op{i}"),
+                    "kind": kind,
+                    "dependencies": dependencies,
+                }));
+            }
+            let emission = json!({ "operations": ops });
+
+            let outcome = decompose_and_plan(&emission, 0);
+            let plan = outcome
+                .plan
+                .unwrap_or_else(|| panic!("trial {trial} failed to plan: {:?}", outcome.rejection));
+
+            // Every operation appears after all of its dependencies.
+            let mut seen = BTreeSet::new();
+            for step in &plan.steps {
+                for dependency in &step.operation.dependencies {
+                    assert!(
+                        seen.contains(dependency.as_str()),
+                        "trial {trial}: {} ran before dependency {dependency}",
+                        step.operation.operation_id
+                    );
+                }
+                seen.insert(step.operation.operation_id.as_str());
+            }
+        }
+    }
+}

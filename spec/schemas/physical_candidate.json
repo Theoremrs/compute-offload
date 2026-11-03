@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://travisgilbert.dev/compute-offload/schemas/physical_candidate.json",
+  "title": "physical_candidate",
+  "type": "object",
+  "required": [
+    "executor",
+    "cost",
+    "notes"
+  ],
+  "properties": {
+    "executor": {
+      "oneOf": [
+        {
+          "enum": [
+            "cache",
+            "cpu_affordance",
+            "cheap_model",
+            "expensive_model",
+            "verification_affordance"
+          ]
+        },
+        {
+          "type": "object",
+          "required": [
+            "learned"
+          ],
+          "properties": {
+            "learned": {
+              "type": "object",
+              "required": [
+                "executor_id",
+                "version"
+              ],
+              "properties": {
+                "executor_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "version": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "affordance_id": {
+      "type": "string"
+    },
+    "model_id": {
+      "type": "string"
+    },
+    "cost": {
+      "type": "object",
+      "required": [
+        "prompt_tokens",
+        "completion_tokens",
+        "gpu_seconds",
+        "cpu_ms",
+        "latency_ms",
+        "quality"
+      ],
+      "properties": {
+        "prompt_tokens": {
+          "type": "number"
+        },
+        "completion_tokens": {
+          "type": "number"
+        },
+        "gpu_seconds": {
+          "type": "number"
+        },
+        "cpu_ms": {
+          "type": "number"
+        },
+        "latency_ms": {
+          "type": "number"
+        },
+        "quality": {
+          "type": "number"
+        }
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": true
+}

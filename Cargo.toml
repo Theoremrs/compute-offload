@@ -1,0 +1,54 @@
+[package]
+name = "compute-offload"
+version = "0.1.0"
+edition = "2021"
+description = "A query optimizer for your agent: route exact work to CPU engines, spend GPU only on language, with a replayable receipt for every decision."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Travis-Gilbert/compute-offload"
+documentation = "https://docs.rs/compute-offload"
+readme = "README.md"
+keywords = ["llm", "planner", "cost", "routing", "agent"]
+categories = ["algorithms"]
+rust-version = "1.96.1"
+include = [
+    "/src/**",
+    "/bins/**",
+    "/examples/**",
+    "/tests/**",
+    "/spec/**",
+    "/pricing/**",
+    "/fixtures/**",
+    "/README.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
+
+[features]
+default = ["cp"]
+cp = ["dep:pumpkin-solver"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+sha2 = "0.10"
+# Compiled datafrog and runtime egglog evaluator, from the public RustyRedDB
+# family. Published packages resolve `version`; the git source builds this repo
+# until that version is on crates.io.
+datalog = { package = "rustyred-datalog", version = "=0.1.0-beta.2", git = "https://github.com/Travis-Gilbert/RustyRedDB", rev = "bf6e58ef633de88ae6e0816a9ac43db0bce6b942" }
+# Pricing table parsing for the observed cost model.
+toml = "0.8"
+# Keep Pumpkin's pre-1.0 API behind `executors::cp::ConstraintSolverBackend`.
+pumpkin-solver = { version = "=0.3.0", optional = true }
+
+[[bin]]
+name = "offload-mcp"
+path = "bins/offload-mcp.rs"
+
+[dev-dependencies]
+# JSON Schema conformance for the receipt spec.
+jsonschema = "0.46"
+wait-timeout = "0.2"
+proptest = "1.7"
+
+# Standalone crate: its own workspace root so cargo never adopts a parent workspace.
+[workspace]

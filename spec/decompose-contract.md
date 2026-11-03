@@ -1,0 +1,294 @@
+# Decompose contract (operation DAG emission)
+
+This is the wire contract a language model targets to hand work to the planner.
+The model emits a JSON operation DAG; `validate_operation_dag` turns it into
+typed operations; `decompose_and_plan` validates then plans. The reference
+implementation lives in `src/decompose.rs`.
+
+## Wire shape
+
+```json
+{
+  "operations": [
+    {
+      "operation_id": "unique-stable-id",
+      "kind": "graph_page_rank",
+      "description": "short human description",
+      "input_key": { "any": "json or a result binding the executor needs" },
+      "estimated_rows": 100,
+      "selectivity": 0.1,
+      "quality_floor": 0.7,
+      "fusion_key": "optional-batch-key",
+      "dependencies": ["other-operation-id"]
+    }
+  ]
+}
+```
+
+Only `operation_id` and `kind` are required per operation. All other fields have
+defaults (`description: ""`, `input_key: null`, `estimated_rows: 1`,
+`selectivity: 1.0`, `quality_floor: 0.0`, `fusion_key: absent`,
+`dependencies: []`, `candidates: []`).
+
+## Kinds
+
+| kind | axis | executor arm |
+|------|------|--------------|
+| `predicate_filter` | predicate pushdown | PredicateExecutor |
+| `datalog_derivation` | symbolic offload | DatalogExecutor (rustyred-datalog: Compiled or Runtime) |
+| `probabilistic_reliability` | symbolic offload | ReliabilityExecutor (Beta-Bernoulli) |
+| `constraint_check` | symbolic offload | SMT executor (Z3 or cvc5 subprocess) |
+| `constraint_optimize` | symbolic offload | CP executor (Pumpkin, `cp` feature) |
+| `graph_page_rank` | symbolic offload | GraphExecutor |
+| `graph_community` | symbolic offload | GraphExecutor |
+| `graph_shortest_path` | symbolic offload | GraphExecutor |
+| `verification_check` | verification offload | VerificationExecutor |
+| `code_synthesis_surrogate` | computation reuse | cache |
+| `code_exec` | symbolic offload | host sandbox (no shipped executor) |
+| `neural_synthesis` | model cascade | cheap or expensive model |
+
+`constraint_check` has two canonical input forms: a raw array of
+`{claim_id, formula}` values, or a raw SMT-LIB2 script string. Claim-set input
+uses each `claim_id` as the exact SMT assertion name and rejects duplicate
+identifiers before execution, so every `expected_core` entry is an original
+`claim_id`. Script assertions without `:named` receive deterministic generated
+names. An object wrapper with `claims` or `script` is also
+accepted when the operation needs a `solver` override (`backend` set to `z3`
+or `cvc5`, an optional lower `time_limit_ms`, and an optional pinned `seed`).
+Executable paths and process arguments are never accepted from an operation.
+User `set-option` and query commands are rejected with the typed
+`DisallowedCommand` validation error; the executor owns limits and the
+dialogue.
+
+`constraint_optimize` accepts only `pack`, `schedule`, and `assign`; there is no
+free-form constraint input. Valuation fields ending in `_scaled` use fixed
+milli-units (scale factor 1000).
+
+## JSON Schema (draft 2020-12)
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OperationDag",
+  "type": "object",
+  "required": ["operations"],
+  "properties": {
+    "operations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["operation_id", "kind"],
+        "properties": {
+          "operation_id": { "type": "string", "minLength": 1 },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "predicate_filter", "datalog_derivation", "probabilistic_reliability",
+              "constraint_check", "constraint_optimize", "graph_page_rank", "graph_community",
+              "graph_shortest_path", "verification_check", "code_synthesis_surrogate",
+              "code_exec", "neural_synthesis"
+            ]
+          },
+          "description": { "type": "string" },
+          "input_key": {},
+          "estimated_rows": { "type": "integer", "minimum": 0 },
+          "selectivity": { "type": "number", "minimum": 0, "maximum": 1 },
+          "quality_floor": { "type": "number", "minimum": 0, "maximum": 1 },
+          "fusion_key": { "type": "string" },
+          "dependencies": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}
+```
+
+### Result bindings
+
+A prior result may be substituted anywhere inside `input_key`:
+
+```json
+{ "$from": "producer-operation-id", "path": "/rfc6901/json/pointer" }
+```
+
+Objects and arrays are walked recursively. `path` uses RFC 6901 JSON Pointer;
+the empty string binds the producer's entire `ExecutionReceipt.output`.
+Binding objects contain exactly `$from` and `path`. Every `$from` derives a
+dependency edge. Repeating that edge in `dependencies` is legal and deduplicated.
+
+Beyond the schema, `validate_operation_dag` enforces structural rules the schema
+alone cannot: explicit and binding-derived dependencies must reference an
+`operation_id` present in the same DAG, binding objects must be well formed, and
+the combined dependency graph must be acyclic.
+
+## Validation rules and rejections
+
+`validate_operation_dag` returns a typed `DecomposeError` for each failure:
+
+- `not_an_object`, `missing_operations`, `operations_not_array`, `empty_operations`
+- `invalid_operation { index, reason }` (not an object, missing `kind`, or serde failure)
+- `missing_operation_id { index }`
+- `unknown_kind { index, kind }`
+- `quality_floor_out_of_range { operation_id, floor }`
+- `duplicate_operation_id { operation_id }`
+- `unknown_dependency { operation_id, dependency }`
+- `invalid_binding { operation_id, pointer, reason }`
+- `unknown_binding_target { operation_id, target }`
+- `dependency_cycle { involved }`
+
+A DAG that validates is guaranteed to topologically order in the planner without
+the reorder fallback firing.
+
+## System prompt
+
+The exact prompt the reference uses is `decompose::DECOMPOSE_SYSTEM_PROMPT`. The
+host appends the natural-language task and expects only the JSON object back.
+
+## Worked examples
+
+Eleven examples spanning the three cost-test buckets. Bucket 1 is pure symbolic
+(the exact CPU answer, no synthesis). Bucket 2 is the model-only control where
+offload cannot help (its delta near zero is the proof the offload causes the
+bucket 1 and 3 deltas). Bucket 3 is mixed (predicate pushdown plus offload plus
+one synthesis). These match `decompose::worked_examples()` and are exercised as
+golden tests.
+
+### Bucket 1: pure symbolic
+
+1. `b1_pagerank` rank nodes by centrality:
+```json
+{ "operations": [ { "operation_id": "rank", "kind": "graph_page_rank", "estimated_rows": 500 } ] }
+```
+
+2. `b1_transitive_closure` derive reachability:
+```json
+{ "operations": [ { "operation_id": "reach", "kind": "datalog_derivation",
+  "input_key": { "edges": [["a","b"],["b","c"]] } } ] }
+```
+
+3. `b1_reliability` source reliability posterior:
+```json
+{ "operations": [ { "operation_id": "rel", "kind": "probabilistic_reliability",
+  "input_key": { "corroborations": 8, "contradictions": 2 } } ] }
+```
+
+4. `b1_predicate_only` keep rows above a threshold:
+```json
+{ "operations": [ { "operation_id": "flt", "kind": "predicate_filter",
+  "estimated_rows": 1000, "selectivity": 0.05,
+  "input_key": { "rows": [1,2,3], "predicate": { "op": ">", "value": 1 } } } ] }
+```
+
+5. `b1_constraint_consistency` checks a set of named SMT assertions. The
+executor names every assertion, owns all resource options, and returns `sat`,
+`unsat`, `unknown`, `timeout`, or `invalid`:
+```json
+{ "operations": [ { "operation_id": "consistent", "kind": "constraint_check",
+  "input_key": [
+    { "claim_id": "positive-budget", "formula": "(>= 8 0)" },
+    { "claim_id": "within-cap", "formula": "(<= 8 12)" }
+  ] } ] }
+```
+
+6. `b1_constraint_entailment` supplies the script form. Entailment is encoded
+as premises plus a negated conclusion; `unsat` means the conclusion follows.
+`set-option`, `check-sat`, and result-query commands are not accepted in user
+scripts:
+```json
+{ "operations": [ { "operation_id": "entailed", "kind": "constraint_check",
+  "input_key": "(set-logic QF_LIA) (declare-const x Int) (assert (> x 4)) (assert (not (> x 0)))" } ] }
+```
+
+7. `b1_capsule_pack` uses the typed `pack` optimization template. Values are
+fixed-point integers scaled by 1000; the other accepted templates are
+`schedule` and `assign`:
+```json
+{ "operations": [ { "operation_id": "pack", "kind": "constraint_optimize",
+  "input_key": { "template": "pack", "budget": 8, "items": [
+    { "id": "grounding", "cost": 5, "value_scaled": 9000, "pinned": false, "excludes": [] },
+    { "id": "history", "cost": 3, "value_scaled": 4000, "pinned": false, "excludes": [] }
+  ] } } ] }
+```
+
+### Bucket 2: model-only control
+
+8. `b2_control_single_synthesis` one synthesis, nothing to offload:
+```json
+{ "operations": [ { "operation_id": "write", "kind": "neural_synthesis",
+  "quality_floor": 0.8, "estimated_rows": 1 } ] }
+```
+
+9. `b2_control_fused_synthesis` two synthesis ops that batch on a fusion key:
+```json
+{ "operations": [
+  { "operation_id": "classify_a", "kind": "neural_synthesis", "quality_floor": 0.7, "fusion_key": "classify" },
+  { "operation_id": "classify_b", "kind": "neural_synthesis", "quality_floor": 0.7, "fusion_key": "classify" }
+] }
+```
+
+### Bucket 3: mixed
+
+10. `b3_pushdown_then_synthesis` prune first, synthesize on the pruned set:
+```json
+{ "operations": [
+  { "operation_id": "flt", "kind": "predicate_filter", "estimated_rows": 1000,
+    "selectivity": 0.1,
+    "input_key": { "rows": [1,2,3], "predicate": { "op": ">", "value": 1 } } },
+  { "operation_id": "synth", "kind": "neural_synthesis", "quality_floor": 0.7,
+    "estimated_rows": 1000,
+    "input_key": { "rows": { "$from": "flt", "path": "/kept" } } }
+] }
+```
+
+11. `b3_full_stack` prune, rank, verify, then write the grounded answer:
+```json
+{ "operations": [
+  { "operation_id": "flt", "kind": "predicate_filter", "estimated_rows": 800, "selectivity": 0.2 },
+  { "operation_id": "rank", "kind": "graph_page_rank", "dependencies": ["flt"] },
+  { "operation_id": "verify", "kind": "verification_check", "dependencies": ["rank"], "input_key": { "checks": [] } },
+  { "operation_id": "synth", "kind": "neural_synthesis", "quality_floor": 0.75, "dependencies": ["verify"] }
+] }
+```
+
+
+## Datalog input and shared evidence
+
+`datalog_derivation` resolves result bindings before decoding the typed
+`DatalogInput` payload. The existing `{ "edges": [["a","b"],["b","c"]] }`
+shape runs the consumer's reachability rule pack on `Runtime`; its sorted
+`closure`, `base_count`, and `derived_count` output fields remain available.
+
+For a fixed substrate rule, set `rule_id` to one of the shared ten rule IDs and
+supply normalized record objects in `facts` (the same relation/entity_id,
+attributes, source_ref and fact_id shape used by the substrate). Alternatively,
+`relations` can carry the already normalized FactPack columns. These IDs select
+`Compiled`; combining them with runtime text or legacy edges is refused.
+
+Other rule programs use the typed string field `rules` and named scalar rows:
+
+```json
+{
+  "rules": "(relation P (i64)) (relation Q (i64)) (rule ((P x)) ((Q x)) :name \"copy\")",
+  "relations": { "P": [[7]] },
+  "max_iterations": 100
+}
+```
+
+`Runtime` validates the real egglog AST before execution. Relations accept
+string, signed integer, finite float, and boolean columns; equality sorts,
+union and other equality-saturation commands are refused. An unknown `rule_id`
+requires runtime text. `max_iterations` is an optional positive runtime bound;
+a bounded run that has not reached a fixed point is a zero-quality refusal,
+with the actual incomplete derivation receipt retained.
+
+Every executed Datalog run embeds the shared `DerivationReceipt` at
+`output.derivation_receipt`: engine and backend identity, content hashes,
+derived tuples, premise provenance, and observed iteration/match counters.
+`cost.latency_ms` records elapsed wall time. CPU time is not measured by this
+arm; its default numeric field is accompanied by
+`output.measurement.cpu_time = "unobserved"` and the typed receipt field
+`cpu_time_observation = "unobserved"`. The latter prevents CPU cost learning
+and ledger replacement from treating the numeric placeholder as measured zero. The evaluator's `wall_time_ns`
+remains an observation in the embedded receipt, never a CPU-work estimate.

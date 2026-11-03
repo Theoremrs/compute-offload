@@ -1,0 +1,14 @@
+{
+  "logic": "QF_LIA",
+  "claims": [
+    {
+      "claim_id": "capsule_total_within_budget",
+      "formula": "(<= (+ 1200 800) 2400)"
+    },
+    {
+      "claim_id": "capsule_budget_non_negative",
+      "formula": "(>= 2400 0)"
+    }
+  ],
+  "expected_status": "sat"
+}

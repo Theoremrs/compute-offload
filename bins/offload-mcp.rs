@@ -1,0 +1,1063 @@
+//! A stdio MCP server over the compute-offload planner.
+//!
+//! Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout and exposes four
+//! tools: `plan`, `decompose_and_plan`, `execute_plan`, and `ledger_totals`.
+//!
+//! The transport is a minimal JSON-RPC loop over the synchronous planner. If
+//! protocol coverage needs to grow (sampling, resources, notifications from the
+//! server), swap it for the official `rmcp` SDK; the tool dispatch in `call_tool`
+//! stays the same.
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use serde_json::{json, Value};
+
+use compute_offload::decompose::decompose_and_plan;
+use compute_offload::executors::{execute_operations, ExecutionRun};
+use compute_offload::feedback::recalibrate;
+use compute_offload::graph::{stable_hash, GraphSnapshot};
+use compute_offload::resumable::{
+    execute_until_synthesis, resume_plan, ExecutionFailure, ExecutionOutcome, PendingSynthesis,
+    SynthesisResult,
+};
+use compute_offload::{
+    plan_from_json, CalibrationSample, FactBlock, OffloadLedger, Operation, OperationPlanner,
+    PlannerConfig, DEFAULT_FACT_TOKEN_BUDGET,
+};
+
+const LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
+const MRTR_PROTOCOL_VERSION: &str = "2026-07-28";
+const MAX_SESSION_RECORDS: usize = 256;
+static SESSION_TICK: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct SessionRecord<T> {
+    value: T,
+    last_used: u64,
+}
+
+/// Process-global tap for `route_operation` calls (W4). Every routed call
+/// appends one row so the ledger feeds the observed cost model.
+fn route_ledger() -> &'static Mutex<Vec<Value>> {
+    static LEDGER: OnceLock<Mutex<Vec<Value>>> = OnceLock::new();
+    LEDGER.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn negotiated_protocol() -> &'static Mutex<String> {
+    static VERSION: OnceLock<Mutex<String>> = OnceLock::new();
+    VERSION.get_or_init(|| Mutex::new(LEGACY_PROTOCOL_VERSION.to_string()))
+}
+
+fn session_ledgers() -> &'static Mutex<BTreeMap<String, SessionRecord<OffloadLedger>>> {
+    static LEDGERS: OnceLock<Mutex<BTreeMap<String, SessionRecord<OffloadLedger>>>> =
+        OnceLock::new();
+    LEDGERS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn session_feedback() -> &'static Mutex<BTreeMap<String, SessionRecord<Vec<CalibrationSample>>>> {
+    static FEEDBACK: OnceLock<Mutex<BTreeMap<String, SessionRecord<Vec<CalibrationSample>>>>> =
+        OnceLock::new();
+    FEEDBACK.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn pending_sessions() -> &'static Mutex<BTreeMap<String, SessionRecord<String>>> {
+    static SESSIONS: OnceLock<Mutex<BTreeMap<String, SessionRecord<String>>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn session_tick() -> u64 {
+    SESSION_TICK.fetch_add(1, Ordering::Relaxed)
+}
+
+fn prune_sessions<T>(records: &mut BTreeMap<String, SessionRecord<T>>, preserve: &str) {
+    while records.len() > MAX_SESSION_RECORDS {
+        let victim = records
+            .iter()
+            .filter(|(key, _)| key.as_str() != preserve)
+            .min_by_key(|(_, record)| record.last_used)
+            .map(|(key, _)| key.clone());
+        let Some(victim) = victim else {
+            break;
+        };
+        records.remove(&victim);
+    }
+}
+
+fn session_value<T: Clone>(
+    records: &Mutex<BTreeMap<String, SessionRecord<T>>>,
+    key: &str,
+) -> Option<T> {
+    let mut records = records.lock().unwrap();
+    let record = records.get_mut(key)?;
+    record.last_used = session_tick();
+    Some(record.value.clone())
+}
+
+fn insert_session_value<T>(
+    records: &Mutex<BTreeMap<String, SessionRecord<T>>>,
+    key: String,
+    value: T,
+) {
+    let mut records = records.lock().unwrap();
+    records.insert(
+        key.clone(),
+        SessionRecord {
+            value,
+            last_used: session_tick(),
+        },
+    );
+    prune_sessions(&mut records, &key);
+}
+
+fn session_id(arguments: &Value) -> String {
+    arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .unwrap_or("default")
+        .to_string()
+}
+
+fn record_complete_run(arguments: &Value, run: &ExecutionRun) {
+    let session_id = session_id(arguments);
+    {
+        let mut ledgers = session_ledgers().lock().unwrap();
+        let record = ledgers
+            .entry(session_id.clone())
+            .or_insert_with(|| SessionRecord {
+                value: OffloadLedger::default(),
+                last_used: session_tick(),
+            });
+        record.value.entries.extend(run.ledger.entries.clone());
+        record.last_used = session_tick();
+        prune_sessions(&mut ledgers, &session_id);
+    }
+    {
+        let mut feedback = session_feedback().lock().unwrap();
+        let record = feedback
+            .entry(session_id.clone())
+            .or_insert_with(|| SessionRecord {
+                value: Vec::new(),
+                last_used: session_tick(),
+            });
+        record.value.extend(run.calibration_samples.clone());
+        record.last_used = session_tick();
+        prune_sessions(&mut feedback, &session_id);
+    }
+}
+
+/// Flatten executor receipts into canonical fact lines. Closure pairs render as
+/// `start,end`; any other output renders as one compact JSON line.
+fn facts_from_receipts(run: &ExecutionRun) -> Vec<String> {
+    let mut facts = Vec::new();
+    for receipt in &run.receipts {
+        if let Some(pairs) = receipt.output.get("closure").and_then(Value::as_array) {
+            for pair in pairs {
+                if let Some(pair) = pair.as_array() {
+                    if let (Some(a), Some(b)) = (
+                        pair.first().and_then(Value::as_str),
+                        pair.get(1).and_then(Value::as_str),
+                    ) {
+                        facts.push(format!("{a},{b}"));
+                    }
+                }
+            }
+        } else {
+            facts.push(receipt.output.to_string());
+        }
+    }
+    facts
+}
+
+fn tool_definitions() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "plan",
+                "description": "Plan a compute-offload operation DAG. Input is a PlannerInvocation (operations, optional cache_entries, config). Returns an OffloadPlan with per-step decisions and a cost summary.",
+                "inputSchema": { "type": "object", "properties": { "operations": { "type": "array" } }, "required": ["operations"] }
+            },
+            {
+                "name": "decompose_and_plan",
+                "description": "Validate an LLM-emitted operation DAG and plan it. Input: { emission: <OperationDag>, graph_version?: u64 }. Returns { plan } or { rejection }.",
+                "inputSchema": { "type": "object", "properties": { "emission": { "type": "object" }, "graph_version": { "type": "integer" } }, "required": ["emission"] }
+            },
+            {
+                "name": "execute_plan",
+                "description": "Execute through the next synthesis boundary. Returns a complete run, native MRTR InputRequiredResult on 2026-07-28 clients, or a pending ordinary result on earlier clients.",
+                "inputSchema": { "type": "object", "properties": { "operations": { "type": "array" }, "snapshot": { "type": "object" }, "session_id": { "type": "string" } }, "required": ["operations"] }
+            },
+            {
+                "name": "resume_plan",
+                "description": "Resume a pending execution. Input: { request_state: string, results: [SynthesisResult], session_id?: string }.",
+                "inputSchema": { "type": "object", "properties": { "request_state": { "type": "string" }, "results": { "type": "array" }, "session_id": { "type": "string" } }, "required": ["request_state", "results"] }
+            },
+            {
+                "name": "ledger_totals",
+                "description": "Return accumulated ledger and calibration totals for session_id. When no session exists, optional operations seed a plan-only summary.",
+                "inputSchema": { "type": "object", "properties": { "session_id": { "type": "string" }, "operations": { "type": "array" }, "graph_version": { "type": "integer" } } }
+            },
+            {
+                "name": "route_operation",
+                "description": "Route symbolic work (reachability, transitive closure, shortest and weighted paths, counts, aggregations, set operations, joins over graph or tabular facts) to the exact CPU executors and return a compact fact block for prompt injection. Call before reasoning over such questions. Returns { facts (canonical one-per-line, capped at the 800-token budget), receipt_digest, residual_instruction, injected_token_estimate, truncated, total_available }. Pass detail: full to return the complete fact set. Input: { operations: [Operation], snapshot?: GraphSnapshot, detail?: \"full\", caller_surface?: string }.",
+                "inputSchema": { "type": "object", "properties": { "operations": { "type": "array" }, "snapshot": { "type": "object" }, "detail": { "type": "string" }, "caller_surface": { "type": "string" } }, "required": ["operations"] }
+            },
+            {
+                "name": "route_ledger",
+                "description": "Return the accumulated route_operation ledger rows (operation_kinds, cpu_ms, injected_tokens, receipt_digest, caller_surface). This tap feeds the observed cost model.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }
+        ]
+    })
+}
+
+fn parse_operations(arguments: &Value) -> Result<Vec<Operation>, String> {
+    let operations = arguments
+        .get("operations")
+        .cloned()
+        .ok_or_else(|| "missing 'operations'".to_string())?;
+    serde_json::from_value(operations).map_err(|e| e.to_string())
+}
+
+fn graph_version(arguments: &Value) -> u64 {
+    arguments
+        .get("graph_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+fn parse_snapshot(arguments: &Value) -> Result<Option<GraphSnapshot>, String> {
+    arguments
+        .get("snapshot")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| format!("invalid 'snapshot': {error}"))
+}
+
+enum ToolDispatch {
+    Complete(Value),
+    Pending(PendingSynthesis),
+    Failed(Box<ExecutionFailure>),
+}
+
+fn complete<T: serde::Serialize>(value: T) -> Result<ToolDispatch, String> {
+    serde_json::to_value(value)
+        .map(ToolDispatch::Complete)
+        .map_err(|error| error.to_string())
+}
+
+fn dispatch_execution(
+    arguments: &Value,
+    outcome: ExecutionOutcome,
+) -> Result<ToolDispatch, String> {
+    match outcome {
+        ExecutionOutcome::Complete(run) => {
+            record_complete_run(arguments, &run);
+            complete(run)
+        }
+        ExecutionOutcome::PendingSynthesis(pending) => {
+            insert_session_value(
+                pending_sessions(),
+                stable_hash(&pending.request_state),
+                session_id(arguments),
+            );
+            Ok(ToolDispatch::Pending(pending))
+        }
+        ExecutionOutcome::Failed(failure) => Ok(ToolDispatch::Failed(Box::new(failure))),
+    }
+}
+
+fn dispatch_resumed_execution(
+    request_state: &str,
+    arguments: &Value,
+    outcome: ExecutionOutcome,
+) -> Result<ToolDispatch, String> {
+    let state_key = stable_hash(request_state);
+    let preserved_session = session_value(pending_sessions(), &state_key);
+    let supplied_session = arguments.get("session_id").and_then(Value::as_str);
+    if let (Some(preserved), Some(supplied)) = (preserved_session.as_deref(), supplied_session) {
+        if preserved != supplied {
+            return Err(format!(
+                "resume session_id '{supplied}' does not match preserved session '{preserved}'"
+            ));
+        }
+    }
+    let mut effective_arguments = arguments.clone();
+    if let Some(session_id) = preserved_session {
+        if !effective_arguments.is_object() {
+            effective_arguments = json!({});
+        }
+        effective_arguments["session_id"] = json!(session_id);
+    }
+    pending_sessions().lock().unwrap().remove(&state_key);
+    dispatch_execution(&effective_arguments, outcome)
+}
+
+/// Run one tool by name and return its structured result.
+fn call_tool(name: &str, arguments: &Value) -> Result<ToolDispatch, String> {
+    match name {
+        "plan" => {
+            let plan = plan_from_json(arguments, graph_version(arguments))?;
+            complete(plan)
+        }
+        "decompose_and_plan" => {
+            let emission = arguments
+                .get("emission")
+                .cloned()
+                .ok_or_else(|| "missing 'emission'".to_string())?;
+            let outcome = decompose_and_plan(&emission, graph_version(arguments));
+            complete(outcome)
+        }
+        "execute_plan" => {
+            let operations = parse_operations(arguments)?;
+            let snapshot = parse_snapshot(arguments)?;
+            let config = PlannerConfig {
+                graph_version: graph_version(arguments),
+                ..PlannerConfig::default()
+            };
+            dispatch_execution(
+                arguments,
+                execute_until_synthesis(operations, snapshot, config),
+            )
+        }
+        "resume_plan" => {
+            let request_state = arguments
+                .get("request_state")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing 'request_state'".to_string())?;
+            let results: Vec<SynthesisResult> = serde_json::from_value(
+                arguments
+                    .get("results")
+                    .cloned()
+                    .ok_or_else(|| "missing 'results'".to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+            let outcome = resume_plan(request_state, results).map_err(|error| error.to_string())?;
+            dispatch_resumed_execution(request_state, arguments, outcome)
+        }
+        "ledger_totals" => {
+            let session_id = session_id(arguments);
+            let ledger = session_value(session_ledgers(), &session_id);
+            let ledger = match ledger {
+                Some(ledger) => ledger,
+                None => {
+                    let operations = parse_operations(arguments)?;
+                    let plan = OperationPlanner::new(PlannerConfig {
+                        graph_version: graph_version(arguments),
+                        ..PlannerConfig::default()
+                    })
+                    .plan(operations);
+                    let mut ledger = OffloadLedger::default();
+                    ledger.record_plan(&plan);
+                    ledger
+                }
+            };
+            let samples = session_value(session_feedback(), &session_id).unwrap_or_default();
+            let mut totals = serde_json::to_value(ledger.totals()).map_err(|e| e.to_string())?;
+            totals["session_id"] = json!(session_id);
+            totals["calibration_sample_count"] = json!(samples.len());
+            totals["calibration"] =
+                serde_json::to_value(recalibrate(0, &samples)).map_err(|e| e.to_string())?;
+            Ok(ToolDispatch::Complete(totals))
+        }
+        "route_operation" => {
+            let operations = parse_operations(arguments)?;
+            let operation_kinds: Vec<String> = operations
+                .iter()
+                .filter_map(|op| serde_json::to_value(&op.kind).ok())
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            let snapshot = parse_snapshot(arguments)?;
+            let detail_full = arguments.get("detail").and_then(Value::as_str) == Some("full");
+            let caller_surface = arguments
+                .get("caller_surface")
+                .and_then(Value::as_str)
+                .unwrap_or("mcp")
+                .to_string();
+
+            let run = execute_operations(operations, snapshot, PlannerConfig::default());
+            let cpu_ms: f64 = run.receipts.iter().map(|r| r.cost.cpu_ms).sum();
+            let budget = if detail_full {
+                u64::MAX
+            } else {
+                DEFAULT_FACT_TOKEN_BUDGET
+            };
+            let block = FactBlock::canonical(facts_from_receipts(&run), budget);
+            let receipt_digest = stable_hash(&run.receipts);
+
+            // W4 ledger tap: one row per routed call, feeding the observed cost model.
+            route_ledger().lock().unwrap().push(json!({
+                "operation_kinds": operation_kinds,
+                "cpu_ms": cpu_ms,
+                "injected_tokens": block.injected_tokens,
+                "receipt_digest": receipt_digest,
+                "caller_surface": caller_surface,
+            }));
+
+            Ok(ToolDispatch::Complete(json!({
+                "facts": block.render(),
+                "receipt_digest": receipt_digest,
+                "residual_instruction": "Reason only over the facts above; they are exact. Do not recompute or infer additional pairs.",
+                "injected_token_estimate": block.injected_tokens,
+                "truncated": block.truncated,
+                "total_available": block.total_available,
+            })))
+        }
+        "route_ledger" => Ok(ToolDispatch::Complete(
+            json!({ "entries": route_ledger().lock().unwrap().clone() }),
+        )),
+        other => Err(format!("unknown tool '{other}'")),
+    }
+}
+
+fn protocol_is_mrtr(version: &str) -> bool {
+    version >= MRTR_PROTOCOL_VERSION
+}
+
+fn request_protocol(params: &Value) -> String {
+    params
+        .get("_meta")
+        .and_then(|meta| {
+            meta.get("protocolVersion")
+                .or_else(|| meta.get("io.modelcontextprotocol/protocolVersion"))
+        })
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| negotiated_protocol().lock().unwrap().clone())
+}
+
+fn input_required_result(pending: PendingSynthesis) -> Value {
+    let mut input_requests = serde_json::Map::new();
+    for request in pending.requests {
+        input_requests.insert(
+            request.operation_id,
+            json!({
+                "method": "sampling/createMessage",
+                "params": {
+                    "messages": [{
+                        "role": "user",
+                        "content": {"type": "text", "text": request.prompt}
+                    }],
+                    "modelPreferences": request.model_preferences,
+                    "maxTokens": 2048,
+                    "_meta": {"qualityFloor": request.quality_floor}
+                }
+            }),
+        );
+    }
+    json!({
+        "resultType": "input_required",
+        "inputRequests": input_requests,
+        "requestState": pending.request_state,
+    })
+}
+
+fn pending_fallback(pending: PendingSynthesis) -> Value {
+    json!({
+        "status": "pending_synthesis",
+        "requests": pending.requests,
+        "request_state": pending.request_state,
+        "instructions": "Complete every synthesis request, then call resume_plan with request_state and correlated results.",
+    })
+}
+
+fn results_from_input_responses(input_responses: &Value) -> Result<Vec<SynthesisResult>, String> {
+    let responses = input_responses
+        .as_object()
+        .ok_or_else(|| "inputResponses must be an object keyed by operation_id".to_string())?;
+    responses
+        .iter()
+        .map(|(operation_id, response)| {
+            let cost = response
+                .get("_meta")
+                .and_then(|meta| meta.get("cost"))
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|error| format!("invalid cost telemetry for '{operation_id}': {error}"))?
+                .unwrap_or_default();
+            Ok(SynthesisResult {
+                operation_id: operation_id.clone(),
+                output: response.clone(),
+                cost,
+                raw_confidence: response
+                    .get("_meta")
+                    .and_then(|meta| meta.get("confidence"))
+                    .and_then(Value::as_f64),
+                observed_success: response
+                    .get("_meta")
+                    .and_then(|meta| meta.get("observedSuccess"))
+                    .and_then(Value::as_bool),
+                model_id: response
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            })
+        })
+        .collect()
+}
+
+fn wrap_complete_tool_result(structured: Value) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": structured.to_string() }],
+        "structuredContent": structured,
+        "isError": false
+    })
+}
+
+/// Handle one JSON-RPC request. Returns the response, or None for a
+/// notification (a request without an id).
+pub fn handle_request(request: &Value) -> Option<Value> {
+    // Notifications carry no id and get no response.
+    let id = request.get("id").cloned()?;
+    let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+
+    let result: Result<Value, (i64, String)> = match method {
+        "initialize" => {
+            let requested = request
+                .get("params")
+                .and_then(|params| params.get("protocolVersion"))
+                .and_then(Value::as_str)
+                .unwrap_or(LEGACY_PROTOCOL_VERSION);
+            let selected = if protocol_is_mrtr(requested) {
+                MRTR_PROTOCOL_VERSION
+            } else {
+                LEGACY_PROTOCOL_VERSION
+            };
+            *negotiated_protocol().lock().unwrap() = selected.to_string();
+            Ok(json!({
+                "protocolVersion": selected,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "compute-offload", "version": env!("CARGO_PKG_VERSION") }
+            }))
+        }
+        "tools/list" => Ok(tool_definitions()),
+        "tools/call" => {
+            let params = request.get("params").cloned().unwrap_or(Value::Null);
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+            let dispatch = if name == "execute_plan"
+                && params.get("requestState").and_then(Value::as_str).is_some()
+            {
+                (|| -> Result<ToolDispatch, String> {
+                    let request_state = params["requestState"].as_str().unwrap();
+                    let input_responses = params
+                        .get("inputResponses")
+                        .ok_or_else(|| "missing inputResponses".to_string())?;
+                    let results = results_from_input_responses(input_responses)?;
+                    let outcome =
+                        resume_plan(request_state, results).map_err(|error| error.to_string())?;
+                    dispatch_resumed_execution(request_state, &arguments, outcome)
+                })()
+            } else {
+                call_tool(name, &arguments)
+            };
+            match dispatch {
+                Ok(ToolDispatch::Complete(structured)) => Ok(wrap_complete_tool_result(structured)),
+                Ok(ToolDispatch::Pending(pending))
+                    if protocol_is_mrtr(&request_protocol(&params)) =>
+                {
+                    Ok(input_required_result(pending))
+                }
+                Ok(ToolDispatch::Pending(pending)) => {
+                    Ok(wrap_complete_tool_result(pending_fallback(pending)))
+                }
+                Ok(ToolDispatch::Failed(failure)) => {
+                    let structured =
+                        serde_json::to_value(failure).expect("execution failure serializes");
+                    Ok(json!({
+                        "content": [{ "type": "text", "text": structured.to_string() }],
+                        "structuredContent": structured,
+                        "isError": true
+                    }))
+                }
+                // A tool-level failure is a successful call with isError set.
+                Err(message) => Ok(json!({
+                    "content": [{ "type": "text", "text": message }],
+                    "isError": true
+                })),
+            }
+        }
+        other => Err((-32601, format!("method not found: {other}"))),
+    };
+
+    Some(match result {
+        Ok(value) => json!({ "jsonrpc": "2.0", "id": id, "result": value }),
+        Err((code, message)) => {
+            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+        }
+    })
+}
+
+fn main() -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request: Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        if let Some(response) = handle_request(&request) {
+            writeln!(out, "{response}")?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(id: i64, name: &str, arguments: Value) -> Value {
+        let request = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        });
+        handle_request(&request).unwrap()
+    }
+
+    #[test]
+    fn initialize_and_list_expose_all_tools() {
+        let init = handle_request(&json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "compute-offload");
+
+        let list = handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "plan",
+                "decompose_and_plan",
+                "execute_plan",
+                "resume_plan",
+                "ledger_totals",
+                "route_operation",
+                "route_ledger"
+            ]
+        );
+        let ledger = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "ledger_totals")
+            .unwrap();
+        assert!(ledger["inputSchema"]["properties"]["session_id"].is_object());
+        assert!(ledger["inputSchema"].get("required").is_none());
+    }
+
+    #[test]
+    fn bounded_session_retention_preserves_the_current_entry() {
+        let mut records = BTreeMap::new();
+        for index in 0..=MAX_SESSION_RECORDS {
+            records.insert(
+                format!("session-{index}"),
+                SessionRecord {
+                    value: index,
+                    last_used: index as u64,
+                },
+            );
+        }
+        prune_sessions(&mut records, "session-0");
+        assert_eq!(records.len(), MAX_SESSION_RECORDS);
+        assert!(records.contains_key("session-0"));
+    }
+
+    #[test]
+    fn malformed_snapshot_is_a_tool_error() {
+        let response = call(
+            9,
+            "execute_plan",
+            json!({
+                "operations": [{"operation_id": "filter", "kind": "predicate_filter"}],
+                "snapshot": {"not": "a graph snapshot"}
+            }),
+        );
+        assert_eq!(response["result"]["isError"], true);
+        assert!(response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("invalid 'snapshot'"));
+    }
+
+    #[test]
+    fn completed_runs_accumulate_within_a_session() {
+        let arguments = json!({
+            "session_id": "accumulation-session",
+            "operations": [{
+                "operation_id": "derive",
+                "kind": "datalog_derivation",
+                "input_key": {"edges": [["a", "b"]]}
+            }]
+        });
+        assert_eq!(
+            call(10, "execute_plan", arguments.clone())["result"]["isError"],
+            false
+        );
+        let first = call(
+            11,
+            "ledger_totals",
+            json!({"session_id": "accumulation-session"}),
+        );
+        assert_eq!(
+            call(12, "execute_plan", arguments)["result"]["isError"],
+            false
+        );
+        let second = call(
+            13,
+            "ledger_totals",
+            json!({"session_id": "accumulation-session"}),
+        );
+        assert_eq!(
+            second["result"]["structuredContent"]["baseline_prompt_tokens"]
+                .as_f64()
+                .unwrap(),
+            first["result"]["structuredContent"]["baseline_prompt_tokens"]
+                .as_f64()
+                .unwrap()
+                * 2.0
+        );
+    }
+
+    #[test]
+    fn route_operation_compacts_by_default_expands_on_full_and_taps_the_ledger() {
+        // A bucket-1 fixture whose transitive closure (820 pairs) overflows the
+        // 800-token injection budget.
+        let edges: Vec<Value> = (0..40)
+            .map(|i| json!([format!("n{i}"), format!("n{}", i + 1)]))
+            .collect();
+        let args = json!({
+            "operations": [{
+                "operation_id": "reach",
+                "kind": "datalog_derivation",
+                "input_key": { "edges": edges }
+            }],
+            "caller_surface": "test"
+        });
+
+        // Default: compact, capped, truncated with the full count still reported.
+        let compact = call(20, "route_operation", args.clone());
+        let sc = &compact["result"]["structuredContent"];
+        assert_eq!(compact["result"]["isError"], false);
+        assert!(sc["injected_token_estimate"].as_u64().unwrap() <= 800);
+        assert!(sc["truncated"].as_bool().unwrap());
+        assert_eq!(sc["total_available"].as_u64().unwrap(), 820);
+        assert!(sc["receipt_digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:"));
+        assert!(!sc["receipt_digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:sha256:"));
+        assert!(!sc["residual_instruction"].as_str().unwrap().is_empty());
+
+        // detail: full returns the complete set with no truncation.
+        let mut full_args = args.clone();
+        full_args["detail"] = json!("full");
+        let full = call(21, "route_operation", full_args);
+        let sf = &full["result"]["structuredContent"];
+        assert!(!sf["truncated"].as_bool().unwrap());
+        assert!(
+            sf["injected_token_estimate"].as_u64().unwrap()
+                > sc["injected_token_estimate"].as_u64().unwrap()
+        );
+
+        // W4: the ledger tapped both calls with every field populated.
+        let ledger = call(22, "route_ledger", json!({}));
+        let entries = ledger["result"]["structuredContent"]["entries"]
+            .as_array()
+            .unwrap();
+        assert!(entries.len() >= 2);
+        let row = &entries[0];
+        assert!(row["operation_kinds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("datalog_derivation")));
+        assert!(row["cpu_ms"].is_number());
+        assert!(row["injected_tokens"].is_number());
+        assert!(row["receipt_digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:"));
+        assert!(!row["receipt_digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:sha256:"));
+        assert_eq!(row["caller_surface"], "test");
+    }
+
+    #[test]
+    fn notification_gets_no_response() {
+        assert!(
+            handle_request(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn all_four_tools_respond() {
+        let plan = call(
+            3,
+            "plan",
+            json!({ "operations": [{ "operation_id": "r", "kind": "graph_page_rank", "estimated_rows": 3 }] }),
+        );
+        assert_eq!(plan["result"]["isError"], false);
+        assert!(plan["result"]["structuredContent"]["steps"].is_array());
+
+        let decomp = call(
+            4,
+            "decompose_and_plan",
+            json!({ "emission": { "operations": [{ "operation_id": "r", "kind": "graph_page_rank" }] } }),
+        );
+        assert!(decomp["result"]["structuredContent"]["plan"].is_object());
+
+        let exec = call(
+            5,
+            "execute_plan",
+            json!({
+                "operations": [{ "operation_id": "d", "kind": "datalog_derivation", "input_key": { "edges": [["a","b"],["b","c"]] } }]
+            }),
+        );
+        assert_eq!(exec["result"]["isError"], false);
+        let receipts = exec["result"]["structuredContent"]["receipts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+
+        let totals = call(
+            6,
+            "ledger_totals",
+            json!({ "operations": [{ "operation_id": "r", "kind": "graph_page_rank", "estimated_rows": 3 }] }),
+        );
+        assert!(totals["result"]["structuredContent"]["tokens_saved"].is_number());
+
+        let bad = call(7, "plan", json!({ "operations": [] }));
+        assert_eq!(bad["result"]["isError"], true);
+    }
+
+    #[test]
+    fn execute_plan_surfaces_deadlocked_raw_dag_as_typed_tool_failure() {
+        let response = call(
+            8,
+            "execute_plan",
+            json!({
+                "operations": [{
+                    "operation_id": "blocked",
+                    "kind": "predicate_filter",
+                    "dependencies": ["missing"]
+                }]
+            }),
+        );
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(
+            response["result"]["structuredContent"]["error"]["error"],
+            "dependency_deadlock"
+        );
+        assert_eq!(
+            response["result"]["structuredContent"]["error"]["detail"]["blocked_operations"][0]
+                ["operation_id"],
+            "blocked"
+        );
+    }
+
+    #[test]
+    fn pre_mrtr_pending_result_resumes_and_records_calibration_and_savings() {
+        let pending_request = json!({
+            "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+            "params": {
+                "name": "execute_plan",
+                "_meta": {"protocolVersion": LEGACY_PROTOCOL_VERSION},
+                "arguments": {
+                    "session_id": "fallback-session",
+                    "operations": [
+                        {
+                            "operation_id": "reach",
+                            "kind": "datalog_derivation",
+                            "input_key": {"edges": [["a", "b"], ["b", "c"]]}
+                        },
+                        {
+                            "operation_id": "write",
+                            "kind": "neural_synthesis",
+                            "quality_floor": 0.7,
+                            "input_key": {
+                                "instruction": "summarize reachability",
+                                "facts": {"$from": "reach", "path": "/closure"}
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let pending = handle_request(&pending_request).unwrap();
+        let structured = &pending["result"]["structuredContent"];
+        assert_eq!(structured["status"], "pending_synthesis");
+        assert!(structured["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("resume_plan"));
+        assert!(structured["requests"][0]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("a,c"));
+
+        let resumed = call(
+            31,
+            "resume_plan",
+            json!({
+                "session_id": "fallback-session",
+                "request_state": structured["request_state"],
+                "results": [{
+                    "operation_id": "write",
+                    "output": {"text": "done"},
+                    "cost": {
+                        "prompt_tokens": 12.0,
+                        "completion_tokens": 3.0,
+                        "gpu_seconds": 0.001,
+                        "quality": 0.9
+                    },
+                    "raw_confidence": 0.9,
+                    "observed_success": true,
+                    "model_id": "fixture"
+                }]
+            }),
+        );
+        assert_eq!(resumed["result"]["isError"], false);
+        assert_eq!(
+            resumed["result"]["structuredContent"]["calibration_samples"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let totals = call(
+            32,
+            "ledger_totals",
+            json!({"session_id": "fallback-session", "operations": []}),
+        );
+        let totals = &totals["result"]["structuredContent"];
+        assert!(totals["tokens_saved"].as_f64().unwrap() > 0.0);
+        assert!(totals["gpu_seconds_saved"].as_f64().unwrap() > 0.0);
+        assert_eq!(totals["calibration_sample_count"], 1);
+        assert_eq!(totals["calibration"]["sample_count"], 1);
+    }
+
+    #[test]
+    fn resume_rejects_a_session_id_that_does_not_match_pending_state() {
+        let pending = call(
+            33,
+            "execute_plan",
+            json!({
+                "session_id": "preserved-session",
+                "operations": [{
+                    "operation_id": "write",
+                    "kind": "neural_synthesis",
+                    "input_key": {"prompt": "write"}
+                }]
+            }),
+        );
+        let request_state = pending["result"]["structuredContent"]["request_state"].clone();
+        let result = json!([{
+            "operation_id": "write",
+            "output": {"text": "done"}
+        }]);
+        let mismatch = call(
+            34,
+            "resume_plan",
+            json!({
+                "session_id": "other-session",
+                "request_state": request_state.clone(),
+                "results": result.clone()
+            }),
+        );
+        assert_eq!(mismatch["result"]["isError"], true);
+        assert!(mismatch["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("does not match preserved session"));
+
+        let resumed = call(
+            35,
+            "resume_plan",
+            json!({
+                "session_id": "preserved-session",
+                "request_state": request_state,
+                "results": result
+            }),
+        );
+        assert_eq!(resumed["result"]["isError"], false);
+    }
+
+    #[test]
+    fn mrtr_client_gets_native_input_required_and_can_retry_original_call() {
+        let pending_request = json!({
+            "jsonrpc": "2.0", "id": 40, "method": "tools/call",
+            "params": {
+                "name": "execute_plan",
+                "_meta": {"protocolVersion": MRTR_PROTOCOL_VERSION},
+                "arguments": {
+                    "session_id": "mrtr-session",
+                    "operations": [{
+                        "operation_id": "write",
+                        "kind": "neural_synthesis",
+                        "quality_floor": 0.7,
+                        "input_key": {"prompt": "summarize"}
+                    }]
+                }
+            }
+        });
+        let pending = handle_request(&pending_request).unwrap();
+        assert_eq!(pending["result"]["resultType"], "input_required");
+        assert!(pending["result"]["inputRequests"]["write"].is_object());
+        assert_eq!(
+            pending["result"]["inputRequests"]["write"]["method"],
+            "sampling/createMessage"
+        );
+
+        let resumed = handle_request(&json!({
+            "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+            "params": {
+                "name": "execute_plan",
+                "_meta": {"protocolVersion": MRTR_PROTOCOL_VERSION},
+                "arguments": {},
+                "requestState": pending["result"]["requestState"],
+                "inputResponses": {
+                    "write": {
+                        "role": "assistant",
+                        "content": {"type": "text", "text": "done"},
+                        "model": "fixture"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(resumed["result"]["isError"], false);
+        assert_eq!(
+            resumed["result"]["structuredContent"]["receipts"][0]["operation_id"],
+            "write"
+        );
+        let totals = call(42, "ledger_totals", json!({"session_id": "mrtr-session"}));
+        assert_eq!(
+            totals["result"]["structuredContent"]["session_id"],
+            "mrtr-session"
+        );
+        assert_eq!(
+            totals["result"]["structuredContent"]["calibration_sample_count"],
+            0
+        );
+    }
+}
