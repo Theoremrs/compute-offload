@@ -1,0 +1,206 @@
+{
+  "buckets": [
+    {
+      "bucket": 1,
+      "config_a": {
+        "mean": {
+          "cached_prompt_tokens": 0.0,
+          "completion_tokens": 379.0,
+          "cpu_seconds": 0.0,
+          "cpu_seconds_observed": false,
+          "dollars_gpu": 0.003927991236960001,
+          "dollars_tokens": 0.0,
+          "gpu_seconds": 9.8199780924,
+          "prompt_tokens": 1848.0,
+          "symbolic_correct_rate": 0.0,
+          "wall_clock_ms": 9819.978092399999
+        },
+        "sd": {
+          "cached_prompt_tokens": 0.0,
+          "completion_tokens": 0.0,
+          "cpu_seconds": 0.0,
+          "cpu_seconds_observed": false,
+          "dollars_gpu": 0.004763674217815067,
+          "dollars_tokens": 0.0,
+          "gpu_seconds": 11.909185544537664,
+          "prompt_tokens": 0.0,
+          "symbolic_correct_rate": 0.0,
+          "wall_clock_ms": 11909.185544537664
+        },
+        "seeds": 5
+      },
+      "config_b": {
+        "mean": {
+          "cached_prompt_tokens": 0.0,
+          "completion_tokens": 0.0,
+          "cpu_seconds": 0.0,
+          "cpu_seconds_observed": false,
+          "dollars_gpu": 0.0,
+          "dollars_tokens": 0.0,
+          "gpu_seconds": 0.0,
+          "prompt_tokens": 0.0,
+          "symbolic_correct_rate": 1.0,
+          "wall_clock_ms": 30.7368178
+        },
+        "sd": {
+          "cached_prompt_tokens": 0.0,
+          "completion_tokens": 0.0,
+          "cpu_seconds": 0.0,
+          "cpu_seconds_observed": false,
+          "dollars_gpu": 0.0,
+          "dollars_tokens": 0.0,
+          "gpu_seconds": 0.0,
+          "prompt_tokens": 0.0,
+          "symbolic_correct_rate": 0.0,
+          "wall_clock_ms": 2.2382870740937597
+        },
+        "seeds": 5
+      },
+      "gpu_seconds_saved": 9.8199780924,
+      "query_count": 20,
+      "seeds": 5,
+      "symbolic_correct_gain": 1.0,
+      "total_dollars_saved": 0.003927991236960001
+    },
+    {
+      "bucket": 2,
+      "config_a": {
+        "mean": {
+          "cached_prompt_tokens": 0.0,
+          "completion_tokens": 2507.0,
+          "cpu_seconds": 0.0,
+          "cpu_seconds_observed": false,
+          "dollars_gpu": 0.0091165010332,
+          "dollars_tokens": 0.0,
+          "gpu_seconds": 22.791252582999995,
+          "prompt_tokens": 830.0,
+          "symbolic_correct_rate": 1.0,
+          "wall_clock_ms": 22791.252583
+        },
+        "sd": {
+          "cached_prompt_tokens": 0.0,
+          "completion_tokens": 0.0,
+          "cpu_seconds": 0.0,
+          "cpu_seconds_observed": false,
+          "dollars_gpu": 0.0005917405384440646,
+          "dollars_tokens": 0.0,
+          "gpu_seconds": 1.4793513461101637,
+          "prompt_tokens": 0.0,
+          "symbolic_correct_rate": 0.0,
+          "wall_clock_ms": 1479.3513461101634
+        },
+        "seeds": 5
+      },
+      "config_b": {
+        "mean": {
+          "cached_prompt_tokens": 0.0,
+          "completion_tokens": 2366.0,
+          "cpu_seconds": 0.0,
+          "cpu_seconds_observed": false,
+          "dollars_gpu": 0.00849503543048,
+          "dollars_tokens": 0.0,
+          "gpu_seconds": 21.237588576199997,
+          "prompt_tokens": 830.0,
+          "symbolic_correct_rate": 1.0,
+          "wall_clock_ms": 21237.5885762
+        },
+        "sd": {
+          "cached_prompt_tokens": 0.0,
+          "completion_tokens": 0.0,
+          "cpu_seconds": 0.0,
+          "cpu_seconds_observed": false,
+          "dollars_gpu": 0.0005551836636638359,
+          "dollars_tokens": 0.0,
+          "gpu_seconds": 1.3879591591595901,
+          "prompt_tokens": 0.0,
+          "symbolic_correct_rate": 0.0,
+          "wall_clock_ms": 1387.9591591595909
+        },
+        "seeds": 5
+      },
+      "gpu_seconds_saved": 1.5536640067999983,
+      "query_count": 20,
+      "seeds": 5,
+      "symbolic_correct_gain": 0.0,
+      "total_dollars_saved": 0.0006214656027200005
+    },
+    {
+      "bucket": 3,
+      "config_a": {
+        "mean": {
+          "cached_prompt_tokens": 0.0,
+          "completion_tokens": 3840.0,
+          "cpu_seconds": 0.0,
+          "cpu_seconds_observed": false,
+          "dollars_gpu": 0.01414940471968,
+          "dollars_tokens": 0.0,
+          "gpu_seconds": 35.37351179919999,
+          "prompt_tokens": 1828.0,
+          "symbolic_correct_rate": 0.0,
+          "wall_clock_ms": 35373.5117992
+        },
+        "sd": {
+          "cached_prompt_tokens": 0.0,
+          "completion_tokens": 0.0,
+          "cpu_seconds": 0.0,
+          "cpu_seconds_observed": false,
+          "dollars_gpu": 0.0017818433544380305,
+          "dollars_tokens": 0.0,
+          "gpu_seconds": 4.454608386095071,
+          "prompt_tokens": 0.0,
+          "symbolic_correct_rate": 0.0,
+          "wall_clock_ms": 4454.608386095078
+        },
+        "seeds": 5
+      },
+      "config_b": {
+        "mean": {
+          "cached_prompt_tokens": 0.0,
+          "completion_tokens": 1746.0,
+          "cpu_seconds": 0.0,
+          "cpu_seconds_observed": false,
+          "dollars_gpu": 0.007062372412800002,
+          "dollars_tokens": 0.0,
+          "gpu_seconds": 17.655931032,
+          "prompt_tokens": 972.0,
+          "symbolic_correct_rate": 1.0,
+          "wall_clock_ms": 17715.712572
+        },
+        "sd": {
+          "cached_prompt_tokens": 0.0,
+          "completion_tokens": 0.0,
+          "cpu_seconds": 0.0,
+          "cpu_seconds_observed": false,
+          "dollars_gpu": 0.0006883844951010041,
+          "dollars_tokens": 0.0,
+          "gpu_seconds": 1.7209612377525116,
+          "prompt_tokens": 0.0,
+          "symbolic_correct_rate": 0.0,
+          "wall_clock_ms": 1742.9245273902036
+        },
+        "seeds": 5
+      },
+      "gpu_seconds_saved": 17.717580767199987,
+      "query_count": 20,
+      "seeds": 5,
+      "symbolic_correct_gain": 1.0,
+      "total_dollars_saved": 0.007087032306879999
+    }
+  ],
+  "cold_start_ms": 245.51558400000002,
+  "date": "2026-11-03",
+  "git_sha": "e5cfa76",
+  "invocation": "bench run --provider openai --date 2026-11-03 --seeds 0,1,2,3,4",
+  "pricing_model": "qwen2.5:0.5b",
+  "provider": "openai",
+  "rate_retrieved_on": "2026-07-02",
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "served_model": "qwen2.5:0.5b",
+  "small_n_watermark": false
+}
