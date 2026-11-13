@@ -1,0 +1,85 @@
+{
+  "code_revision": "453ee93b186927b2e4a3840d3abd954b3be12c48",
+  "platform": "macOS arm64",
+  "evidence_class": "local_contract_and_existing_runtime_tests",
+  "checks": [
+    {
+      "command": "cargo test --locked",
+      "toolchain": "1.97.1",
+      "status": "passed",
+      "passed": 172,
+      "ignored": 2
+    },
+    {
+      "command": "cargo test --locked --no-default-features",
+      "toolchain": "1.97.1",
+      "status": "passed",
+      "passed": 156,
+      "ignored": 2
+    },
+    {
+      "command": "cargo test --locked --manifest-path bench/Cargo.toml",
+      "toolchain": "1.97.1",
+      "status": "passed",
+      "passed": 7,
+      "ignored": 0
+    },
+    {
+      "command": "cargo +1.96.1 test --locked",
+      "toolchain": "1.96.1",
+      "status": "passed",
+      "passed": 172,
+      "ignored": 2
+    },
+    {
+      "command": "cargo +1.96.1 test --locked --no-default-features",
+      "toolchain": "1.96.1",
+      "status": "passed",
+      "passed": 156,
+      "ignored": 2
+    },
+    {
+      "command": "cargo +1.96.1 test --locked --manifest-path bench/Cargo.toml",
+      "toolchain": "1.96.1",
+      "status": "passed",
+      "passed": 7,
+      "ignored": 0
+    }
+  ],
+  "additional_checks": {
+    "root_and_benchmark_clippy": "passed; all targets, warnings denied, Rust 1.97.1",
+    "root_and_benchmark_format": "passed",
+    "rustdoc": "passed; warnings denied",
+    "mixed_workload_example": "passed",
+    "planner_contract_example": "passed; fixture only",
+    "generated_schema_parity": "passed",
+    "requirements_ledger": "all 68 canonical IDs retained"
+  },
+  "quality_tools": {
+    "crapper": {
+      "coverage": "LLVM; 30 contract and 5 MCP tests",
+      "maximum_crap": 9.0
+    },
+    "dryer": {
+      "threshold": 0.8,
+      "duplicates": 0
+    },
+    "mutator": {
+      "initial_sites": 78,
+      "initial_killed": 73,
+      "initial_survivors": 5,
+      "targeted_rerun_executed": 8,
+      "targeted_rerun_killed": 8,
+      "remaining_selected_survivors": 0,
+      "scope": "src/contracts; original full pass plus all survivors and affected byte-entry guards"
+    }
+  },
+  "not_established": [
+    "real LOTUS or Palimpzest execution",
+    "Aries migration/parity",
+    "Theorem cutover",
+    "authenticated corpus resolution or row existence",
+    "semantic correctness/calibration authenticity",
+    "durable runtime and budget admission"
+  ]
+}

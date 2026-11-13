@@ -22,11 +22,23 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "equivalent requests through two entry points preserve typed outcomes, lineage and version negotiation; unsupported schema versions fail explicitly.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md",
+        "bins/offload-mcp.rs"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs",
+        "tests/mcp_stdio.rs::v1_validation_has_the_same_typed_outcome_over_library_and_stdio"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "Versioned library/MCP declaration parity is implemented; execution and worker parity remain.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-OWN-03": {
@@ -50,11 +62,21 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a delegated optimizer cannot change unrelated operations, exceed its allowance or create an unapproved effect.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "Fragment backend ownership/materialization is validated; scheduler, admission and acceptance authority remain.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-DATA-01": {
@@ -84,11 +106,21 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "each citation resolves to the exact revision used by its run; later source edits do not silently change historical evidence.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "Versioned source locators are typed and checked against declarations; real source resolution remains.",
       "next_gate": "W2 acceptance in docs/architecture.md"
     },
     "CO-DATA-03": {
@@ -118,11 +150,21 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "inaccessible or expired handles fail explicitly; a worker cannot resolve a handle outside its granted scope, and cross-run reuse requires explicit delegation; large results remain addressable without uncontrolled copying.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "Scope and snapshot identity checks are implemented; authenticated handle resolution and large transfers remain.",
       "next_gate": "W2 acceptance in docs/architecture.md"
     },
     "CO-DATA-05": {
@@ -149,11 +191,21 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "invalid types, undeclared dependencies and unsupported operation versions fail before execution; operator-specific output validation occurs before a result enters the graph.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "Schemas, descriptors, dependencies, effects, capabilities and result checks are implemented; dispatch integration remains.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-IR-02": {
@@ -177,11 +229,21 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "join kind, grouping, ordering, approximation and output cardinality have explicit capability checks; no silent substitution changes the question being answered.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "Operator parameter schemas reject undeclared constructs; actual backend lowering conformance remains.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-IR-04": {
@@ -191,11 +253,21 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "the optimizer can rewrite supported internal operations, but cannot optimize across arbitrary agent code, external effects or unmodeled callbacks as if their semantics were known.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "Materialization and acyclic fragment boundaries are validated; real lazy worker execution remains.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-IR-05": {
@@ -205,11 +277,21 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "retries, caching and speculative work follow the effect class; a model-generated payload cannot execute a new effect merely because it parses as JSON.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "Effect classes and semantic rewrite boundaries are typed; effect-safe runtime dispatch/recovery remains.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-RUN-01": {
@@ -559,11 +641,21 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "when no eligible route meets the declared evidence-backed threshold, the runtime returns blocked or an explicitly authorized degraded outcome; it cannot silently report ordinary success.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "Result admission checks explicit policy and declared calibration; pre-dispatch candidate quality and calibration authenticity remain.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-PLAN-02": {
@@ -652,11 +744,21 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "graph membership, a hash, a solver status or a schema-valid JSON object cannot satisfy a source-entailment requirement merely by being structurally valid.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "Evidence classes remain typed in v1; backend truthfulness and v0 MCP evidence wording remain.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-EVID-02": {
@@ -666,11 +768,21 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a recommendation can be traced to specific source revisions; an explanation generated by a model is not treated as independent evidence for itself.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "Source assertions retain source references; claim-level support, qualifications and contradiction handling remain.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-EVID-03": {
@@ -680,11 +792,21 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a no-match result from a subset MUST NOT be reported as an exhaustive no-match result for the corpus; failed evaluation is not a negative observation.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "Coverage and failure states are validated; actual worker coverage accounting remains.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-EVID-04": {
@@ -694,11 +816,21 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "solver-status constants and model self-confidence cannot become observed semantic success without an explicit external observation.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "Raw confidence, calibrated estimates and observed outcomes are separate types; live calibration pipeline remains.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-EVID-05": {
@@ -708,11 +840,21 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "replay can identify the exact recorded computation; integrity validation is not described as factual verification or authorization.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "Result correlation includes plan/source/relation/backend identities and receipt references; full receipt hashing/replay remains.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-CTX-01": {
@@ -1025,11 +1167,20 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "no requirement lacks a delivery or retained-scope disposition; scope changes include a reason and replacement mapping where applicable.",
+      "status": "implemented",
+      "implementation": [
+        "docs/requirements.json"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs::architecture_ledger_preserves_every_canonical_requirement"
+      ],
+      "evidence": [
+        {
+          "class": "static_and_fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-VAL-02": {
@@ -1039,11 +1190,21 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a mock cannot satisfy a real LOTUS, Abacus or Aries integration gate, and a successful build cannot by itself satisfy Theorem migration.",
+      "status": "partial",
+      "implementation": [
+        "src/contracts/",
+        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs"
+      ],
+      "evidence": [
+        {
+          "class": "fixture_contract",
+          "path": "docs/plans/planner-contracts/RECORD.md"
+        }
+      ],
+      "remaining": "This slice labels fixture/contract evidence separately; real-backend and evaluated workload evidence remain.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-VAL-03": {

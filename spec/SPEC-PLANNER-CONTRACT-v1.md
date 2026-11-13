@@ -62,6 +62,8 @@ External plan/result control messages are limited to 1 MiB, JSON depth 64, and
 result transport and authenticated adapter materialization belong to W2. The
 byte entry points check size before parsing. Typed entry points assume the host
 already owns the input allocations and still check serialized size and depth.
+The existing MCP transport parses its JSON-RPC frame before argument validation;
+this slice does not add a transport-level frame-size limit to the v0 server.
 These bounds do not make arbitrary schema compilation a hard CPU-time sandbox;
 an exposed multi-tenant service must additionally bound request concurrency and
 its worker lifetime.
