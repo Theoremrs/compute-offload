@@ -61,7 +61,7 @@ pub fn validate_json(bytes: &[u8]) -> Result<ValidatedPlan, ContractError> {
     let value: Value = serde_json::from_slice(bytes).map_err(malformed)?;
     check_json_bounds(&value)?;
     check_version(value.pointer("/plan/version"))?;
-    let request = serde_json::from_value(value).map_err(malformed)?;
+    let request = decode_wire(value)?;
     validate_request(request)
 }
 
@@ -525,4 +525,16 @@ fn validate_materialization(
         }
     }
     Ok(())
+}
+
+// Serde collections can normalize duplicate set entries. Validate the authored
+// wire shape first so JSON clients and Rust consumers enforce the same contract.
+pub(super) fn decode_wire<T: serde::de::DeserializeOwned + schemars::JsonSchema>(
+    value: Value,
+) -> Result<T, ContractError> {
+    let schema = serde_json::to_value(schemars::schema_for!(T)).map_err(malformed)?;
+    compile_schema(&schema, "wire_schema")?
+        .validate(&value)
+        .map_err(malformed)?;
+    serde_json::from_value(value).map_err(malformed)
 }

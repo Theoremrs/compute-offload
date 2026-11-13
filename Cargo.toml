@@ -37,7 +37,7 @@ sha2 = "0.10"
 schemars = "=1.2.3"
 jsonschema = { version = "0.46", default-features = false }
 # Already used transitively by the exact engines; reuse its DAG algorithms.
-petgraph = { version = "0.8", default-features = false, features = ["std"] }
+petgraph = { version = "0.8", default-features = false, features = ["std", "graphmap"] }
 # Compiled datafrog and runtime egglog evaluator, from the public RustyRedDB
 # family. Published packages resolve `version`; the git source builds this repo
 # until that version is on crates.io.

@@ -34,6 +34,8 @@ Tests check generated/committed parity and fixture conformance. JSON Schema
 describes shape; cross-record identity, graph, coverage and policy invariants
 also require the Rust validator. Unknown fields and unsupported wire versions
 are rejected. There is no implicit migration from an unversioned v0 plan.
+Wire decoding checks the generated schema before constructing Rust records;
+duplicate set entries are rejected rather than silently deduplicated by Serde.
 
 User schemas use Draft 2020-12. They may contain local `$defs` and references.
 They cannot retrieve HTTP or filesystem resources, even if a consuming crate

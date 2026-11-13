@@ -557,3 +557,120 @@ fn control_messages_and_nested_values_have_explicit_bounds() {
         ContractErrorCode::LimitExceeded
     );
 }
+
+#[test]
+fn wire_sets_reject_duplicates_instead_of_silently_normalizing() {
+    for pointer in [
+        "/plan/operations/0/capabilities",
+        "/operators/0/effects",
+        "/operators/0/required_capabilities",
+        "/plan/fragments/0/operations",
+        "/plan/fragments/0/materialized_outputs",
+    ] {
+        let mut wire = request();
+        let values = wire.pointer_mut(pointer).unwrap().as_array_mut().unwrap();
+        values.push(values[0].clone());
+        reject(&wire, ContractErrorCode::Malformed);
+    }
+}
+
+#[test]
+fn scalar_values_and_absent_results_have_distinct_lineage_rules() {
+    let mut wire = request();
+    wire["plan"]["schemas"][1]["document"] = json!(true);
+    wire["plan"]["operations"][0]["output_shape"] = json!("scalar");
+    let scalar_plan = plan(&wire);
+    let mut output = result_wire();
+    output["lineage"][0]["pointer"] = json!("");
+    for value in [Value::Null, json!(false), json!(0)] {
+        output["outcome"]["value"] = value.clone();
+        let accepted = scalar_plan
+            .validate_result_json(&serde_json::to_vec(&output).unwrap())
+            .unwrap();
+        assert_eq!(accepted.outcome.value(), Some(&value));
+    }
+    wire["plan"]["operations"][0]["output_shape"] = json!("rows");
+    result_error(&plan(&wire), &output, ContractErrorCode::SchemaViolation);
+    output["outcome"] = json!({"status":"failed","reason":"worker failed"});
+    result_error(&scalar_plan, &output, ContractErrorCode::InvalidLineage);
+}
+
+#[test]
+fn typed_values_enforce_the_same_byte_bound_as_wire_values() {
+    use compute_offload::contracts::{OperationId, MAX_CONTROL_BYTES};
+    let valid = plan(&request());
+    let id = OperationId::new("extract").unwrap();
+    let overhead = serde_json::to_vec(&json!({"blob":""})).unwrap().len();
+    let mut value = json!({"blob":"x".repeat(MAX_CONTROL_BYTES-overhead)});
+    valid.validate_resolved_input(&id, &value).unwrap();
+    value["blob"] = json!("x".repeat(MAX_CONTROL_BYTES - overhead + 1));
+    assert_eq!(
+        valid.validate_resolved_input(&id, &value).unwrap_err().code,
+        ContractErrorCode::LimitExceeded
+    );
+}
+
+#[test]
+fn operation_limits_are_inclusive_and_empty_plans_are_refused() {
+    use compute_offload::contracts::MAX_OPERATIONS;
+    let mut wire = request();
+    wire["plan"]["fragments"] = json!([]);
+    let template = wire["plan"]["operations"][0].clone();
+    wire["plan"]["operations"] = json!([]);
+    reject(&wire, ContractErrorCode::LimitExceeded);
+    for index in 0..MAX_OPERATIONS {
+        let mut operation = template.clone();
+        operation["id"] = json!(format!("op-{index}"));
+        operation["output_relation"]["id"] = json!(format!("result-{index}"));
+        wire["plan"]["operations"]
+            .as_array_mut()
+            .unwrap()
+            .push(operation);
+    }
+    assert_eq!(plan(&wire).operation_order().len(), MAX_OPERATIONS);
+    wire["plan"]["operations"]
+        .as_array_mut()
+        .unwrap()
+        .push(template);
+    reject(&wire, ContractErrorCode::LimitExceeded);
+}
+
+#[test]
+fn local_schema_references_and_declared_draft_work_without_retrieval() {
+    let mut wire = request();
+    wire["plan"]["schemas"][0]["document"] = json!({
+        "$schema":"https://json-schema.org/draft/2020-12/schema",
+        "$defs":{"input":{"type":"object"}},"$ref":"#/$defs/input"});
+    plan(&wire);
+    let descriptor = wire["operators"][0].clone();
+    wire["operators"].as_array_mut().unwrap().push(descriptor);
+    reject(&wire, ContractErrorCode::DuplicateIdentity);
+}
+
+#[test]
+fn internal_fragment_dependencies_need_only_the_boundary_output_materialized() {
+    let mut wire = request();
+    add_consumer(&mut wire, "consume", "extract");
+    wire["plan"]["fragments"][0]["operations"] = json!(["extract", "consume"]);
+    wire["plan"]["fragments"][0]["materialized_outputs"] = json!(["consume"]);
+    assert_eq!(plan(&wire).operation_order().len(), 2);
+    let mut duplicate = wire["plan"]["fragments"][0].clone();
+    duplicate["id"] = json!("other-fragment");
+    wire["plan"]["fragments"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    reject(&wire, ContractErrorCode::DuplicateIdentity);
+}
+
+#[test]
+fn candidate_coverage_counts_cannot_exceed_the_known_total() {
+    let valid = plan(&request());
+    let mut output = result_wire();
+    output["coverage"]["evaluated"] = json!(10);
+    valid
+        .validate_result_json(&serde_json::to_vec(&output).unwrap())
+        .unwrap();
+    output["coverage"]["evaluated"] = json!(11);
+    result_error(&valid, &output, ContractErrorCode::InvalidCoverage);
+}

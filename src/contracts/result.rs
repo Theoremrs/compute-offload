@@ -20,7 +20,7 @@ impl ValidatedPlan {
         let wire: Value = serde_json::from_slice(bytes).map_err(malformed)?;
         check_json_bounds(&wire)?;
         check_version(wire.get("version"))?;
-        let result = serde_json::from_value(wire).map_err(malformed)?;
+        let result = super::validate::decode_wire(wire)?;
         self.validate_result(&result)?;
         Ok(result)
     }
