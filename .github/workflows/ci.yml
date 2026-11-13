@@ -17,6 +17,10 @@ jobs:
         toolchain: ["1.96.1", stable]
     steps:
       - uses: actions/checkout@v4
+      - name: Install benchmark font dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfreetype6-dev libfontconfig1-dev
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.toolchain }}
@@ -30,6 +34,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install benchmark font dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfreetype6-dev libfontconfig1-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt

@@ -137,3 +137,16 @@ calibration authenticity or downstream Theorem cutover is claimed here. Row
 existence and source entailment require adapters/evidence evaluation. V0 known
 gaps remain mapped in the ledger. The existing MCP frame parser is not newly
 bounded by the v1 argument limit. All these remain required architecture work.
+
+## Linux CI dependency repair
+
+The first push, `b6892bf`, started
+[CI run 43520559004](https://github.com/Travis-Gilbert/compute-offload/actions/runs/43520559004).
+Root formatting, root Clippy and the default-feature tests passed on Linux, but
+benchmark Clippy failed in `yeslogic-fontconfig-sys`: `pkg-config` could not find
+`fontconfig.pc`. The current Ubuntu runner lacked a benchmark build prerequisite.
+The pinned font-kit 0.14.3 README and its upstream documentation specify
+`pkg-config libfreetype6-dev libfontconfig1-dev`. Added those packages to both CI
+jobs and documented the Linux benchmark setup. This changes runner provisioning,
+not solver/contract behavior or test assertions. The next CI run is the actual
+Linux verification gate for the repair.
