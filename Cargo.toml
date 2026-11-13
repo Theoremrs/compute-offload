@@ -16,6 +16,8 @@ include = [
     "/examples/**",
     "/tests/**",
     "/spec/**",
+    "/docs/**",
+    "/CODING_STANDARDS.md",
     "/pricing/**",
     "/fixtures/**",
     "/README.md",
@@ -31,6 +33,11 @@ cp = ["dep:pumpkin-solver"]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
+# Canonical wire schemas and bounded offline validation; no schema network I/O.
+schemars = "=1.2.3"
+jsonschema = { version = "0.46", default-features = false }
+# Already used transitively by the exact engines; reuse its DAG algorithms.
+petgraph = { version = "0.8", default-features = false, features = ["std"] }
 # Compiled datafrog and runtime egglog evaluator, from the public RustyRedDB
 # family. Published packages resolve `version`; the git source builds this repo
 # until that version is on crates.io.
@@ -45,8 +52,6 @@ name = "offload-mcp"
 path = "bins/offload-mcp.rs"
 
 [dev-dependencies]
-# JSON Schema conformance for the receipt spec.
-jsonschema = "0.46"
 wait-timeout = "0.2"
 proptest = "1.7"
 

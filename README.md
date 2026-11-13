@@ -152,6 +152,15 @@ checkers, so you need a C/C++ toolchain unless you set `NO_CHECKERS=true` or use
 
 ## How it fits together
 
+The expanded architecture starts with a separate [version 1 planner contract](spec/SPEC-PLANNER-CONTRACT-v1.md).
+It provides extensible operator descriptors, generated JSON schemas, typed
+identities, immutable relation/source references, fragment boundaries and result
+lineage validation. Use `cargo run --example planner_contract` or the MCP
+`validate_plan_v1` tool to exercise this boundary. These validate declarations;
+the real LOTUS/Palimpzest workers and Aries migration remain tracked in the
+[architecture](docs/architecture.md) and [requirements ledger](docs/requirements.json).
+The existing execution API below remains v0.
+
 - [`src/lib.rs`](src/lib.rs): the planner, which routes each operation to the
   cheapest sufficient executor.
 - [`src/executors/`](src/executors): predicate filters, Datalog through

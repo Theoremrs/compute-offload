@@ -301,7 +301,10 @@ fn escape_pointer_segment(segment: &str) -> String {
     segment.replace('~', "~0").replace('/', "~1")
 }
 
-fn validate_binding_shapes(value: &Value, pointer: &str) -> Result<(), (String, String)> {
+pub(crate) fn validate_binding_shapes(
+    value: &Value,
+    pointer: &str,
+) -> Result<(), (String, String)> {
     match value {
         Value::Object(object) if object.contains_key("$from") => {
             if object.len() != 2 || !object.contains_key("path") {

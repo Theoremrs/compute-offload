@@ -1,7 +1,7 @@
 //! A stdio MCP server over the compute-offload planner.
 //!
-//! Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout and exposes four
-//! tools: `plan`, `decompose_and_plan`, `execute_plan`, and `ledger_totals`.
+//! Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout. V0 tools execute and
+//! resume work; `validate_plan_v1` validates the expanded neutral contracts.
 //!
 //! The transport is a minimal JSON-RPC loop over the synchronous planner. If
 //! protocol coverage needs to grow (sampling, resources, notifications from the
@@ -208,6 +208,11 @@ fn tool_definitions() -> Value {
                 "name": "route_ledger",
                 "description": "Return the accumulated route_operation ledger rows (operation_kinds, cpu_ms, injected_tokens, receipt_digest, caller_surface). This tap feeds the observed cost model.",
                 "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "validate_plan_v1",
+                "description": "Validate a version 1 neutral planner contract and operator descriptors. Returns a typed valid/invalid declaration result. Does not execute, install backends, authorize effects, or verify semantic truth.",
+                "inputSchema": schemars::schema_for!(compute_offload::contracts::PlanRequest)
             }
         ]
     })
@@ -299,6 +304,10 @@ fn dispatch_resumed_execution(
 /// Run one tool by name and return its structured result.
 fn call_tool(name: &str, arguments: &Value) -> Result<ToolDispatch, String> {
     match name {
+        "validate_plan_v1" => {
+            let bytes = serde_json::to_vec(arguments).map_err(|error| error.to_string())?;
+            complete(compute_offload::contracts::inspect_json(&bytes))
+        }
         "plan" => {
             let plan = plan_from_json(arguments, graph_version(arguments))?;
             complete(plan)
@@ -646,7 +655,8 @@ mod tests {
                 "resume_plan",
                 "ledger_totals",
                 "route_operation",
-                "route_ledger"
+                "route_ledger",
+                "validate_plan_v1"
             ]
         );
         let ledger = list["result"]["tools"]

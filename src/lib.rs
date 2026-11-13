@@ -12,6 +12,7 @@ pub mod frontier;
 pub use frontier::{FrontierBindingKey, Precision};
 
 pub mod binding;
+pub mod contracts;
 pub mod costs;
 pub mod decompose;
 pub mod executors;

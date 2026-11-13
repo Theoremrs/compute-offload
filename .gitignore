@@ -1,4 +1,5 @@
 /target
+/.metrics
 /bench/target
 /bench/out
 /bench/results/demo.json

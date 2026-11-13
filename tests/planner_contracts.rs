@@ -1,0 +1,559 @@
+use compute_offload::contracts::{validate_json, ContractErrorCode, PlanRequest, ResultEnvelope};
+use serde_json::{json, Value};
+
+fn request() -> Value {
+    serde_json::from_str(include_str!("fixtures/planner_contract.json")).unwrap()
+}
+
+fn result() -> ResultEnvelope {
+    serde_json::from_str(include_str!("fixtures/result_contract.json")).unwrap()
+}
+
+fn reject(value: &Value, code: ContractErrorCode) {
+    let error = validate_json(&serde_json::to_vec(value).unwrap()).unwrap_err();
+    assert_eq!(error.code, code, "{error}");
+}
+
+#[test]
+fn independent_host_registers_an_operator_and_reopens_a_neutral_plan() {
+    let wire = serde_json::to_vec(&request()).unwrap();
+    let plan = validate_json(&wire).unwrap();
+    assert_eq!(plan.operation_order()[0].as_str(), "extract");
+    let restored: PlanRequest = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap(), request());
+    plan.validate_result(&result()).unwrap();
+}
+
+#[test]
+fn rejects_unknown_versions_and_undeclared_semantics() {
+    let mut wire = request();
+    wire["plan"]["version"] = json!("2");
+    reject(&wire, ContractErrorCode::UnsupportedVersion);
+    let mut wire = request();
+    wire["plan"]["operations"][0]["operator"]["version"] = json!(2);
+    reject(&wire, ContractErrorCode::UnsupportedOperator);
+    let mut wire = request();
+    wire["plan"]["operations"][0]["parameters"]["join_kind"] = json!("outer");
+    reject(&wire, ContractErrorCode::SchemaViolation);
+}
+
+#[test]
+fn rejects_duplicate_identity_unknown_schema_and_scope_mismatch() {
+    let mut wire = request();
+    let duplicate = wire["plan"]["operations"][0].clone();
+    wire["plan"]["operations"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    reject(&wire, ContractErrorCode::DuplicateIdentity);
+    let mut wire = request();
+    wire["plan"]["operations"][0]["output_schema"] = json!("missing");
+    reject(&wire, ContractErrorCode::UnknownReference);
+    let mut wire = request();
+    wire["plan"]["relations"][0]["scope"] = json!("another-tenant");
+    reject(&wire, ContractErrorCode::ScopeMismatch);
+}
+
+#[test]
+fn rejects_implicit_dependencies_cycles_and_undeclared_effects() {
+    let mut wire = request();
+    wire["plan"]["operations"][0]["input"] = json!({"$from":"extract","path":""});
+    reject(&wire, ContractErrorCode::UndeclaredDependency);
+    wire["plan"]["operations"][0]["dependencies"] = json!(["extract"]);
+    reject(&wire, ContractErrorCode::Cycle);
+    let mut wire = request();
+    wire["plan"]["operations"][0]["effect"] = json!("external_action");
+    reject(&wire, ContractErrorCode::UnsupportedEffect);
+}
+
+#[test]
+fn schemas_cannot_read_network_or_files() {
+    for reference in ["https://example.com/schema.json", "file:///etc/passwd"] {
+        let mut wire = request();
+        wire["plan"]["schemas"][0]["document"] = json!({"$ref":reference});
+        reject(&wire, ContractErrorCode::InvalidSchema);
+    }
+}
+
+#[test]
+fn rejects_stale_results_schema_errors_and_fabricated_lineage() {
+    let plan = validate_json(&serde_json::to_vec(&request()).unwrap()).unwrap();
+    for (pointer, value, code) in [
+        ("/plan/revision", json!(2), ContractErrorCode::StaleResult),
+        (
+            "/outcome/value/0/count",
+            json!("zero"),
+            ContractErrorCode::SchemaViolation,
+        ),
+        (
+            "/lineage/0/parents/0/snapshot",
+            json!("changed"),
+            ContractErrorCode::UnknownReference,
+        ),
+        (
+            "/lineage/0/sources/0/revision",
+            json!("changed"),
+            ContractErrorCode::UnknownReference,
+        ),
+        (
+            "/lineage/0/pointer",
+            json!("/2"),
+            ContractErrorCode::InvalidLineage,
+        ),
+    ] {
+        let mut wire = serde_json::to_value(result()).unwrap();
+        *wire.pointer_mut(pointer).unwrap() = value;
+        let output: ResultEnvelope = serde_json::from_value(wire).unwrap();
+        assert_eq!(plan.validate_result(&output).unwrap_err().code, code);
+    }
+}
+
+#[test]
+fn split_rows_keep_parent_identity_and_require_unique_output_ids() {
+    let plan = validate_json(&serde_json::to_vec(&request()).unwrap()).unwrap();
+    let mut wire = serde_json::to_value(result()).unwrap();
+    let value = wire["outcome"]["value"][0].clone();
+    wire["outcome"]["value"].as_array_mut().unwrap().push(value);
+    let mut link = wire["lineage"][0].clone();
+    link["row"] = json!("row-b");
+    link["pointer"] = json!("/1");
+    wire["lineage"].as_array_mut().unwrap().push(link);
+    let output: ResultEnvelope = serde_json::from_value(wire.clone()).unwrap();
+    plan.validate_result(&output).unwrap();
+    wire["lineage"][1]["row"] = json!("row-a");
+    let output = serde_json::from_value(wire).unwrap();
+    assert_eq!(
+        plan.validate_result(&output).unwrap_err().code,
+        ContractErrorCode::DuplicateIdentity
+    );
+}
+
+#[test]
+fn incomplete_evaluation_cannot_be_a_complete_negative() {
+    let plan = validate_json(&serde_json::to_vec(&request()).unwrap()).unwrap();
+    let mut wire = serde_json::to_value(result()).unwrap();
+    wire["coverage"]["scope"] = json!("full");
+    let output = serde_json::from_value(wire).unwrap();
+    assert_eq!(
+        plan.validate_result(&output).unwrap_err().code,
+        ContractErrorCode::InvalidCoverage
+    );
+}
+
+fn plan(wire: &Value) -> compute_offload::contracts::ValidatedPlan {
+    validate_json(&serde_json::to_vec(wire).unwrap()).unwrap()
+}
+
+fn result_wire() -> Value {
+    serde_json::to_value(result()).unwrap()
+}
+
+fn result_error(
+    plan: &compute_offload::contracts::ValidatedPlan,
+    wire: &Value,
+    code: ContractErrorCode,
+) {
+    assert_eq!(
+        plan.validate_result_json(&serde_json::to_vec(wire).unwrap())
+            .unwrap_err()
+            .code,
+        code
+    );
+}
+
+fn add_consumer(wire: &mut Value, id: &str, producer: &str) {
+    let mut operation = wire["plan"]["operations"][0].clone();
+    operation["id"] = json!(id);
+    operation["output_relation"]["id"] = json!(format!("output-{id}"));
+    operation["input"] = json!({"records":{"$from":producer,"path":""}});
+    operation["dependencies"] = json!([producer]);
+    wire["plan"]["operations"]
+        .as_array_mut()
+        .unwrap()
+        .push(operation);
+}
+
+#[test]
+fn operation_identity_survives_reordering_and_boundaries_are_explicit() {
+    let mut wire = request();
+    add_consumer(&mut wire, "consume", "extract");
+    let order = plan(&wire).operation_order().to_vec();
+    wire["plan"]["operations"].as_array_mut().unwrap().reverse();
+    assert_eq!(plan(&wire).operation_order(), order);
+    assert_eq!(
+        order.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
+        ["extract", "consume"]
+    );
+    wire["plan"]["fragments"][0]["materialized_outputs"] = json!([]);
+    reject(&wire, ContractErrorCode::InvalidFragment);
+}
+
+#[test]
+fn quality_requires_calibration_and_explicit_degradation() {
+    let mut wire = request();
+    wire["plan"]["operations"][0]["quality"] =
+        json!({"mode":"require","metric":"precision","minimum":0.8});
+    let required = plan(&wire);
+    let mut output = result_wire();
+    output["quality"] = json!([{"kind":"raw_confidence","value":1.0}]);
+    result_error(&required, &output, ContractErrorCode::QualityPolicy);
+    output["quality"] = json!([{"kind":"calibrated_estimate","metric":"precision","value":0.8,"calibration":"receipt-1"}]);
+    required
+        .validate_result_json(&serde_json::to_vec(&output).unwrap())
+        .unwrap();
+    output["quality"][0]["value"] = json!(0.79);
+    result_error(&required, &output, ContractErrorCode::QualityPolicy);
+    wire["plan"]["operations"][0]["quality"]["mode"] = json!("permit_degraded");
+    let permitted = plan(&wire);
+    result_error(&permitted, &output, ContractErrorCode::QualityPolicy);
+    output["outcome"]["status"] = json!("degraded");
+    output["outcome"]["reason"] = json!("Only a lower-quality route was available");
+    permitted
+        .validate_result_json(&serde_json::to_vec(&output).unwrap())
+        .unwrap();
+    result_error(&required, &output, ContractErrorCode::QualityPolicy);
+    output["quality"][0]["value"] = json!(0.8);
+    result_error(&required, &output, ContractErrorCode::QualityPolicy);
+}
+
+#[test]
+fn quality_reports_retain_provenance_without_ambiguous_metrics() {
+    let plan = plan(&request());
+    let mut output = result_wire();
+    output["quality"] = json!([{"kind":"observed_outcome","metric":"precision","passed":true,"observation":"missing"}]);
+    result_error(&plan, &output, ContractErrorCode::UnknownReference);
+    output["quality"][0]["observation"] = json!("receipt-1");
+    plan.validate_result_json(&serde_json::to_vec(&output).unwrap())
+        .unwrap();
+    let estimate = json!({"kind":"calibrated_estimate","metric":"precision","value":0.9,"calibration":"receipt-1"});
+    output["quality"] = json!([estimate, estimate]);
+    result_error(&plan, &output, ContractErrorCode::DuplicateIdentity);
+}
+
+#[test]
+fn failures_remain_failures_and_partial_results_name_omissions() {
+    let plan = plan(&request());
+    for status in ["failed", "unknown", "blocked"] {
+        let mut output = result_wire();
+        output["outcome"] = json!({"status":status,"reason":"provider unavailable"});
+        output["lineage"] = json!([]);
+        assert!(plan
+            .validate_result_json(&serde_json::to_vec(&output).unwrap())
+            .unwrap()
+            .outcome
+            .value()
+            .is_none());
+        output["outcome"]["value"] = json!([]);
+        result_error(&plan, &output, ContractErrorCode::Malformed);
+    }
+    let mut output = result_wire();
+    output["outcome"]["status"] = json!("partial");
+    output["outcome"]["reason"] = json!("one batch failed");
+    plan.validate_result_json(&serde_json::to_vec(&output).unwrap())
+        .unwrap();
+    output["coverage"]["omissions"] = json!([]);
+    result_error(&plan, &output, ContractErrorCode::InvalidCoverage);
+}
+
+#[test]
+fn full_scope_empty_results_require_complete_known_coverage() {
+    let mut wire = request();
+    wire["plan"]["operations"][0]["coverage"] = json!("full");
+    let plan = plan(&wire);
+    let mut output = result_wire();
+    output["outcome"]["value"] = json!([]);
+    output["lineage"] = json!([]);
+    output["coverage"] = json!({"scope":"full","evaluated":0,"total":0,"omissions":[]});
+    plan.validate_result_json(&serde_json::to_vec(&output).unwrap())
+        .unwrap();
+    output["coverage"]["total"] = Value::Null;
+    result_error(&plan, &output, ContractErrorCode::InvalidCoverage);
+    output["coverage"]["total"] = json!(0);
+    output["coverage"]["omissions"] = json!(["unreadable source"]);
+    result_error(&plan, &output, ContractErrorCode::InvalidCoverage);
+    output["coverage"]["evaluated"] = json!(1);
+    result_error(&plan, &output, ContractErrorCode::InvalidCoverage);
+}
+
+#[test]
+fn resolved_inputs_preserve_false_zero_null_and_apply_declared_schema() {
+    use compute_offload::contracts::OperationId;
+    let mut wire = request();
+    wire["plan"]["schemas"][0]["document"] = json!({"type":"object","required":["flag","count","optional"],
+        "properties":{"flag":{"type":"boolean"},"count":{"type":"integer"},"optional":{"type":"null"}}});
+    wire["plan"]["operations"][0]["input"] = json!({"flag":false,"count":0,"optional":null});
+    let plan = plan(&wire);
+    let operation = OperationId::new("extract").unwrap();
+    plan.validate_resolved_input(&operation, &json!({"flag":false,"count":0,"optional":null}))
+        .unwrap();
+    assert_eq!(
+        plan.validate_resolved_input(&operation, &json!({"flag":false,"count":0}))
+            .unwrap_err()
+            .code,
+        ContractErrorCode::SchemaViolation
+    );
+    assert_eq!(
+        plan.validate_resolved_input(&OperationId::new("missing").unwrap(), &json!({}))
+            .unwrap_err()
+            .code,
+        ContractErrorCode::UnknownReference
+    );
+}
+
+#[test]
+fn identity_and_score_newtypes_reject_invalid_values_without_normalization() {
+    use compute_offload::contracts::{OperationId, UnitInterval};
+    for invalid in ["", " a", "a ", "a b", "é", "a\n"] {
+        assert!(OperationId::new(invalid).is_err());
+        assert!(serde_json::from_value::<OperationId>(json!(invalid)).is_err());
+    }
+    assert!(OperationId::new("a".repeat(128)).is_ok());
+    assert!(OperationId::new("a".repeat(129)).is_err());
+    assert_ne!(
+        OperationId::new("A").unwrap(),
+        OperationId::new("a").unwrap()
+    );
+    for score in [f64::NAN, f64::INFINITY, -0.01, 1.01] {
+        assert!(UnitInterval::try_from(score).is_err());
+    }
+    for score in [0.0, 0.5, 1.0] {
+        assert_eq!(f64::from(UnitInterval::try_from(score).unwrap()), score);
+    }
+}
+
+#[test]
+fn checked_in_wire_schemas_are_generated_and_validate_fixtures() {
+    use compute_offload::contracts::{inspect_json, wire_schemas};
+    for (name, generated) in wire_schemas() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("spec/schemas/{name}.json"));
+        let committed: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            committed,
+            serde_json::to_value(generated).unwrap(),
+            "regenerate {name}"
+        );
+        let validator = jsonschema::validator_for(&committed).unwrap();
+        let instance = match name {
+            "plan_request_v1" => request(),
+            "result_envelope_v1" => result_wire(),
+            _ => serde_json::to_value(inspect_json(&serde_json::to_vec(&request()).unwrap()))
+                .unwrap(),
+        };
+        assert!(validator.is_valid(&instance), "{name}");
+    }
+}
+
+#[test]
+fn architecture_ledger_preserves_every_canonical_requirement() {
+    let architecture = include_str!("../docs/architecture.md");
+    let ledger: Value = serde_json::from_str(include_str!("../docs/requirements.json")).unwrap();
+    let ids: std::collections::BTreeSet<_> = architecture
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("**CO-")
+                .map(|rest| format!("CO-{}", rest.split_whitespace().next().unwrap()))
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        ledger["requirements"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    );
+    for entry in ledger["requirements"].as_object().unwrap().values() {
+        for field in ["text", "owner", "work_package", "status", "next_gate"] {
+            assert!(!entry[field].as_str().unwrap().is_empty(), "{field}");
+        }
+        assert!(entry["dependencies"].is_array());
+        assert!(entry["implementation"].is_array());
+        assert!(entry["acceptance_tests"].is_array());
+        assert!(entry["evidence"].is_array());
+    }
+}
+
+#[test]
+fn fragments_cannot_wrap_a_dependency_that_leaves_and_reenters_them() {
+    let mut wire = request();
+    add_consumer(&mut wire, "outside", "extract");
+    add_consumer(&mut wire, "inside-again", "outside");
+    wire["plan"]["fragments"][0]["operations"] = json!(["extract", "inside-again"]);
+    wire["plan"]["fragments"][0]["materialized_outputs"] = json!(["extract", "inside-again"]);
+    reject(&wire, ContractErrorCode::InvalidFragment);
+}
+
+#[test]
+fn source_assertions_cannot_lose_their_source_lineage() {
+    let plan = plan(&request());
+    let mut output = result_wire();
+    output["lineage"][0]["sources"] = json!([]);
+    result_error(&plan, &output, ContractErrorCode::InvalidLineage);
+}
+
+#[test]
+fn result_correlation_and_reference_checks_are_independent() {
+    let plan = plan(&request());
+    for (pointer, value, code) in [
+        (
+            "/version",
+            json!("2"),
+            ContractErrorCode::UnsupportedVersion,
+        ),
+        (
+            "/operation",
+            json!("missing"),
+            ContractErrorCode::UnknownReference,
+        ),
+        (
+            "/relation/snapshot",
+            json!("stale"),
+            ContractErrorCode::UnknownReference,
+        ),
+        (
+            "/output_schema",
+            json!("input"),
+            ContractErrorCode::UnknownReference,
+        ),
+        (
+            "/backend/version",
+            json!("changed"),
+            ContractErrorCode::UnknownReference,
+        ),
+        ("/evidence", json!([]), ContractErrorCode::Malformed),
+        ("/receipts", json!([]), ContractErrorCode::Malformed),
+        (
+            "/lineage/0/parents/0/relation",
+            json!("unknown"),
+            ContractErrorCode::UnknownReference,
+        ),
+    ] {
+        let mut output = result_wire();
+        *output.pointer_mut(pointer).unwrap() = value;
+        result_error(&plan, &output, code);
+    }
+}
+
+#[test]
+fn invalid_schema_source_and_fragment_declarations_fail_before_dispatch() {
+    for (pointer, value, code) in [
+        (
+            "/plan/operations/0/capabilities",
+            json!([]),
+            ContractErrorCode::MissingCapability,
+        ),
+        (
+            "/plan/operations/0/output_relation/schema",
+            json!("input"),
+            ContractErrorCode::SchemaViolation,
+        ),
+        (
+            "/plan/operations/0/dependencies",
+            json!(["missing"]),
+            ContractErrorCode::UnknownReference,
+        ),
+        (
+            "/plan/operations/0/input",
+            json!({"$from":"extract","path":"bad"}),
+            ContractErrorCode::Malformed,
+        ),
+        (
+            "/plan/sources/0/locator/end",
+            json!(0),
+            ContractErrorCode::InvalidLineage,
+        ),
+        (
+            "/plan/fragments/0/operations",
+            json!([]),
+            ContractErrorCode::InvalidFragment,
+        ),
+        (
+            "/plan/fragments/0/materialized_outputs",
+            json!(["missing"]),
+            ContractErrorCode::InvalidFragment,
+        ),
+        (
+            "/plan/fragments/0/operations",
+            json!(["extract", "missing"]),
+            ContractErrorCode::UnknownReference,
+        ),
+        (
+            "/plan/schemas/0/document",
+            json!({"type":"nonsense"}),
+            ContractErrorCode::InvalidSchema,
+        ),
+        (
+            "/plan/schemas/0/document",
+            json!({"$schema":"http://json-schema.org/draft-07/schema#"}),
+            ContractErrorCode::InvalidSchema,
+        ),
+    ] {
+        let mut wire = request();
+        *wire.pointer_mut(pointer).unwrap() = value;
+        reject(&wire, code);
+    }
+    for collection in ["schemas", "relations", "fragments"] {
+        let mut wire = request();
+        let item = wire["plan"][collection][0].clone();
+        wire["plan"][collection].as_array_mut().unwrap().push(item);
+        reject(&wire, ContractErrorCode::DuplicateIdentity);
+    }
+    let mut wire = request();
+    wire["operators"][0]["effects"] = json!(["external_action"]);
+    wire["plan"]["operations"][0]["effect"] = json!("external_action");
+    reject(&wire, ContractErrorCode::UnsupportedEffect);
+}
+
+#[test]
+fn scoped_source_locations_support_pages_and_half_open_cells() {
+    for locator in [
+        json!({"kind":"whole"}),
+        json!({"kind":"page","page":1}),
+        json!({"kind":"cells","table":"sheet-1","row_start":0,"row_end":1,"column_start":0,"column_end":1}),
+    ] {
+        let mut wire = request();
+        wire["plan"]["sources"][0]["locator"] = locator;
+        plan(&wire);
+    }
+    for (row_end, column_end) in [(0, 1), (1, 0)] {
+        let mut wire = request();
+        wire["plan"]["sources"][0]["locator"] = json!({"kind":"cells","table":"sheet-1","row_start":0,"row_end":row_end,"column_start":0,"column_end":column_end});
+        reject(&wire, ContractErrorCode::InvalidLineage);
+    }
+}
+
+#[test]
+fn control_messages_and_nested_values_have_explicit_bounds() {
+    use compute_offload::contracts::{MAX_CONTROL_BYTES, MAX_JSON_DEPTH};
+    let mut bytes = serde_json::to_vec(&request()).unwrap();
+    bytes.resize(MAX_CONTROL_BYTES, b' ');
+    validate_json(&bytes).unwrap();
+    bytes.push(b' ');
+    assert_eq!(
+        validate_json(&bytes).unwrap_err().code,
+        ContractErrorCode::LimitExceeded
+    );
+    let valid = plan(&request());
+    let mut bytes = serde_json::to_vec(&result_wire()).unwrap();
+    bytes.resize(MAX_CONTROL_BYTES, b' ');
+    valid.validate_result_json(&bytes).unwrap();
+    bytes.push(b' ');
+    assert_eq!(
+        valid.validate_result_json(&bytes).unwrap_err().code,
+        ContractErrorCode::LimitExceeded
+    );
+    let id = compute_offload::contracts::OperationId::new("extract").unwrap();
+    let mut nested = Value::Null;
+    for _ in 0..MAX_JSON_DEPTH - 1 {
+        nested = json!([nested]);
+    }
+    let mut value = json!({"nested":nested});
+    valid.validate_resolved_input(&id, &value).unwrap();
+    value = json!({"nested":value});
+    assert_eq!(
+        valid.validate_resolved_input(&id, &value).unwrap_err().code,
+        ContractErrorCode::LimitExceeded
+    );
+}

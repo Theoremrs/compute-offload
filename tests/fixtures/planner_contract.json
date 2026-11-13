@@ -1,0 +1,147 @@
+{
+  "plan": {
+    "version": "1",
+    "identity": {
+      "run": "run-a",
+      "plan": "plan-a",
+      "revision": 1
+    },
+    "scope": "scope-a",
+    "schemas": [
+      {
+        "id": "input",
+        "document": {
+          "type": "object"
+        }
+      },
+      {
+        "id": "rows",
+        "document": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "flag",
+              "count",
+              "optional"
+            ],
+            "properties": {
+              "flag": {
+                "type": "boolean"
+              },
+              "count": {
+                "type": "integer"
+              },
+              "optional": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+    ],
+    "sources": [
+      {
+        "id": "source-a",
+        "revision": "content-v1",
+        "extraction": "extract-v1",
+        "locator": {
+          "kind": "bytes",
+          "start": 0,
+          "end": 100
+        }
+      }
+    ],
+    "relations": [
+      {
+        "id": "corpus",
+        "snapshot": "snapshot-1",
+        "scope": "scope-a",
+        "adapter": "files",
+        "schema": "rows"
+      }
+    ],
+    "operations": [
+      {
+        "id": "extract",
+        "operator": {
+          "namespace": "example.org",
+          "name": "extract",
+          "version": 1
+        },
+        "input": {
+          "corpus": "corpus"
+        },
+        "input_schema": "input",
+        "output_schema": "rows",
+        "output_shape": "rows",
+        "parameters": {
+          "instruction": "Extract records"
+        },
+        "dependencies": [],
+        "effect": "scoped_read",
+        "capabilities": [
+          "corpus.read"
+        ],
+        "quality": {
+          "mode": "exploratory"
+        },
+        "coverage": "candidate_subset",
+        "output_relation": {
+          "id": "extracted",
+          "snapshot": "result-v1",
+          "scope": "scope-a",
+          "adapter": "memory",
+          "schema": "rows"
+        }
+      }
+    ],
+    "fragments": [
+      {
+        "id": "semantic",
+        "backend": {
+          "id": "lotus",
+          "version": "aa81339c813e828bc2e4f51d4209a853c81ce7a2"
+        },
+        "operations": [
+          "extract"
+        ],
+        "materialized_outputs": [
+          "extract"
+        ]
+      }
+    ]
+  },
+  "operators": [
+    {
+      "operator": {
+        "namespace": "example.org",
+        "name": "extract",
+        "version": 1
+      },
+      "parameter_schema": {
+        "type": "object",
+        "required": [
+          "instruction"
+        ],
+        "properties": {
+          "instruction": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "effects": [
+        "scoped_read"
+      ],
+      "required_capabilities": [
+        "corpus.read"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,629 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PlanRequest",
+  "type": "object",
+  "properties": {
+    "operators": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/OperatorDefinition"
+      }
+    },
+    "plan": {
+      "$ref": "#/$defs/LogicalPlan"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "plan",
+    "operators"
+  ],
+  "$defs": {
+    "AdapterId": {
+      "description": "A validated AdapterId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "BackendId": {
+      "description": "A validated BackendId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "BackendRef": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/BackendId"
+        },
+        "version": {
+          "$ref": "#/$defs/RevisionId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "version"
+      ]
+    },
+    "CapabilityId": {
+      "description": "A validated CapabilityId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "ContractVersion": {
+      "type": "string",
+      "enum": [
+        "1"
+      ]
+    },
+    "CoverageScope": {
+      "type": "string",
+      "enum": [
+        "full",
+        "candidate_subset",
+        "sampled",
+        "unknown"
+      ]
+    },
+    "EffectClass": {
+      "type": "string",
+      "enum": [
+        "pure",
+        "scoped_read",
+        "write",
+        "external_action"
+      ]
+    },
+    "FragmentId": {
+      "description": "A validated FragmentId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "LogicalOperation": {
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CapabilityId"
+          },
+          "uniqueItems": true
+        },
+        "coverage": {
+          "$ref": "#/$defs/CoverageScope"
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OperationId"
+          },
+          "uniqueItems": true
+        },
+        "effect": {
+          "$ref": "#/$defs/EffectClass"
+        },
+        "id": {
+          "$ref": "#/$defs/OperationId"
+        },
+        "input": {
+          "description": "Existing nested `$from` / `path` binding syntax. Dependencies are explicit."
+        },
+        "input_schema": {
+          "$ref": "#/$defs/SchemaId"
+        },
+        "operator": {
+          "$ref": "#/$defs/OperatorRef"
+        },
+        "output_relation": {
+          "$ref": "#/$defs/RelationHandle"
+        },
+        "output_schema": {
+          "$ref": "#/$defs/SchemaId"
+        },
+        "output_shape": {
+          "$ref": "#/$defs/OutputShape"
+        },
+        "parameters": true,
+        "quality": {
+          "$ref": "#/$defs/QualityPolicy"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "operator",
+        "input",
+        "input_schema",
+        "output_schema",
+        "output_relation",
+        "output_shape",
+        "parameters",
+        "dependencies",
+        "effect",
+        "capabilities",
+        "quality",
+        "coverage"
+      ]
+    },
+    "LogicalPlan": {
+      "type": "object",
+      "properties": {
+        "fragments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SemanticFragment"
+          }
+        },
+        "identity": {
+          "$ref": "#/$defs/PlanIdentity"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LogicalOperation"
+          }
+        },
+        "relations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RelationHandle"
+          }
+        },
+        "schemas": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SchemaDefinition"
+          }
+        },
+        "scope": {
+          "$ref": "#/$defs/ScopeId"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SourceRef"
+          }
+        },
+        "version": {
+          "$ref": "#/$defs/ContractVersion"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "identity",
+        "scope",
+        "schemas",
+        "sources",
+        "relations",
+        "operations",
+        "fragments"
+      ]
+    },
+    "OperationId": {
+      "description": "A validated OperationId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "OperatorDefinition": {
+      "description": "Host-owned semantics, extensible without a core enum or an executable plugin.\nDeclaring a descriptor does not install or authorize an implementation.",
+      "type": "object",
+      "properties": {
+        "effects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EffectClass"
+          },
+          "uniqueItems": true
+        },
+        "operator": {
+          "$ref": "#/$defs/OperatorRef"
+        },
+        "parameter_schema": true,
+        "required_capabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CapabilityId"
+          },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "operator",
+        "parameter_schema",
+        "effects",
+        "required_capabilities"
+      ]
+    },
+    "OperatorName": {
+      "description": "A validated OperatorName. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "OperatorRef": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/OperatorName"
+        },
+        "namespace": {
+          "$ref": "#/$defs/OperatorName"
+        },
+        "version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "namespace",
+        "name",
+        "version"
+      ]
+    },
+    "OutputShape": {
+      "type": "string",
+      "enum": [
+        "scalar",
+        "rows"
+      ]
+    },
+    "PlanId": {
+      "description": "A validated PlanId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "PlanIdentity": {
+      "type": "object",
+      "properties": {
+        "plan": {
+          "$ref": "#/$defs/PlanId"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "run",
+        "plan",
+        "revision"
+      ]
+    },
+    "QualityPolicy": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "metric": {
+              "$ref": "#/$defs/OperatorName"
+            },
+            "minimum": {
+              "$ref": "#/$defs/UnitInterval"
+            },
+            "mode": {
+              "type": "string",
+              "const": "require"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "metric",
+            "minimum"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "metric": {
+              "$ref": "#/$defs/OperatorName"
+            },
+            "minimum": {
+              "$ref": "#/$defs/UnitInterval"
+            },
+            "mode": {
+              "type": "string",
+              "const": "permit_degraded"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "metric",
+            "minimum"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "exploratory"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ]
+        }
+      ]
+    },
+    "RelationHandle": {
+      "type": "object",
+      "properties": {
+        "adapter": {
+          "$ref": "#/$defs/AdapterId"
+        },
+        "id": {
+          "$ref": "#/$defs/RelationId"
+        },
+        "schema": {
+          "$ref": "#/$defs/SchemaId"
+        },
+        "scope": {
+          "$ref": "#/$defs/ScopeId"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/RevisionId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "snapshot",
+        "scope",
+        "adapter",
+        "schema"
+      ]
+    },
+    "RelationId": {
+      "description": "A validated RelationId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "RevisionId": {
+      "description": "A validated RevisionId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "RunId": {
+      "description": "A validated RunId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "SchemaDefinition": {
+      "type": "object",
+      "properties": {
+        "document": {
+          "description": "Self-contained JSON Schema, Draft 2020-12; remote/file retrieval is refused."
+        },
+        "id": {
+          "$ref": "#/$defs/SchemaId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "document"
+      ]
+    },
+    "SchemaId": {
+      "description": "A validated SchemaId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "ScopeId": {
+      "description": "A validated ScopeId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "SemanticFragment": {
+      "description": "A declared delegation boundary, not an executed or schedulable physical plan.",
+      "type": "object",
+      "properties": {
+        "backend": {
+          "$ref": "#/$defs/BackendRef"
+        },
+        "id": {
+          "$ref": "#/$defs/FragmentId"
+        },
+        "materialized_outputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OperationId"
+          },
+          "uniqueItems": true
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OperationId"
+          },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "backend",
+        "operations",
+        "materialized_outputs"
+      ]
+    },
+    "SourceId": {
+      "description": "A validated SourceId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "SourceLocator": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "whole"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Half-open byte offsets into the named extraction revision.",
+          "type": "object",
+          "properties": {
+            "end": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "bytes"
+            },
+            "start": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "start",
+            "end"
+          ]
+        },
+        {
+          "description": "One-based page number in the named extraction revision.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "page"
+            },
+            "page": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "page"
+          ]
+        },
+        {
+          "description": "Zero-based half-open table rectangle.",
+          "type": "object",
+          "properties": {
+            "column_end": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "column_start": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "cells"
+            },
+            "row_end": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "row_start": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "table": {
+              "$ref": "#/$defs/OperatorName"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "table",
+            "row_start",
+            "row_end",
+            "column_start",
+            "column_end"
+          ]
+        }
+      ]
+    },
+    "SourceRef": {
+      "type": "object",
+      "properties": {
+        "extraction": {
+          "$ref": "#/$defs/RevisionId"
+        },
+        "id": {
+          "$ref": "#/$defs/SourceId"
+        },
+        "locator": {
+          "$ref": "#/$defs/SourceLocator"
+        },
+        "revision": {
+          "$ref": "#/$defs/RevisionId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "revision",
+        "extraction",
+        "locator"
+      ]
+    },
+    "UnitInterval": {
+      "description": "Finite probability or normalized score. Its meaning belongs to its metric.",
+      "type": "number",
+      "format": "double",
+      "maximum": 1.0,
+      "minimum": 0.0
+    }
+  }
+}

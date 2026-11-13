@@ -105,7 +105,8 @@ fn stdio_session_covers_all_tools() {
             "resume_plan",
             "ledger_totals",
             "route_operation",
-            "route_ledger"
+            "route_ledger",
+            "validate_plan_v1"
         ]
     );
 
@@ -169,6 +170,33 @@ fn stdio_session_covers_all_tools() {
         .unwrap()
         .contains(&serde_json::json!("datalog_derivation")));
     assert!(entries[0]["cpu_ms"].is_number());
+}
+
+#[test]
+fn v1_validation_has_the_same_typed_outcome_over_library_and_stdio() {
+    use compute_offload::contracts::inspect_json;
+    use serde_json::json;
+
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/planner_contract.json")).unwrap();
+    let mut invalid = fixture.clone();
+    invalid["plan"]["version"] = json!("future-version");
+    for request in [fixture, invalid] {
+        let expected =
+            serde_json::to_value(inspect_json(&serde_json::to_vec(&request).unwrap())).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_offload-mcp"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"validate_plan_v1","arguments":request}});
+        writeln!(child.stdin.take().unwrap(), "{rpc}").unwrap();
+        let output = wait_with_output_bounded(child);
+        assert!(output.status.success());
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["result"]["structuredContent"], expected);
+    }
 }
 
 #[test]

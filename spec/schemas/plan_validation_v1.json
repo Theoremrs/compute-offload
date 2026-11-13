@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PlanValidation",
+  "description": "Shared library/MCP validation result. Valid means structurally admissible,\nnot executable, authorized, economically selected or semantically verified.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/PlanIdentity"
+        },
+        "operation_order": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OperationId"
+          }
+        },
+        "status": {
+          "type": "string",
+          "const": "valid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "identity",
+        "operation_order"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ContractError"
+        },
+        "status": {
+          "type": "string",
+          "const": "invalid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "error"
+      ]
+    }
+  ],
+  "$defs": {
+    "ContractError": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ContractErrorCode"
+        },
+        "message": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "path",
+        "message"
+      ]
+    },
+    "ContractErrorCode": {
+      "type": "string",
+      "enum": [
+        "unsupported_version",
+        "malformed",
+        "invalid_identity",
+        "limit_exceeded",
+        "duplicate_identity",
+        "unknown_reference",
+        "unsupported_operator",
+        "invalid_schema",
+        "schema_violation",
+        "undeclared_dependency",
+        "cycle",
+        "unsupported_effect",
+        "missing_capability",
+        "scope_mismatch",
+        "invalid_fragment",
+        "stale_result",
+        "invalid_lineage",
+        "invalid_coverage",
+        "quality_policy"
+      ]
+    },
+    "OperationId": {
+      "description": "A validated OperationId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "PlanId": {
+      "description": "A validated PlanId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    },
+    "PlanIdentity": {
+      "type": "object",
+      "properties": {
+        "plan": {
+          "$ref": "#/$defs/PlanId"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "run",
+        "plan",
+        "revision"
+      ]
+    },
+    "RunId": {
+      "description": "A validated RunId. No authorization is implied.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+    }
+  }
+}

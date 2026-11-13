@@ -1,0 +1,72 @@
+{
+  "version": "1",
+  "plan": {
+    "run": "run-a",
+    "plan": "plan-a",
+    "revision": 1
+  },
+  "operation": "extract",
+  "invocation": "call-1",
+  "backend": {
+    "id": "lotus",
+    "version": "aa81339c813e828bc2e4f51d4209a853c81ce7a2"
+  },
+  "output_schema": "rows",
+  "relation": {
+    "id": "extracted",
+    "snapshot": "result-v1",
+    "scope": "scope-a",
+    "adapter": "memory",
+    "schema": "rows"
+  },
+  "outcome": {
+    "status": "complete",
+    "value": [
+      {
+        "flag": false,
+        "count": 0,
+        "optional": null
+      }
+    ]
+  },
+  "evidence": [
+    "source_assertion"
+  ],
+  "coverage": {
+    "scope": "candidate_subset",
+    "evaluated": 1,
+    "total": 10,
+    "omissions": [
+      "Candidate generation did not cover the full corpus"
+    ]
+  },
+  "lineage": [
+    {
+      "row": "row-a",
+      "pointer": "/0",
+      "parents": [
+        {
+          "relation": "corpus",
+          "snapshot": "snapshot-1",
+          "row": "input-row-a"
+        }
+      ],
+      "sources": [
+        {
+          "id": "source-a",
+          "revision": "content-v1",
+          "extraction": "extract-v1",
+          "locator": {
+            "kind": "bytes",
+            "start": 0,
+            "end": 100
+          }
+        }
+      ]
+    }
+  ],
+  "receipts": [
+    "receipt-1"
+  ],
+  "quality": []
+}
