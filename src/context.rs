@@ -74,30 +74,20 @@ impl ResolvedContext {
         receipts: &BTreeMap<String, ExecutionReceipt>,
     ) -> Self {
         let mut context = Self::default();
-        match (declared, resolved) {
-            (Value::Object(declared_fields), Value::Object(resolved_fields)) => {
-                for (key, value) in resolved_fields {
-                    if matches!(key.as_str(), "instruction" | "prompt") && value.is_string() {
-                        context.instruction = value.as_str().map(str::to_string);
-                        continue;
-                    }
-                    let binding = declared_fields.get(key).and_then(binding_parts);
-                    context.push_fact(key.clone(), value, binding, receipts);
-                }
+        let Value::Object(resolved_fields) = resolved else {
+            context.push_fact(String::new(), resolved, binding_parts(declared), receipts);
+            return context;
+        };
+        let declared_fields = declared.as_object();
+        for (key, value) in resolved_fields {
+            if matches!(key.as_str(), "instruction" | "prompt") && value.is_string() {
+                context.instruction = value.as_str().map(str::to_string);
+                continue;
             }
-            (_, Value::Object(resolved_fields)) => {
-                for (key, value) in resolved_fields {
-                    if matches!(key.as_str(), "instruction" | "prompt") && value.is_string() {
-                        context.instruction = value.as_str().map(str::to_string);
-                        continue;
-                    }
-                    context.push_fact(key.clone(), value, None, receipts);
-                }
-            }
-            _ => {
-                let binding = binding_parts(declared);
-                context.push_fact(String::new(), resolved, binding, receipts);
-            }
+            let binding = declared_fields
+                .and_then(|fields| fields.get(key))
+                .and_then(binding_parts);
+            context.push_fact(key.clone(), value, binding, receipts);
         }
         context
     }
@@ -320,17 +310,19 @@ pub fn residual_instruction(facts: &[ContextFact], omissions: &[Omission]) -> St
 }
 
 fn class_name(class: &EvidenceClass) -> String {
-    serde_json::to_value(class)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_else(|| "unresolved".to_string())
+    wire_name(class, "unresolved")
 }
 
 fn coverage_name(coverage: &CoverageScope) -> String {
-    serde_json::to_value(coverage)
+    wire_name(coverage, "unknown")
+}
+
+/// The snake_case wire name of a serde enum unit, with a fallback.
+fn wire_name<T: serde::Serialize>(value: &T, fallback: &str) -> String {
+    serde_json::to_value(value)
         .ok()
         .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_else(|| "unknown".to_string())
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 fn fact_lines(value: &Value) -> Vec<String> {

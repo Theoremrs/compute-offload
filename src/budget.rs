@@ -227,46 +227,7 @@ impl BudgetLedger {
             .as_ref()
             .map(|pricing| pricing.cost_dollars(model_id, &estimated));
         let mut inner = self.inner.lock().expect("budget ledger lock poisoned");
-        let held = held_totals(&inner);
-        check_axis(
-            "prompt_tokens",
-            self.limits.max_prompt_tokens,
-            held.prompt,
-            estimated.prompt_tokens,
-        )?;
-        check_axis(
-            "completion_tokens",
-            self.limits.max_completion_tokens,
-            held.completion,
-            estimated.completion_tokens,
-        )?;
-        check_axis(
-            "gpu_seconds",
-            self.limits.max_gpu_seconds,
-            held.gpu,
-            estimated.gpu_seconds,
-        )?;
-        if let (Some(limit), Some(dollars)) = (self.limits.max_dollars, estimated_dollars) {
-            check_axis("dollars", Some(limit), held.dollars, dollars)?;
-        }
-        if let Some(limit) = self.limits.max_calls {
-            let calls = inner.entries.len() as u64;
-            if calls >= limit {
-                return Err(BudgetError::AllowanceExceeded {
-                    axis: "calls".into(),
-                    remaining: limit.saturating_sub(calls) as f64,
-                    requested: 1.0,
-                });
-            }
-        }
-        if let Some(limit) = self.limits.max_concurrent {
-            if held.in_flight >= limit {
-                return Err(BudgetError::ConcurrencyExceeded {
-                    in_flight: held.in_flight,
-                    limit,
-                });
-            }
-        }
+        self.check_allowances(&inner, estimated, estimated_dollars)?;
         inner.sequence += 1;
         let reservation = Reservation {
             reservation_id: stable_hash(json!({
@@ -292,6 +253,55 @@ impl BudgetLedger {
             },
         );
         Ok(reservation)
+    }
+
+    fn check_allowances(
+        &self,
+        inner: &Inner,
+        estimated: CostEstimate,
+        estimated_dollars: Option<f64>,
+    ) -> Result<(), BudgetError> {
+        let held = held_totals(inner);
+        check_axis(
+            "prompt_tokens",
+            self.limits.max_prompt_tokens,
+            held.prompt,
+            estimated.prompt_tokens,
+        )?;
+        check_axis(
+            "completion_tokens",
+            self.limits.max_completion_tokens,
+            held.completion,
+            estimated.completion_tokens,
+        )?;
+        check_axis(
+            "gpu_seconds",
+            self.limits.max_gpu_seconds,
+            held.gpu,
+            estimated.gpu_seconds,
+        )?;
+        if let (Some(limit), Some(dollars)) = (self.limits.max_dollars, estimated_dollars) {
+            check_axis("dollars", Some(limit), held.dollars, dollars)?;
+        }
+        self.check_counts(inner.entries.len() as u64, held.in_flight)
+    }
+
+    fn check_counts(&self, calls: u64, in_flight: u64) -> Result<(), BudgetError> {
+        if let Some(limit) = self.limits.max_calls {
+            if calls >= limit {
+                return Err(BudgetError::AllowanceExceeded {
+                    axis: "calls".into(),
+                    remaining: limit.saturating_sub(calls) as f64,
+                    requested: 1.0,
+                });
+            }
+        }
+        if let Some(limit) = self.limits.max_concurrent {
+            if in_flight >= limit {
+                return Err(BudgetError::ConcurrencyExceeded { in_flight, limit });
+            }
+        }
+        Ok(())
     }
 
     /// Reconcile a held reservation with its measured receipt. Repeating the

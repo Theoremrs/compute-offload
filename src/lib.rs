@@ -487,24 +487,14 @@ impl InMemoryComputationCache {
         value: Value,
         provenance: Value,
     ) -> CachedComputation {
-        let operation = operation.clone().normalized();
-        let entry = CachedComputation {
-            cache_key: cache_key_for_operation(&operation),
-            operation_id: operation.operation_id,
-            operation_kind: operation.kind,
-            input_hash: stable_hash(operation.input_key),
+        let entry = Self::entry_for(
+            &operation.clone().normalized(),
             graph_version,
-            maintenance: CacheMaintenance::Versioned,
+            CacheMaintenance::Versioned,
             value,
             provenance,
-            quality: None,
-            evidence: Vec::new(),
-            coverage: None,
-            quality_reports: Vec::new(),
-            source_receipt: None,
-        };
-        self.entries.insert(entry.cache_key.clone(), entry.clone());
-        entry
+        );
+        self.insert_new(entry)
     }
 
     /// Store a producing receipt verbatim: value, quality, evidence class,
@@ -515,22 +505,18 @@ impl InMemoryComputationCache {
         graph_version: u64,
         receipt: &executors::ExecutionReceipt,
     ) -> CachedComputation {
-        let entry = CachedComputation {
-            cache_key: cache_key_for_operation(operation),
-            operation_id: operation.operation_id.clone(),
-            operation_kind: operation.kind.clone(),
-            input_hash: stable_hash(&operation.input_key),
+        let mut entry = self.put(
+            operation,
             graph_version,
-            maintenance: CacheMaintenance::Versioned,
-            value: receipt.output.clone(),
-            provenance: json!({"source_receipt": receipt.receipt_hash}),
-            quality: Some(receipt.cost.quality),
-            evidence: receipt.evidence.clone(),
-            coverage: receipt.coverage.clone(),
-            quality_reports: receipt.quality_reports.clone(),
-            source_receipt: Some(receipt.receipt_hash.clone()),
-        };
-        self.entries.insert(entry.cache_key.clone(), entry.clone());
+            receipt.output.clone(),
+            json!({"source_receipt": receipt.receipt_hash}),
+        );
+        entry.quality = Some(receipt.cost.quality);
+        entry.evidence = receipt.evidence.clone();
+        entry.coverage = receipt.coverage.clone();
+        entry.quality_reports = receipt.quality_reports.clone();
+        entry.source_receipt = Some(receipt.receipt_hash.clone());
+        self.insert_entry(entry.clone());
         entry
     }
 
@@ -541,14 +527,31 @@ impl InMemoryComputationCache {
         value: Value,
         provenance: Value,
     ) -> CachedComputation {
-        let operation = operation.clone().normalized();
-        let entry = CachedComputation {
-            cache_key: cache_key_for_operation(&operation),
-            operation_id: operation.operation_id,
-            operation_kind: operation.kind,
-            input_hash: stable_hash(operation.input_key),
+        let mut entry = self.put(operation, graph_version, value, provenance);
+        entry.maintenance = CacheMaintenance::MaintainedDelta;
+        self.insert_entry(entry.clone());
+        entry
+    }
+
+    fn insert_new(&mut self, entry: CachedComputation) -> CachedComputation {
+        self.insert_entry(entry.clone());
+        entry
+    }
+
+    fn entry_for(
+        operation: &Operation,
+        graph_version: u64,
+        maintenance: CacheMaintenance,
+        value: Value,
+        provenance: Value,
+    ) -> CachedComputation {
+        CachedComputation {
+            cache_key: cache_key_for_operation(operation),
+            operation_id: operation.operation_id.clone(),
+            operation_kind: operation.kind.clone(),
+            input_hash: stable_hash(&operation.input_key),
             graph_version,
-            maintenance: CacheMaintenance::MaintainedDelta,
+            maintenance,
             value,
             provenance,
             quality: None,
@@ -556,9 +559,7 @@ impl InMemoryComputationCache {
             coverage: None,
             quality_reports: Vec::new(),
             source_receipt: None,
-        };
-        self.entries.insert(entry.cache_key.clone(), entry.clone());
-        entry
+        }
     }
 
     pub fn insert_entry(&mut self, entry: CachedComputation) {
@@ -704,23 +705,7 @@ impl OperationPlanner {
             .collect::<Vec<_>>();
         if let Some(store) = self.config.observed_costs.as_ref() {
             for operation in &mut original {
-                for candidate in &mut operation.candidates {
-                    if let Some(observed) = store.estimate_with_fallback(
-                        &operation.kind,
-                        &candidate.executor,
-                        candidate.model_id.as_deref(),
-                        candidate.cost,
-                    ) {
-                        candidate.cost = observed;
-                        if !candidate
-                            .notes
-                            .iter()
-                            .any(|note| note == OBSERVED_COST_NOTE)
-                        {
-                            candidate.notes.push(OBSERVED_COST_NOTE.to_string());
-                        }
-                    }
-                }
+                apply_observed_costs(operation, store);
             }
         }
         let ordered = reorder_for_pushdown(original.clone());
@@ -741,66 +726,19 @@ impl OperationPlanner {
         let mut totals = CostSummary::default();
 
         for operation in ordered {
-            let cache_lookup = self.cache.lookup(&operation, self.config.graph_version);
-            let baseline = baseline_candidate(&operation);
-            let row_factor = row_factor_for_operation(&operation, current_rows);
-            let mut selected = self.choose_candidate(&operation, &cache_lookup, row_factor);
-            let mut fused = false;
-            if selected.executor.is_model() {
-                if let Some(key) = operation.fusion_key.as_ref() {
-                    if previous_fusion_key.as_deref() == Some(key.as_str()) {
-                        selected.cost.prompt_tokens *= self.config.fusion_follow_on_cost_ratio;
-                        selected.cost.completion_tokens *= self.config.fusion_follow_on_cost_ratio;
-                        selected.cost.gpu_seconds *= self.config.fusion_follow_on_cost_ratio;
-                        fused = true;
-                    }
-                    previous_fusion_key = Some(key.clone());
-                } else {
-                    previous_fusion_key = None;
-                }
+            let (step, rows, rewrite) =
+                self.plan_step(operation, current_rows, previous_fusion_key.as_deref());
+            current_rows = rows;
+            previous_fusion_key = if step.selected.executor.is_model() {
+                step.operation.fusion_key.clone()
             } else {
-                previous_fusion_key = None;
-            }
-            if fused {
-                rewrites.push(PlannerRewrite {
-                    axis: OffloadAxis::OperatorFusion,
-                    description: "adjacent model operations with the same fusion key were batched"
-                        .to_string(),
-                    operation_ids: vec![operation.operation_id.clone()],
-                });
-            }
-
-            let quality_floor_met = selected.cost.quality + f64::EPSILON >= operation.quality_floor;
-            let blocked = quality_block(&operation, &selected);
-            let output_rows = if operation.kind.is_filter() {
-                (current_rows * operation.selectivity).ceil().max(1.0)
-            } else {
-                current_rows
+                None
             };
-            current_rows = output_rows;
-            totals.add(baseline.cost, selected.cost);
-            let cost_source = if selected.notes.iter().any(|note| note == OBSERVED_COST_NOTE) {
-                CostSource::Observed
-            } else {
-                CostSource::StaticDefault
-            };
-            let ledger_entry = LedgerEntry::from_decision(
-                &operation,
-                &baseline,
-                &selected,
-                self.config.graph_version,
-                cost_source,
-            );
-            steps.push(PlannedOperation {
-                operation,
-                baseline,
-                selected,
-                cache_status: cache_lookup.status,
-                output_rows_estimate: output_rows as u64,
-                quality_floor_met,
-                blocked,
-                ledger_entry,
-            });
+            if let Some(rewrite) = rewrite {
+                rewrites.push(rewrite);
+            }
+            totals.add(step.baseline.cost, step.selected.cost);
+            steps.push(step);
         }
 
         OffloadPlan {
@@ -811,91 +749,76 @@ impl OperationPlanner {
         }
     }
 
+    /// Select one operation's route, apply the fusion estimate, and record its
+    /// ledger entry. Returns the step, the running row estimate and any
+    /// fusion rewrite.
+    fn plan_step(
+        &self,
+        operation: Operation,
+        current_rows: f64,
+        previous_fusion_key: Option<&str>,
+    ) -> (PlannedOperation, f64, Option<PlannerRewrite>) {
+        let cache_lookup = self.cache.lookup(&operation, self.config.graph_version);
+        let baseline = baseline_candidate(&operation);
+        let row_factor = row_factor_for_operation(&operation, current_rows);
+        let mut selected = self.choose_candidate(&operation, &cache_lookup, row_factor);
+        let fused = selected.executor.is_model()
+            && operation.fusion_key.as_deref().is_some()
+            && operation.fusion_key.as_deref() == previous_fusion_key;
+        if fused {
+            let ratio = self.config.fusion_follow_on_cost_ratio;
+            selected.cost.prompt_tokens *= ratio;
+            selected.cost.completion_tokens *= ratio;
+            selected.cost.gpu_seconds *= ratio;
+        }
+        let rewrite = fused.then(|| PlannerRewrite {
+            axis: OffloadAxis::OperatorFusion,
+            description: "adjacent model operations with the same fusion key were batched"
+                .to_string(),
+            operation_ids: vec![operation.operation_id.clone()],
+        });
+        let quality_floor_met = selected.cost.quality + f64::EPSILON >= operation.quality_floor;
+        let blocked = quality_block(&operation, &selected);
+        let output_rows = if operation.kind.is_filter() {
+            (current_rows * operation.selectivity).ceil().max(1.0)
+        } else {
+            current_rows
+        };
+        let cost_source = if selected.notes.iter().any(|note| note == OBSERVED_COST_NOTE) {
+            CostSource::Observed
+        } else {
+            CostSource::StaticDefault
+        };
+        let ledger_entry = LedgerEntry::from_decision(
+            &operation,
+            &baseline,
+            &selected,
+            self.config.graph_version,
+            cost_source,
+        );
+        let step = PlannedOperation {
+            operation,
+            baseline,
+            selected,
+            cache_status: cache_lookup.status,
+            output_rows_estimate: output_rows as u64,
+            quality_floor_met,
+            blocked,
+            ledger_entry,
+        };
+        (step, output_rows, rewrite)
+    }
+
     fn choose_candidate(
         &self,
         operation: &Operation,
         cache_lookup: &CacheLookup,
         row_factor: f64,
     ) -> PhysicalCandidate {
-        let mut candidates = operation.candidates.clone();
-        candidates.retain(|candidate| match &candidate.executor {
-            ExecutorKind::Learned {
-                executor_id,
-                version,
-            } => {
-                !executors::learned::was_handed_off(operation, executor_id, version)
-                    && self
-                        .runtime
-                        .registry
-                        .get(executor_id, version)
-                        .is_some_and(|executor| executor.accepts(operation))
-                    && candidate.cost.quality.is_finite()
-                    && self
-                        .runtime
-                        .calibrator
-                        .fitness(&candidate.executor, candidate.cost.quality)
-                        + f64::EPSILON
-                        >= operation.quality_floor
-            }
-            _ => true,
-        });
-        for candidate in &mut candidates {
-            if matches!(candidate.executor, ExecutorKind::Learned { .. }) {
-                candidate.cost.quality = self
-                    .runtime
-                    .calibrator
-                    .fitness(&candidate.executor, candidate.cost.quality);
-            }
-        }
-        for executor in self.runtime.registry.candidates(operation) {
-            let kind = ExecutorKind::Learned {
-                executor_id: executor.id().into(),
-                version: executor.version().into(),
-            };
-            if candidates
-                .iter()
-                .any(|candidate| candidate.executor == kind)
-            {
-                continue;
-            }
-            let raw = executor.prior_confidence(operation);
-            let fitness = self.runtime.calibrator.fitness(&kind, raw);
-            if raw.is_finite()
-                && fitness.is_finite()
-                && fitness + f64::EPSILON >= operation.quality_floor
-                && !executors::learned::was_handed_off(operation, executor.id(), executor.version())
-            {
-                candidates.push(PhysicalCandidate {
-                    executor: kind,
-                    affordance_id: None,
-                    model_id: None,
-                    cost: CostEstimate {
-                        quality: fitness,
-                        ..executor.estimated_cost(operation)
-                    },
-                    notes: vec!["calibrated-learned-executor".into()],
-                });
-            }
-        }
-        if let Some(entry) = cache_lookup
-            .entry
-            .as_ref()
-            .filter(|_| cache_lookup.status == CacheLookupStatus::Fresh)
-        {
-            let mut notes = vec!["cache-as-router-arm".to_string()];
-            if entry.quality.is_none() {
-                notes.push("cache-quality-unrecorded".to_string());
-            }
-            candidates.push(PhysicalCandidate {
-                executor: ExecutorKind::Cache,
-                affordance_id: Some("computation_cache".to_string()),
-                model_id: None,
-                cost: CostEstimate {
-                    quality: entry.quality.unwrap_or(0.0),
-                    ..CostEstimate::default()
-                },
-                notes,
-            });
+        let mut candidates = self.eligible_declared_candidates(operation);
+        candidates.extend(self.learned_candidates(operation, &candidates));
+        if let Some(candidate) = cache_candidate(cache_lookup) {
+            candidates.push(candidate);
         }
         candidates
             .into_iter()
@@ -907,6 +830,87 @@ impl OperationPlanner {
             })
             .min_by(|left, right| self.compare_candidates(operation, left, right))
             .unwrap_or_else(|| baseline_candidate(operation))
+    }
+
+    /// Declared candidates with learned arms filtered by registration,
+    /// acceptance and calibrated floor, then calibrated in place.
+    fn eligible_declared_candidates(&self, operation: &Operation) -> Vec<PhysicalCandidate> {
+        let mut candidates = operation.candidates.clone();
+        candidates.retain(|candidate| self.declared_candidate_eligible(operation, candidate));
+        for candidate in &mut candidates {
+            if matches!(candidate.executor, ExecutorKind::Learned { .. }) {
+                candidate.cost.quality = self
+                    .runtime
+                    .calibrator
+                    .fitness(&candidate.executor, candidate.cost.quality);
+            }
+        }
+        candidates
+    }
+
+    fn declared_candidate_eligible(
+        &self,
+        operation: &Operation,
+        candidate: &PhysicalCandidate,
+    ) -> bool {
+        let ExecutorKind::Learned {
+            executor_id,
+            version,
+        } = &candidate.executor
+        else {
+            return true;
+        };
+        !executors::learned::was_handed_off(operation, executor_id, version)
+            && self
+                .runtime
+                .registry
+                .get(executor_id, version)
+                .is_some_and(|executor| executor.accepts(operation))
+            && candidate.cost.quality.is_finite()
+            && self
+                .runtime
+                .calibrator
+                .fitness(&candidate.executor, candidate.cost.quality)
+                + f64::EPSILON
+                >= operation.quality_floor
+    }
+
+    /// Registered learned executors that accept the operation and meet the
+    /// floor on their validation-set prior, without speculative inference.
+    fn learned_candidates(
+        &self,
+        operation: &Operation,
+        declared: &[PhysicalCandidate],
+    ) -> Vec<PhysicalCandidate> {
+        let mut learned = Vec::new();
+        for executor in self.runtime.registry.candidates(operation) {
+            let kind = ExecutorKind::Learned {
+                executor_id: executor.id().into(),
+                version: executor.version().into(),
+            };
+            if declared.iter().any(|candidate| candidate.executor == kind) {
+                continue;
+            }
+            let raw = executor.prior_confidence(operation);
+            let fitness = self.runtime.calibrator.fitness(&kind, raw);
+            if raw.is_finite()
+                && fitness.is_finite()
+                && fitness + f64::EPSILON >= operation.quality_floor
+                && !executors::learned::was_handed_off(operation, executor.id(), executor.version())
+            {
+                learned.push(PhysicalCandidate {
+                    executor: kind,
+                    affordance_id: None,
+                    model_id: None,
+                    cost: CostEstimate {
+                        quality: fitness,
+                        ..executor.estimated_cost(operation)
+                    },
+                    notes: vec!["calibrated-learned-executor".into()],
+                });
+            }
+        }
+        learned
     }
 
     fn compare_candidates(
@@ -1544,6 +1548,49 @@ pub fn plan_from_json(
     Ok(OperationPlanner::new(invocation.config)
         .with_cache(cache)
         .plan(invocation.operations))
+}
+
+fn apply_observed_costs(operation: &mut Operation, store: &costs::ObservedCostStore) {
+    for candidate in &mut operation.candidates {
+        if let Some(observed) = store.estimate_with_fallback(
+            &operation.kind,
+            &candidate.executor,
+            candidate.model_id.as_deref(),
+            candidate.cost,
+        ) {
+            candidate.cost = observed;
+            if !candidate
+                .notes
+                .iter()
+                .any(|note| note == OBSERVED_COST_NOTE)
+            {
+                candidate.notes.push(OBSERVED_COST_NOTE.to_string());
+            }
+        }
+    }
+}
+
+/// A fresh cache entry as a router arm, carrying its recorded quality. An
+/// entry without recorded quality claims 0, never 1.0.
+fn cache_candidate(cache_lookup: &CacheLookup) -> Option<PhysicalCandidate> {
+    let entry = cache_lookup
+        .entry
+        .as_ref()
+        .filter(|_| cache_lookup.status == CacheLookupStatus::Fresh)?;
+    let mut notes = vec!["cache-as-router-arm".to_string()];
+    if entry.quality.is_none() {
+        notes.push("cache-quality-unrecorded".to_string());
+    }
+    Some(PhysicalCandidate {
+        executor: ExecutorKind::Cache,
+        affordance_id: Some("computation_cache".to_string()),
+        model_id: None,
+        cost: CostEstimate {
+            quality: entry.quality.unwrap_or(0.0),
+            ..CostEstimate::default()
+        },
+        notes,
+    })
 }
 
 /// An explicit `require` policy blocks when the selected route's quality is

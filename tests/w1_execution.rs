@@ -770,3 +770,553 @@ fn t04_legacy_cache_entry_without_quality_never_claims_perfect_quality() {
     assert_eq!(hit.cost.quality, 0.0);
     assert_eq!(hit.evidence, vec![EvidenceClass::Unresolved]);
 }
+
+#[test]
+fn t02_scalar_and_literal_inputs_pack_without_declared_bindings() {
+    let receipts = BTreeMap::new();
+    let scalar = ResolvedContext::from_resolved_input(
+        &json!({"$from": "ghost", "path": ""}),
+        &json!(false),
+        &receipts,
+    );
+    assert_eq!(scalar.facts.len(), 1);
+    assert_eq!(scalar.facts[0].line, "false");
+    let literal = ResolvedContext::from_resolved_input(
+        &Value::Null,
+        &json!({"prompt": "go", "zero": 0, "nothing": null}),
+        &receipts,
+    );
+    assert_eq!(literal.instruction.as_deref(), Some("go"));
+    let lines: Vec<&str> = literal
+        .facts
+        .iter()
+        .map(|fact| fact.line.as_str())
+        .collect();
+    assert_eq!(lines, vec!["nothing: null", "zero: 0"]);
+    let packet = ContextPacket::pack(&literal, 100);
+    assert!(!packet.truncated);
+    assert!(packet.render().contains("model_hypothesis"));
+    let empty = ContextPacket::pack(&ResolvedContext::default(), 100);
+    assert!(empty.render().contains("No facts were supplied"));
+}
+
+#[test]
+fn t10_budget_axes_and_errors_are_typed() {
+    use compute_offload::budget::{BudgetError, BudgetLedger, BudgetLimits, SpendKind};
+    let ledger = BudgetLedger::new(BudgetLimits {
+        max_completion_tokens: Some(5.0),
+        max_gpu_seconds: Some(1.0),
+        max_dollars: Some(0.0001),
+        pricing_version: Some("2026-07".into()),
+        ..Default::default()
+    });
+    let error = ledger
+        .reserve_invocation(
+            "a",
+            "a-1",
+            SpendKind::Judge,
+            CostEstimate {
+                completion_tokens: 6.0,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, BudgetError::AllowanceExceeded { ref axis, .. } if axis == "completion_tokens"),
+        "{error}"
+    );
+    let error = ledger
+        .reserve_invocation(
+            "a",
+            "a-1",
+            SpendKind::Judge,
+            CostEstimate {
+                gpu_seconds: 2.0,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, BudgetError::AllowanceExceeded { ref axis, .. } if axis == "gpu_seconds"),
+        "{error}"
+    );
+    let error = ledger
+        .reserve_invocation(
+            "a",
+            "a-1",
+            SpendKind::Judge,
+            CostEstimate {
+                prompt_tokens: 1000.0,
+                ..Default::default()
+            },
+            Some("frontier-model"),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, BudgetError::AllowanceExceeded { ref axis, .. } if axis == "dollars"),
+        "{error}"
+    );
+    assert!(matches!(
+        ledger.reserve(
+            "a",
+            SpendKind::Judge,
+            CostEstimate {
+                prompt_tokens: f64::NAN,
+                ..Default::default()
+            }
+        ),
+        Err(BudgetError::InvalidEstimate { .. })
+    ));
+    let held = ledger
+        .reserve("a", SpendKind::Judge, CostEstimate::default())
+        .unwrap();
+    let receipt = ExecutionReceipt::finalize_with_model(
+        &synthesis("a", Value::Null),
+        ExecutorKind::CheapModel,
+        None,
+        CostEstimate::default(),
+        json!({}),
+    );
+    ledger.reconcile(&held, &receipt).unwrap();
+    let other = receipt
+        .clone()
+        .with_evidence(vec![EvidenceClass::Unresolved]);
+    assert!(ledger.reconcile(&held, &other).is_err());
+    assert!(ledger.cancel(&held).is_ok());
+    assert_eq!(
+        ledger.state(&held),
+        Some(compute_offload::budget::ReservationState::Reconciled)
+    );
+    let ghost = compute_offload::budget::Reservation {
+        reservation_id: "ghost".into(),
+        ..held.clone()
+    };
+    assert!(matches!(
+        ledger.reconcile(&ghost, &receipt),
+        Err(BudgetError::UnknownReservation { .. })
+    ));
+    assert!(matches!(
+        ledger.cancel(&ghost),
+        Err(BudgetError::UnknownReservation { .. })
+    ));
+    assert!(matches!(
+        ledger.write_off(&ghost),
+        Err(BudgetError::UnknownReservation { .. })
+    ));
+    assert!(
+        BudgetLedger::restore(compute_offload::budget::BudgetSnapshot {
+            version: 9,
+            limits: BudgetLimits::default(),
+            reservations: vec![]
+        })
+        .is_err()
+    );
+    assert!(format!(
+        "{}",
+        BudgetError::ConcurrencyExceeded {
+            in_flight: 1,
+            limit: 1
+        }
+    )
+    .contains("concurrency"));
+    assert!(format!("{}", BudgetError::InvalidEstimate { reason: "x".into() }).contains("x"));
+    assert!(format!(
+        "{}",
+        BudgetError::UnknownReservation {
+            reservation_id: "g".into()
+        }
+    )
+    .contains("g"));
+    assert!(format!(
+        "{}",
+        BudgetError::AllowanceExceeded {
+            axis: "calls".into(),
+            remaining: 0.0,
+            requested: 1.0
+        }
+    )
+    .contains("calls"));
+}
+
+#[test]
+fn t03_resume_errors_format_and_unresolved_receipts_are_labeled() {
+    use compute_offload::context::evidence_of;
+    use compute_offload::resumable::ResumeError;
+    let op = synthesis("x", Value::Null);
+    let failed = ExecutionReceipt::finalize_with_model(
+        &op,
+        ExecutorKind::CheapModel,
+        None,
+        CostEstimate::default(),
+        json!({"error": "outage"}),
+    );
+    assert_eq!(evidence_of(&failed), EvidenceClass::Unresolved);
+    let solver = ExecutionReceipt::finalize_with_model(
+        &Operation::new("s", OperationKind::ConstraintCheck),
+        ExecutorKind::CpuAffordance,
+        None,
+        CostEstimate::default(),
+        json!({"status": "unsat"}),
+    );
+    assert_eq!(evidence_of(&solver), EvidenceClass::SolverResult);
+    let check = ExecutionReceipt::finalize_with_model(
+        &Operation::new("v", OperationKind::VerificationCheck),
+        ExecutorKind::Verification,
+        None,
+        CostEstimate::default(),
+        json!({"passed": true}),
+    );
+    assert_eq!(evidence_of(&check), EvidenceClass::StructuralValidation);
+    let labeled = solver
+        .clone()
+        .with_evidence(vec![EvidenceClass::SourceAssertion]);
+    assert_eq!(evidence_of(&labeled), EvidenceClass::SourceAssertion);
+    let error = ResumeError::QualityPolicy {
+        operation_id: "x".into(),
+        reason: "below".into(),
+    };
+    assert!(error.to_string().contains("below"));
+}
+
+#[test]
+fn t05_resume_runs_cache_learned_and_solver_override_arms_after_restart() {
+    use compute_offload::executors::learned::BoundInputs;
+    use compute_offload::{LearnedExecutor, LearnedOutput, LearnedRegistry};
+    struct Fixture;
+    impl LearnedExecutor for Fixture {
+        fn id(&self) -> &str {
+            "fixture-linker"
+        }
+        fn version(&self) -> &str {
+            "v1"
+        }
+        fn accepts(&self, op: &Operation) -> bool {
+            op.kind == OperationKind::CodeExec
+        }
+        fn parameter_count(&self) -> u64 {
+            10
+        }
+        fn prior_confidence(&self, _: &Operation) -> f64 {
+            0.95
+        }
+        fn run(&self, _: &Operation, _: &BoundInputs) -> LearnedOutput {
+            LearnedOutput {
+                value: json!({"linked": true}),
+                raw_confidence: 0.95,
+            }
+        }
+    }
+    let mut learned = LearnedRegistry::default();
+    learned.register(Arc::new(Fixture)).unwrap();
+    let code = Operation {
+        input_key: json!({}),
+        quality_floor: 0.5,
+        ..Operation::new("code", OperationKind::CodeExec)
+    };
+    // An exact-kind step so the resumable loop dispatches it before the
+    // synthesis frontier; its cheap declared arm loses to the recorded hit.
+    let mut cached = Operation {
+        input_key: json!({"left": ["a"], "right": ["a"]}),
+        quality_floor: 0.5,
+        ..Operation::new("cached", OperationKind::SetIntersection)
+    };
+    cached.candidates = vec![PhysicalCandidate::model(
+        ExecutorKind::ExpensiveModel,
+        "m",
+        CostEstimate {
+            quality: 0.95,
+            prompt_tokens: 1000.0,
+            ..Default::default()
+        },
+    )];
+    let mut cache = InMemoryComputationCache::default();
+    let stored = ExecutionReceipt::finalize_with_model(
+        &cached,
+        ExecutorKind::CheapModel,
+        Some("m".into()),
+        CostEstimate {
+            quality: 0.7,
+            ..Default::default()
+        },
+        json!({"answer": "stored"}),
+    )
+    .with_evidence(vec![EvidenceClass::SemanticJudgment]);
+    cache.put_receipt(&cached, 0, &stored);
+    let write = synthesis(
+        "write",
+        json!({"instruction": "explain", "link": {"$from": "code", "path": "/linked"}, "prior": {"$from": "cached", "path": "/answer"}}),
+    );
+    let planner = OperationPlanner::new(PlannerConfig::default())
+        .with_learned_registry(learned.clone())
+        .with_cache(cache.clone());
+    let ExecutionOutcome::PendingSynthesis(pending) = execute_until_synthesis_with(
+        vec![code.clone(), cached.clone(), write],
+        None,
+        PlannerConfig::default(),
+        &ExecutorRegistry::with_default_cpu_arms(),
+        &planner,
+    ) else {
+        panic!("expected pending");
+    };
+    assert!(
+        pending.requests[0].prompt.contains("link: true"),
+        "{}",
+        pending.requests[0].prompt
+    );
+    assert!(
+        pending.requests[0]
+            .prompt
+            .contains("prior: \"stored\" [semantic_judgment] (q=0.70)"),
+        "{}",
+        pending.requests[0].prompt
+    );
+    // A fresh process supplies the same services; the checkpoint holds no live handles.
+    let restarted = OperationPlanner::new(PlannerConfig::default())
+        .with_learned_registry(learned)
+        .with_cache(cache);
+    let ExecutionOutcome::Complete(run) = resume_plan_with(
+        &pending.request_state,
+        vec![SynthesisResult {
+            operation_id: "write".into(),
+            output: json!({"text": "done"}),
+            cost: CostEstimate::default(),
+            raw_confidence: None,
+            observed_success: None,
+            model_id: None,
+        }],
+        &ExecutorRegistry::with_default_cpu_arms(),
+        &restarted,
+    )
+    .unwrap() else {
+        panic!("expected complete")
+    };
+    let cached_receipt = run
+        .receipts
+        .iter()
+        .find(|r| r.operation_id == "cached")
+        .unwrap();
+    assert_eq!(cached_receipt.executor, ExecutorKind::Cache);
+    assert_eq!(
+        cached_receipt.evidence,
+        vec![EvidenceClass::SemanticJudgment]
+    );
+    let code_receipt = run
+        .receipts
+        .iter()
+        .find(|r| r.operation_id == "code")
+        .unwrap();
+    assert!(matches!(
+        code_receipt.executor,
+        ExecutorKind::Learned { .. }
+    ));
+}
+
+#[test]
+fn t10_pending_synthesis_budget_refusal_cancels_sibling_reservations() {
+    use compute_offload::budget::{BudgetLedger, BudgetLimits};
+    let config = PlannerConfig {
+        budget: Some(BudgetLimits {
+            max_calls: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let outcome = execute_until_synthesis_with(
+        vec![
+            synthesis("a", json!({"prompt": "one"})),
+            synthesis("b", json!({"prompt": "two"})),
+        ],
+        None,
+        config,
+        &host_registry(),
+        &OperationPlanner::new(PlannerConfig::default()),
+    );
+    let ExecutionOutcome::Blocked(failure) = outcome else {
+        panic!("expected budget block, got {outcome:?}");
+    };
+    let compute_offload::resumable::ExecutionError::Budget { operation_id, .. } = failure.error
+    else {
+        panic!("expected budget error")
+    };
+    assert_eq!(operation_id, "b");
+    let budget = BudgetLedger::restore(failure.run.budget.unwrap()).unwrap();
+    let totals = budget.totals();
+    assert_eq!(totals.in_flight, 0);
+    assert_eq!(
+        totals.unresolved_in_flight, 1,
+        "the sibling reservation stays visible as cancelled exposure"
+    );
+}
+
+#[test]
+fn t02_binding_failure_on_a_ready_synthesis_step_does_not_pend_it() {
+    let mut write = synthesis(
+        "write",
+        json!({"instruction": "explain", "value": {"$from": "ghost", "path": ""}}),
+    );
+    write.dependencies = vec!["reach".into()];
+    let ExecutionOutcome::Complete(run) = execute_until_synthesis_with(
+        vec![exact_producer(), write],
+        None,
+        PlannerConfig::default(),
+        &host_registry(),
+        &OperationPlanner::new(PlannerConfig::default()),
+    ) else {
+        panic!("expected complete with typed binding failure")
+    };
+    let receipt = run
+        .receipts
+        .iter()
+        .find(|r| r.operation_id == "write")
+        .unwrap();
+    assert!(matches!(
+        receipt.error,
+        Some(compute_offload::binding::BindingError::UnknownProducer { .. })
+    ));
+}
+
+#[test]
+fn executor_preference_rank_orders_cache_before_models() {
+    let ranked = [
+        ExecutorKind::Cache,
+        ExecutorKind::CpuAffordance,
+        ExecutorKind::Verification,
+        ExecutorKind::Learned {
+            executor_id: "l".into(),
+            version: "v".into(),
+        },
+        ExecutorKind::CheapModel,
+        ExecutorKind::ExpensiveModel,
+    ];
+    // Cache beats a model at equal cost/quality; learned beats cheap model.
+    let cache_op = Operation {
+        candidates: vec![
+            PhysicalCandidate::model(
+                ExecutorKind::CheapModel,
+                "m",
+                CostEstimate {
+                    quality: 0.9,
+                    ..Default::default()
+                },
+            ),
+            PhysicalCandidate {
+                executor: ExecutorKind::Cache,
+                affordance_id: None,
+                model_id: None,
+                cost: CostEstimate {
+                    quality: 0.9,
+                    ..Default::default()
+                },
+                notes: vec![],
+            },
+        ],
+        ..synthesis("rank", json!({"prompt": "x"}))
+    };
+    let plan = OperationPlanner::new(PlannerConfig::default()).plan(vec![cache_op]);
+    assert_eq!(plan.steps[0].selected.executor, ExecutorKind::Cache);
+    assert_eq!(ranked.len(), 6);
+}
+
+#[test]
+fn error_displays_name_the_operation_and_reason() {
+    use compute_offload::binding::BindingError;
+    use compute_offload::resumable::ResumeError;
+    let cases: Vec<Box<dyn std::error::Error>> = vec![
+        Box::new(BindingError::UnknownProducer {
+            operation_id: "p".into(),
+        }),
+        Box::new(BindingError::PathMissing {
+            operation_id: "p".into(),
+            path: "/x".into(),
+        }),
+        Box::new(BindingError::ProducerFailed {
+            operation_id: "p".into(),
+        }),
+        Box::new(ResumeError::InvalidState {
+            reason: "bad".into(),
+        }),
+        Box::new(ResumeError::IntegrityMismatch),
+        Box::new(ResumeError::UnexpectedResult {
+            operation_id: "p".into(),
+        }),
+        Box::new(ResumeError::DuplicateResult {
+            operation_id: "p".into(),
+        }),
+        Box::new(ResumeError::MissingResult {
+            operation_id: "p".into(),
+        }),
+        Box::new(ResumeError::InvalidTelemetry {
+            operation_id: "p".into(),
+            reason: "nan".into(),
+        }),
+        Box::new(ResumeError::QualityPolicy {
+            operation_id: "p".into(),
+            reason: "below".into(),
+        }),
+    ];
+    for error in cases {
+        let text = error.to_string();
+        assert!(
+            text.contains('p') || text.contains("integrity") || text.contains("bad"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn t03_require_with_qualifying_route_and_nonfinite_quality_are_decided_before_dispatch() {
+    let mut op = synthesis("ok", json!({"prompt": "answer"}));
+    op.quality_policy = Some(QualityPolicy::Require {
+        metric: compute_offload::contracts::OperatorName::new("precision").unwrap(),
+        minimum: compute_offload::contracts::UnitInterval::try_from(0.9).unwrap(),
+    });
+    op.candidates = vec![PhysicalCandidate::model(
+        ExecutorKind::CheapModel,
+        "m",
+        CostEstimate {
+            quality: 0.95,
+            ..Default::default()
+        },
+    )];
+    let plan = OperationPlanner::new(PlannerConfig::default()).plan(vec![op.clone()]);
+    assert!(plan.steps[0].blocked.is_none());
+    op.candidates = vec![PhysicalCandidate::model(
+        ExecutorKind::CheapModel,
+        "m",
+        CostEstimate {
+            quality: f64::NAN,
+            ..Default::default()
+        },
+    )];
+    let plan = OperationPlanner::new(PlannerConfig::default()).plan(vec![op.clone()]);
+    let block = plan.steps[0]
+        .blocked
+        .as_ref()
+        .expect("non-finite quality cannot satisfy require");
+    assert_eq!(block.metric, "precision");
+    assert!(block.reason.contains("precision"));
+    // Exploratory and permit_degraded never block at plan time.
+    op.quality_policy = Some(QualityPolicy::Exploratory);
+    assert!(OperationPlanner::new(PlannerConfig::default())
+        .plan(vec![op.clone()])
+        .steps[0]
+        .blocked
+        .is_none());
+    op.quality_policy = Some(QualityPolicy::PermitDegraded {
+        metric: compute_offload::contracts::OperatorName::new("precision").unwrap(),
+        minimum: compute_offload::contracts::UnitInterval::try_from(0.9).unwrap(),
+    });
+    let run = execute_operations_with_registry(
+        vec![op],
+        None,
+        PlannerConfig::default(),
+        &host_registry(),
+    );
+    assert!(run.plan.steps[0].blocked.is_none());
+    assert!(
+        run.receipts[0].degraded.is_none(),
+        "echo fixture quality 0.9 meets the minimum"
+    );
+}

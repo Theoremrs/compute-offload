@@ -52,21 +52,28 @@ fn negotiated_protocol() -> &'static Mutex<String> {
     VERSION.get_or_init(|| Mutex::new(LEGACY_PROTOCOL_VERSION.to_string()))
 }
 
-fn session_ledgers() -> &'static Mutex<BTreeMap<String, SessionRecord<OffloadLedger>>> {
-    static LEDGERS: OnceLock<Mutex<BTreeMap<String, SessionRecord<OffloadLedger>>>> =
-        OnceLock::new();
-    LEDGERS.get_or_init(|| Mutex::new(BTreeMap::new()))
+type SessionMap<T> = Mutex<BTreeMap<String, SessionRecord<T>>>;
+
+fn session_map<T: Send + 'static>(
+    cell: &'static OnceLock<SessionMap<T>>,
+) -> &'static SessionMap<T> {
+    cell.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn session_feedback() -> &'static Mutex<BTreeMap<String, SessionRecord<Vec<CalibrationSample>>>> {
-    static FEEDBACK: OnceLock<Mutex<BTreeMap<String, SessionRecord<Vec<CalibrationSample>>>>> =
-        OnceLock::new();
-    FEEDBACK.get_or_init(|| Mutex::new(BTreeMap::new()))
+static LEDGERS: OnceLock<SessionMap<OffloadLedger>> = OnceLock::new();
+static FEEDBACK: OnceLock<SessionMap<Vec<CalibrationSample>>> = OnceLock::new();
+static SESSIONS: OnceLock<SessionMap<String>> = OnceLock::new();
+
+fn session_ledgers() -> &'static SessionMap<OffloadLedger> {
+    session_map(&LEDGERS)
 }
 
-fn pending_sessions() -> &'static Mutex<BTreeMap<String, SessionRecord<String>>> {
-    static SESSIONS: OnceLock<Mutex<BTreeMap<String, SessionRecord<String>>>> = OnceLock::new();
-    SESSIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+fn session_feedback() -> &'static SessionMap<Vec<CalibrationSample>> {
+    session_map(&FEEDBACK)
+}
+
+fn pending_sessions() -> &'static SessionMap<String> {
+    session_map(&SESSIONS)
 }
 
 fn session_tick() -> u64 {
@@ -318,128 +325,143 @@ fn dispatch_resumed_execution(
 /// Run one tool by name and return its structured result.
 fn call_tool(name: &str, arguments: &Value) -> Result<ToolDispatch, String> {
     match name {
-        "validate_plan_v1" => {
-            let bytes = serde_json::to_vec(arguments).map_err(|error| error.to_string())?;
-            complete(compute_offload::contracts::inspect_json(&bytes))
-        }
-        "plan" => {
-            let plan = plan_from_json(arguments, graph_version(arguments))?;
-            complete(plan)
-        }
-        "decompose_and_plan" => {
-            let emission = arguments
-                .get("emission")
-                .cloned()
-                .ok_or_else(|| "missing 'emission'".to_string())?;
-            let outcome = decompose_and_plan(&emission, graph_version(arguments));
-            complete(outcome)
-        }
-        "execute_plan" => {
-            let operations = parse_operations(arguments)?;
-            let snapshot = parse_snapshot(arguments)?;
-            let config = PlannerConfig {
-                graph_version: graph_version(arguments),
-                ..PlannerConfig::default()
-            };
-            dispatch_execution(
-                arguments,
-                execute_until_synthesis(operations, snapshot, config),
-            )
-        }
-        "resume_plan" => {
-            let request_state = arguments
-                .get("request_state")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing 'request_state'".to_string())?;
-            let results: Vec<SynthesisResult> = serde_json::from_value(
-                arguments
-                    .get("results")
-                    .cloned()
-                    .ok_or_else(|| "missing 'results'".to_string())?,
-            )
-            .map_err(|error| error.to_string())?;
-            let outcome = resume_plan(request_state, results).map_err(|error| error.to_string())?;
-            dispatch_resumed_execution(request_state, arguments, outcome)
-        }
-        "ledger_totals" => {
-            let session_id = session_id(arguments);
-            let ledger = session_value(session_ledgers(), &session_id);
-            let ledger = match ledger {
-                Some(ledger) => ledger,
-                None => {
-                    let operations = parse_operations(arguments)?;
-                    let plan = OperationPlanner::new(PlannerConfig {
-                        graph_version: graph_version(arguments),
-                        ..PlannerConfig::default()
-                    })
-                    .plan(operations);
-                    let mut ledger = OffloadLedger::default();
-                    ledger.record_plan(&plan);
-                    ledger
-                }
-            };
-            let samples = session_value(session_feedback(), &session_id).unwrap_or_default();
-            let mut totals = serde_json::to_value(ledger.totals()).map_err(|e| e.to_string())?;
-            totals["session_id"] = json!(session_id);
-            totals["calibration_sample_count"] = json!(samples.len());
-            totals["calibration"] =
-                serde_json::to_value(recalibrate(0, &samples)).map_err(|e| e.to_string())?;
-            Ok(ToolDispatch::Complete(totals))
-        }
-        "route_operation" => {
-            let operations = parse_operations(arguments)?;
-            let operation_kinds: Vec<String> = operations
-                .iter()
-                .filter_map(|op| serde_json::to_value(&op.kind).ok())
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect();
-            let snapshot = parse_snapshot(arguments)?;
-            let detail_full = arguments.get("detail").and_then(Value::as_str) == Some("full");
-            let caller_surface = arguments
-                .get("caller_surface")
-                .and_then(Value::as_str)
-                .unwrap_or("mcp")
-                .to_string();
+        "validate_plan_v1" => tool_validate_plan_v1(arguments),
+        "plan" => complete(plan_from_json(arguments, graph_version(arguments))?),
+        "decompose_and_plan" => tool_decompose_and_plan(arguments),
+        "execute_plan" => tool_execute_plan(arguments),
+        "resume_plan" => tool_resume_plan(arguments),
+        "ledger_totals" => tool_ledger_totals(arguments),
+        _ => call_routing_tool(name, arguments),
+    }
+}
 
-            let run = execute_operations(operations, snapshot, PlannerConfig::default());
-            let cpu_ms: f64 = run.receipts.iter().map(|r| r.cost.cpu_ms).sum();
-            let budget = if detail_full {
-                u64::MAX
-            } else {
-                DEFAULT_FACT_TOKEN_BUDGET
-            };
-            let context = context_from_receipts(&run);
-            let packet = ContextPacket::pack(&context, budget);
-            let block = packet.fact_block();
-            let receipt_digest = stable_hash(&run.receipts);
-
-            // W4 ledger tap: one row per routed call, feeding the observed cost model.
-            route_ledger().lock().unwrap().push(json!({
-                "operation_kinds": operation_kinds,
-                "cpu_ms": cpu_ms,
-                "injected_tokens": block.injected_tokens,
-                "receipt_digest": receipt_digest,
-                "caller_surface": caller_surface,
-            }));
-
-            Ok(ToolDispatch::Complete(json!({
-                "facts": block.render(),
-                "receipt_digest": receipt_digest,
-                "residual_instruction": compute_offload::context::residual_instruction(&packet.facts, &packet.omissions),
-                "injected_token_estimate": block.injected_tokens,
-                "truncated": block.truncated,
-                "total_available": block.total_available,
-                "evidence": packet.facts.iter().map(|fact| json!({
-                    "label": fact.label, "producer": fact.producer(), "evidence": fact.evidence, "quality": fact.quality,
-                })).collect::<Vec<_>>(),
-                "omissions": packet.omissions,
-            })))
-        }
+fn call_routing_tool(name: &str, arguments: &Value) -> Result<ToolDispatch, String> {
+    match name {
+        "route_operation" => tool_route_operation(arguments),
         "route_ledger" => Ok(ToolDispatch::Complete(
             json!({ "entries": route_ledger().lock().unwrap().clone() }),
         )),
         other => Err(format!("unknown tool '{other}'")),
     }
+}
+
+fn tool_validate_plan_v1(arguments: &Value) -> Result<ToolDispatch, String> {
+    let bytes = serde_json::to_vec(arguments).map_err(|error| error.to_string())?;
+    complete(compute_offload::contracts::inspect_json(&bytes))
+}
+
+fn tool_decompose_and_plan(arguments: &Value) -> Result<ToolDispatch, String> {
+    let emission = arguments
+        .get("emission")
+        .cloned()
+        .ok_or_else(|| "missing 'emission'".to_string())?;
+    let outcome = decompose_and_plan(&emission, graph_version(arguments));
+    complete(outcome)
+}
+
+fn tool_execute_plan(arguments: &Value) -> Result<ToolDispatch, String> {
+    let operations = parse_operations(arguments)?;
+    let snapshot = parse_snapshot(arguments)?;
+    let config = PlannerConfig {
+        graph_version: graph_version(arguments),
+        ..PlannerConfig::default()
+    };
+    dispatch_execution(
+        arguments,
+        execute_until_synthesis(operations, snapshot, config),
+    )
+}
+
+fn tool_resume_plan(arguments: &Value) -> Result<ToolDispatch, String> {
+    let request_state = arguments
+        .get("request_state")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing 'request_state'".to_string())?;
+    let results: Vec<SynthesisResult> = serde_json::from_value(
+        arguments
+            .get("results")
+            .cloned()
+            .ok_or_else(|| "missing 'results'".to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    let outcome = resume_plan(request_state, results).map_err(|error| error.to_string())?;
+    dispatch_resumed_execution(request_state, arguments, outcome)
+}
+
+fn tool_ledger_totals(arguments: &Value) -> Result<ToolDispatch, String> {
+    let session_id = session_id(arguments);
+    let ledger = session_value(session_ledgers(), &session_id);
+    let ledger = match ledger {
+        Some(ledger) => ledger,
+        None => {
+            let operations = parse_operations(arguments)?;
+            let plan = OperationPlanner::new(PlannerConfig {
+                graph_version: graph_version(arguments),
+                ..PlannerConfig::default()
+            })
+            .plan(operations);
+            let mut ledger = OffloadLedger::default();
+            ledger.record_plan(&plan);
+            ledger
+        }
+    };
+    let samples = session_value(session_feedback(), &session_id).unwrap_or_default();
+    let mut totals = serde_json::to_value(ledger.totals()).map_err(|e| e.to_string())?;
+    totals["session_id"] = json!(session_id);
+    totals["calibration_sample_count"] = json!(samples.len());
+    totals["calibration"] =
+        serde_json::to_value(recalibrate(0, &samples)).map_err(|e| e.to_string())?;
+    Ok(ToolDispatch::Complete(totals))
+}
+
+fn tool_route_operation(arguments: &Value) -> Result<ToolDispatch, String> {
+    let operations = parse_operations(arguments)?;
+    let operation_kinds: Vec<String> = operations
+        .iter()
+        .filter_map(|op| serde_json::to_value(&op.kind).ok())
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let snapshot = parse_snapshot(arguments)?;
+    let detail_full = arguments.get("detail").and_then(Value::as_str) == Some("full");
+    let caller_surface = arguments
+        .get("caller_surface")
+        .and_then(Value::as_str)
+        .unwrap_or("mcp")
+        .to_string();
+
+    let run = execute_operations(operations, snapshot, PlannerConfig::default());
+    let cpu_ms: f64 = run.receipts.iter().map(|r| r.cost.cpu_ms).sum();
+    let budget = if detail_full {
+        u64::MAX
+    } else {
+        DEFAULT_FACT_TOKEN_BUDGET
+    };
+    let context = context_from_receipts(&run);
+    let packet = ContextPacket::pack(&context, budget);
+    let block = packet.fact_block();
+    let receipt_digest = stable_hash(&run.receipts);
+
+    // W4 ledger tap: one row per routed call, feeding the observed cost model.
+    route_ledger().lock().unwrap().push(json!({
+        "operation_kinds": operation_kinds,
+        "cpu_ms": cpu_ms,
+        "injected_tokens": block.injected_tokens,
+        "receipt_digest": receipt_digest,
+        "caller_surface": caller_surface,
+    }));
+
+    Ok(ToolDispatch::Complete(json!({
+        "facts": block.render(),
+        "receipt_digest": receipt_digest,
+        "residual_instruction": compute_offload::context::residual_instruction(&packet.facts, &packet.omissions),
+        "injected_token_estimate": block.injected_tokens,
+        "truncated": block.truncated,
+        "total_available": block.total_available,
+        "evidence": packet.facts.iter().map(|fact| json!({
+            "label": fact.label, "producer": fact.producer(), "evidence": fact.evidence, "quality": fact.quality,
+        })).collect::<Vec<_>>(),
+        "omissions": packet.omissions,
+    })))
 }
 
 fn protocol_is_mrtr(version: &str) -> bool {

@@ -153,58 +153,50 @@ impl ExecutionReceipt {
 
     /// Record how the result was obtained and re-seal the receipt.
     #[must_use]
-    pub fn with_evidence(mut self, evidence: Vec<EvidenceClass>) -> Self {
-        self.evidence = evidence;
-        self.receipt_hash = self.computed_hash();
-        self
+    pub fn with_evidence(self, evidence: Vec<EvidenceClass>) -> Self {
+        self.resealed(|receipt| receipt.evidence = evidence)
     }
 
     /// Record the evaluated domain and re-seal the receipt.
     #[must_use]
     pub fn with_coverage(
-        mut self,
+        self,
         scope: CoverageScope,
         evaluated: u64,
         total: Option<u64>,
         omissions: Vec<String>,
     ) -> Self {
-        self.coverage = Some(Coverage {
-            scope,
-            evaluated,
-            total,
-            omissions,
-        });
-        self.receipt_hash = self.computed_hash();
-        self
+        self.resealed(|receipt| {
+            receipt.coverage = Some(Coverage {
+                scope,
+                evaluated,
+                total,
+                omissions,
+            });
+        })
     }
 
     /// Attach orthogonal quality reports and re-seal the receipt.
     #[must_use]
-    pub fn with_quality_reports(mut self, reports: Vec<QualityEvidence>) -> Self {
-        self.quality_reports = reports;
-        self.receipt_hash = self.computed_hash();
-        self
+    pub fn with_quality_reports(self, reports: Vec<QualityEvidence>) -> Self {
+        self.resealed(|receipt| receipt.quality_reports = reports)
     }
 
     /// Mark an explicitly authorized degraded outcome and re-seal the receipt.
     #[must_use]
-    pub fn with_degraded(mut self, degraded: DegradedOutcome) -> Self {
-        self.degraded = Some(degraded);
+    pub fn with_degraded(self, degraded: DegradedOutcome) -> Self {
+        self.resealed(|receipt| receipt.degraded = Some(degraded))
+    }
+
+    fn resealed(mut self, change: impl FnOnce(&mut Self)) -> Self {
+        change(&mut self);
         self.receipt_hash = self.computed_hash();
         self
     }
 
     /// A refusal before dispatch: no executor ran, nothing was measured.
     pub(crate) fn blocked(op: &Operation, executor: ExecutorKind, block: &QualityBlock) -> Self {
-        let mut receipt = Self::finalize(
-            op,
-            executor,
-            CostEstimate::default(),
-            json!({"blocked": block}),
-        );
-        receipt.evidence = vec![EvidenceClass::Unresolved];
-        receipt.receipt_hash = receipt.computed_hash();
-        receipt
+        Self::refused(op, executor, json!({"blocked": block}))
     }
 
     /// A refused budget reservation: no executor ran.
@@ -213,15 +205,12 @@ impl ExecutionReceipt {
         executor: ExecutorKind,
         error: &BudgetError,
     ) -> Self {
-        let mut receipt = Self::finalize(
-            op,
-            executor,
-            CostEstimate::default(),
-            json!({"budget_refused": error}),
-        );
-        receipt.evidence = vec![EvidenceClass::Unresolved];
-        receipt.receipt_hash = receipt.computed_hash();
-        receipt
+        Self::refused(op, executor, json!({"budget_refused": error}))
+    }
+
+    fn refused(op: &Operation, executor: ExecutorKind, payload: Value) -> Self {
+        Self::finalize(op, executor, CostEstimate::default(), payload)
+            .with_evidence(vec![EvidenceClass::Unresolved])
     }
 
     /// A cache hit reusing the producing receipt's evidence verbatim.
@@ -968,13 +957,39 @@ pub fn execute_operations_with_planner(
 /// Run with the host's shared budget ledger. Reservations precede dispatch and
 /// every terminal receipt reconciles its reservation exactly once.
 pub fn execute_operations_with_services(
-    mut operations: Vec<Operation>,
+    operations: Vec<Operation>,
     snapshot: Option<GraphSnapshot>,
     planner: &crate::OperationPlanner,
     registry: &ExecutorRegistry,
     budget: Option<&BudgetLedger>,
 ) -> ExecutionRun {
-    let config = &planner.config;
+    let operations = with_binding_dependencies(operations);
+    let plan = planner.plan(operations);
+    let mut ledger = OffloadLedger::default();
+    ledger.record_plan(&plan);
+    let ctx = ExecutionContext { snapshot };
+    let services = RunServices {
+        planner,
+        registry,
+        ctx: &ctx,
+        budget,
+    };
+    let mut run = RunAccumulator::default();
+    for step in &plan.steps {
+        run.run_step(step, &services, &mut ledger);
+    }
+    ExecutionRun {
+        plan,
+        receipts: run.receipts,
+        resolved_inputs: run.resolved_inputs,
+        ledger,
+        calibration_samples: Vec::new(),
+        learned_feedback: run.learned_feedback,
+        budget: budget.map(BudgetLedger::snapshot),
+    }
+}
+
+pub(crate) fn with_binding_dependencies(mut operations: Vec<Operation>) -> Vec<Operation> {
     let ids: BTreeSet<String> = operations
         .iter()
         .map(|operation| operation.operation_id.clone())
@@ -988,29 +1003,54 @@ pub fn execute_operations_with_services(
         );
         operation.dependencies = dependencies.into_iter().collect();
     }
+    operations
+}
 
-    let plan = planner.plan(operations);
-    let mut ledger = OffloadLedger::default();
-    ledger.record_plan(&plan);
+/// Borrowed runtime services shared by every step of one run.
+struct RunServices<'a> {
+    planner: &'a crate::OperationPlanner,
+    registry: &'a ExecutorRegistry,
+    ctx: &'a ExecutionContext,
+    budget: Option<&'a BudgetLedger>,
+}
 
-    let ctx = ExecutionContext { snapshot };
-    let mut receipts = Vec::new();
-    let mut learned_feedback = Vec::new();
-    let mut receipts_by_id = BTreeMap::new();
-    let mut resolved_inputs = BTreeMap::new();
-    for step in &plan.steps {
+#[derive(Default)]
+struct RunAccumulator {
+    receipts: Vec<ExecutionReceipt>,
+    learned_feedback: Vec<crate::feedback::LearnedFeedback>,
+    receipts_by_id: BTreeMap<String, ExecutionReceipt>,
+    resolved_inputs: BTreeMap<String, Value>,
+}
+
+impl RunAccumulator {
+    fn record(&mut self, receipt: ExecutionReceipt, ledger: &mut OffloadLedger) {
+        ledger.record_measured(&receipt);
+        self.receipts_by_id
+            .insert(receipt.operation_id.clone(), receipt.clone());
+        self.receipts.push(receipt);
+    }
+
+    fn run_step(
+        &mut self,
+        step: &crate::PlannedOperation,
+        services: &RunServices<'_>,
+        ledger: &mut OffloadLedger,
+    ) {
         if let Some(block) = &step.blocked {
             let receipt =
                 ExecutionReceipt::blocked(&step.operation, step.selected.executor.clone(), block);
-            ledger.record_measured(&receipt);
-            receipts_by_id.insert(step.operation.operation_id.clone(), receipt.clone());
-            receipts.push(receipt);
-            continue;
+            self.record(receipt, ledger);
+            return;
         }
-        let op = match prepare_operation_input(step, &receipts_by_id, config, &mut ledger) {
+        let op = match prepare_operation_input(
+            step,
+            &self.receipts_by_id,
+            &services.planner.config,
+            ledger,
+        ) {
             Ok(operation) => operation,
             Err(error) => {
-                resolved_inputs.insert(
+                self.resolved_inputs.insert(
                     step.operation.operation_id.clone(),
                     step.operation.input_key.clone(),
                 );
@@ -1019,122 +1059,58 @@ pub fn execute_operations_with_services(
                     step.selected.executor.clone(),
                     error,
                 );
-                receipts_by_id.insert(step.operation.operation_id.clone(), receipt.clone());
-                receipts.push(receipt);
-                continue;
+                self.record(receipt, ledger);
+                return;
             }
         };
-
-        resolved_inputs.insert(op.operation_id.clone(), op.input_key.clone());
-        if matches!(step.selected.executor, ExecutorKind::Cache) {
-            if let Some(entry) = planner
-                .cache
-                .lookup(&step.operation, config.graph_version)
-                .entry
-            {
-                let receipt = admit_quality(&op, ExecutionReceipt::from_cache(&op, &entry));
-                ledger.record_measured(&receipt);
-                receipts_by_id.insert(op.operation_id.clone(), receipt.clone());
-                receipts.push(receipt);
-            }
-            continue;
+        self.resolved_inputs
+            .insert(op.operation_id.clone(), op.input_key.clone());
+        if let Some(receipt) = self.cache_hit(&op, step, services.planner) {
+            self.record(receipt, ledger);
+            return;
         }
-        let reservation = match reserve_for(budget, &op, step) {
+        let reservation = match reserve_for(services.budget, &op, step) {
             Ok(reservation) => reservation,
             Err(error) => {
                 let receipt =
                     ExecutionReceipt::budget_refused(&op, step.selected.executor.clone(), &error);
-                ledger.record_measured(&receipt);
-                receipts_by_id.insert(op.operation_id.clone(), receipt.clone());
-                receipts.push(receipt);
-                continue;
+                self.record(receipt, ledger);
+                return;
             }
         };
-        let selected_local_affordance = matches!(
-            step.selected.executor,
-            ExecutorKind::CpuAffordance | ExecutorKind::Verification
-        ) && step.selected.affordance_id.as_deref()
-            == crate::cpu_affordance_id(&step.operation);
-        let receipt = if matches!(step.selected.executor, ExecutorKind::Learned { .. }) {
-            if let Some((learned_receipt, feedback)) = planner.runtime.registry.execute(
-                &op,
-                &step.selected.executor,
-                planner.runtime.calibrator.as_ref(),
-            ) {
-                learned_feedback.push(feedback);
-                if learned_receipt
-                    .fitness
-                    .is_some_and(|fitness| fitness + f64::EPSILON < op.quality_floor)
-                {
-                    ledger.record_measured(&learned_receipt);
-                    receipts.push(learned_receipt.clone());
-                    let mut residual = op.clone();
-                    learned::handoff_input(&mut residual, &learned_receipt);
-                    let handoff = execute_operations_with_services(
-                        vec![residual],
-                        ctx.snapshot.clone(),
-                        planner,
-                        registry,
-                        budget,
-                    );
-                    resolved_inputs.extend(handoff.resolved_inputs);
-                    learned_feedback.extend(handoff.learned_feedback);
-                    let mut handoff_receipts = handoff.receipts;
-                    let final_receipt = handoff_receipts.pop();
-                    for receipt in handoff_receipts {
-                        ledger.record_measured(&receipt);
-                        receipts.push(receipt);
-                    }
-                    final_receipt
-                } else {
-                    Some(learned_receipt)
-                }
-            } else {
-                // Binding may invalidate an executor's acceptance predicate.
-                // Replan the bound operation without the refusing executor;
-                // preserve eligibility/quality checks and never retry that arm.
-                let mut fallback_planner = planner.clone();
-                if let ExecutorKind::Learned { executor_id, .. } = &step.selected.executor {
-                    fallback_planner.runtime.registry.unregister(executor_id);
-                }
-                let mut residual = op.clone();
-                residual
-                    .candidates
-                    .retain(|candidate| candidate.executor != step.selected.executor);
-                let fallback = execute_operations_with_services(
-                    vec![residual],
-                    ctx.snapshot.clone(),
-                    &fallback_planner,
-                    registry,
-                    budget,
-                );
-                resolved_inputs.extend(fallback.resolved_inputs);
-                learned_feedback.extend(fallback.learned_feedback);
-                let mut fallback_receipts = fallback.receipts;
-                let final_receipt = fallback_receipts.pop();
-                for receipt in fallback_receipts {
-                    ledger.record_measured(&receipt);
-                    receipts.push(receipt);
-                }
-                final_receipt
-            }
-        } else if selected_local_affordance {
-            execute_registered_or_operation_override(registry, &op, &ctx)
-        } else if matches!(
-            op.kind,
-            OperationKind::ConstraintCheck | OperationKind::ConstraintOptimize
-        ) {
-            None
-        } else {
-            registry.execute(&op, &ctx)
-        };
+        let receipt = self.dispatch(&op, step, services, ledger);
+        self.finish_dispatch(&op, receipt, reservation.as_ref(), services.budget, ledger);
+    }
+
+    fn cache_hit(
+        &self,
+        op: &Operation,
+        step: &crate::PlannedOperation,
+        planner: &crate::OperationPlanner,
+    ) -> Option<ExecutionReceipt> {
+        if !matches!(step.selected.executor, ExecutorKind::Cache) {
+            return None;
+        }
+        let entry = planner
+            .cache
+            .lookup(&step.operation, planner.config.graph_version)
+            .entry?;
+        Some(admit_quality(op, ExecutionReceipt::from_cache(op, &entry)))
+    }
+
+    fn finish_dispatch(
+        &mut self,
+        op: &Operation,
+        receipt: Option<ExecutionReceipt>,
+        reservation: Option<&Reservation>,
+        budget: Option<&BudgetLedger>,
+        ledger: &mut OffloadLedger,
+    ) {
         if let Some(receipt) = receipt {
-            let receipt = admit_quality(&op, receipt);
-            reconcile(budget, reservation.as_ref(), &receipt);
-            ledger.record_measured(&receipt);
-            receipts_by_id.insert(op.operation_id.clone(), receipt.clone());
-            receipts.push(receipt);
-        } else if let Some(reservation) = reservation.as_ref() {
+            let receipt = admit_quality(op, receipt);
+            reconcile(budget, reservation, &receipt);
+            self.record(receipt, ledger);
+        } else if let Some(reservation) = reservation {
             if let Some(budget) = budget {
                 budget
                     .cancel(reservation)
@@ -1142,14 +1118,79 @@ pub fn execute_operations_with_services(
             }
         }
     }
-    ExecutionRun {
-        plan,
-        receipts,
-        resolved_inputs,
-        ledger,
-        calibration_samples: Vec::new(),
-        learned_feedback,
-        budget: budget.map(BudgetLedger::snapshot),
+
+    /// Run the selected arm. Learned arms may hand off or fall back to another
+    /// candidate; those recursive runs share the same budget ledger.
+    fn dispatch(
+        &mut self,
+        op: &Operation,
+        step: &crate::PlannedOperation,
+        services: &RunServices<'_>,
+        ledger: &mut OffloadLedger,
+    ) -> Option<ExecutionReceipt> {
+        if matches!(step.selected.executor, ExecutorKind::Learned { .. }) {
+            return self.dispatch_learned(op, step, services, ledger);
+        }
+        dispatch_registered(op, step, services.registry, services.ctx)
+    }
+
+    fn dispatch_learned(
+        &mut self,
+        op: &Operation,
+        step: &crate::PlannedOperation,
+        services: &RunServices<'_>,
+        ledger: &mut OffloadLedger,
+    ) -> Option<ExecutionReceipt> {
+        let RunServices {
+            planner,
+            registry,
+            ctx,
+            budget,
+        } = *services;
+        let mut residual = op.clone();
+        let mut fallback_planner = planner.clone();
+        if let Some((learned_receipt, feedback)) = planner.runtime.registry.execute(
+            op,
+            &step.selected.executor,
+            planner.runtime.calibrator.as_ref(),
+        ) {
+            self.learned_feedback.push(feedback);
+            let below_floor = learned_receipt
+                .fitness
+                .is_some_and(|fitness| fitness + f64::EPSILON < op.quality_floor);
+            if !below_floor {
+                return Some(learned_receipt);
+            }
+            ledger.record_measured(&learned_receipt);
+            self.receipts.push(learned_receipt.clone());
+            learned::handoff_input(&mut residual, &learned_receipt);
+        } else {
+            // Binding may invalidate an executor's acceptance predicate.
+            // Replan the bound operation without the refusing executor;
+            // preserve eligibility/quality checks and never retry that arm.
+            if let ExecutorKind::Learned { executor_id, .. } = &step.selected.executor {
+                fallback_planner.runtime.registry.unregister(executor_id);
+            }
+            residual
+                .candidates
+                .retain(|candidate| candidate.executor != step.selected.executor);
+        }
+        let fallback = execute_operations_with_services(
+            vec![residual],
+            ctx.snapshot.clone(),
+            &fallback_planner,
+            registry,
+            budget,
+        );
+        self.resolved_inputs.extend(fallback.resolved_inputs);
+        self.learned_feedback.extend(fallback.learned_feedback);
+        let mut fallback_receipts = fallback.receipts;
+        let final_receipt = fallback_receipts.pop();
+        for receipt in fallback_receipts {
+            ledger.record_measured(&receipt);
+            self.receipts.push(receipt);
+        }
+        final_receipt
     }
 }
 
@@ -1240,6 +1281,32 @@ fn execute_registered_or_operation_override(
     registry.execute(op, ctx).or_else(|| {
         SmtExecutor::for_operation_override(op).map(|executor| executor.execute(op, ctx))
     })
+}
+
+/// Dispatch a non-learned, non-cache selected arm through the registry. A
+/// local affordance may use an operation-level solver override; solver kinds
+/// without a registered executor stay unexecuted.
+pub(crate) fn dispatch_registered(
+    op: &Operation,
+    step: &crate::PlannedOperation,
+    registry: &ExecutorRegistry,
+    ctx: &ExecutionContext,
+) -> Option<ExecutionReceipt> {
+    let local_affordance = matches!(
+        step.selected.executor,
+        ExecutorKind::CpuAffordance | ExecutorKind::Verification
+    ) && step.selected.affordance_id.as_deref()
+        == crate::cpu_affordance_id(&step.operation);
+    if local_affordance {
+        execute_registered_or_operation_override(registry, op, ctx)
+    } else if matches!(
+        op.kind,
+        OperationKind::ConstraintCheck | OperationKind::ConstraintOptimize
+    ) {
+        None
+    } else {
+        registry.execute(op, ctx)
+    }
 }
 
 pub(crate) fn prepare_operation_input(
