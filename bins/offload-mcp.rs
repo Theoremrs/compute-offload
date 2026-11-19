@@ -15,6 +15,7 @@ use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
+use compute_offload::context::{ContextPacket, ResolvedContext};
 use compute_offload::decompose::decompose_and_plan;
 use compute_offload::executors::{execute_operations, ExecutionRun};
 use compute_offload::feedback::recalibrate;
@@ -24,8 +25,8 @@ use compute_offload::resumable::{
     SynthesisResult,
 };
 use compute_offload::{
-    plan_from_json, CalibrationSample, FactBlock, OffloadLedger, Operation, OperationPlanner,
-    PlannerConfig, DEFAULT_FACT_TOKEN_BUDGET,
+    plan_from_json, CalibrationSample, OffloadLedger, Operation, OperationPlanner, PlannerConfig,
+    DEFAULT_FACT_TOKEN_BUDGET,
 };
 
 const LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -150,25 +151,36 @@ fn record_complete_run(arguments: &Value, run: &ExecutionRun) {
 
 /// Flatten executor receipts into canonical fact lines. Closure pairs render as
 /// `start,end`; any other output renders as one compact JSON line.
-fn facts_from_receipts(run: &ExecutionRun) -> Vec<String> {
-    let mut facts = Vec::new();
-    for receipt in &run.receipts {
-        if let Some(pairs) = receipt.output.get("closure").and_then(Value::as_array) {
-            for pair in pairs {
-                if let Some(pair) = pair.as_array() {
-                    if let (Some(a), Some(b)) = (
-                        pair.first().and_then(Value::as_str),
-                        pair.get(1).and_then(Value::as_str),
-                    ) {
-                        facts.push(format!("{a},{b}"));
-                    }
-                }
-            }
-        } else {
-            facts.push(receipt.output.to_string());
-        }
-    }
-    facts
+/// Typed facts from every receipt, each labeled with its producer and how it
+/// was obtained. Closure pairs render as `start,end` lines; other outputs as
+/// one compact JSON line, as in the v0 fact block.
+fn context_from_receipts(run: &ExecutionRun) -> ResolvedContext {
+    let receipts: BTreeMap<String, compute_offload::executors::ExecutionReceipt> = run
+        .receipts
+        .iter()
+        .cloned()
+        .map(|receipt| (receipt.operation_id.clone(), receipt))
+        .collect();
+    let declared: serde_json::Map<String, Value> = run
+        .receipts
+        .iter()
+        .map(|receipt| {
+            (
+                receipt.operation_id.clone(),
+                json!({"$from": receipt.operation_id, "path": ""}),
+            )
+        })
+        .collect();
+    let resolved: serde_json::Map<String, Value> = run
+        .receipts
+        .iter()
+        .map(|receipt| (receipt.operation_id.clone(), receipt.output.clone()))
+        .collect();
+    ResolvedContext::from_resolved_input(
+        &Value::Object(declared),
+        &Value::Object(resolved),
+        &receipts,
+    )
 }
 
 fn tool_definitions() -> Value {
@@ -201,7 +213,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "route_operation",
-                "description": "Route symbolic work (reachability, transitive closure, shortest and weighted paths, counts, aggregations, set operations, joins over graph or tabular facts) to the exact CPU executors and return a compact fact block for prompt injection. Call before reasoning over such questions. Returns { facts (canonical one-per-line, capped at the 800-token budget), receipt_digest, residual_instruction, injected_token_estimate, truncated, total_available }. Pass detail: full to return the complete fact set. Input: { operations: [Operation], snapshot?: GraphSnapshot, detail?: \"full\", caller_surface?: string }.",
+                "description": "Route symbolic work (reachability, transitive closure, shortest and weighted paths, counts, aggregations, set operations, joins over graph or tabular facts) to the exact CPU executors and return a compact fact block for prompt injection. Call before reasoning over such questions. Returns { facts (one-per-line, capped at the 800-token budget), receipt_digest, residual_instruction (describes the evidence actually supplied), evidence (per-fact class and producer), omissions (reopenable handles), injected_token_estimate, truncated, total_available }. Pass detail: full to return the complete fact set. Input: { operations: [Operation], snapshot?: GraphSnapshot, detail?: \"full\", caller_surface?: string }.",
                 "inputSchema": { "type": "object", "properties": { "operations": { "type": "array" }, "snapshot": { "type": "object" }, "detail": { "type": "string" }, "caller_surface": { "type": "string" } }, "required": ["operations"] }
             },
             {
@@ -271,7 +283,9 @@ fn dispatch_execution(
             );
             Ok(ToolDispatch::Pending(pending))
         }
-        ExecutionOutcome::Failed(failure) => Ok(ToolDispatch::Failed(Box::new(failure))),
+        ExecutionOutcome::Failed(failure) | ExecutionOutcome::Blocked(failure) => {
+            Ok(ToolDispatch::Failed(Box::new(failure)))
+        }
     }
 }
 
@@ -394,7 +408,9 @@ fn call_tool(name: &str, arguments: &Value) -> Result<ToolDispatch, String> {
             } else {
                 DEFAULT_FACT_TOKEN_BUDGET
             };
-            let block = FactBlock::canonical(facts_from_receipts(&run), budget);
+            let context = context_from_receipts(&run);
+            let packet = ContextPacket::pack(&context, budget);
+            let block = packet.fact_block();
             let receipt_digest = stable_hash(&run.receipts);
 
             // W4 ledger tap: one row per routed call, feeding the observed cost model.
@@ -409,10 +425,14 @@ fn call_tool(name: &str, arguments: &Value) -> Result<ToolDispatch, String> {
             Ok(ToolDispatch::Complete(json!({
                 "facts": block.render(),
                 "receipt_digest": receipt_digest,
-                "residual_instruction": "Reason only over the facts above; they are exact. Do not recompute or infer additional pairs.",
+                "residual_instruction": compute_offload::context::residual_instruction(&packet.facts, &packet.omissions),
                 "injected_token_estimate": block.injected_tokens,
                 "truncated": block.truncated,
                 "total_available": block.total_available,
+                "evidence": packet.facts.iter().map(|fact| json!({
+                    "label": fact.label, "producer": fact.producer(), "evidence": fact.evidence, "quality": fact.quality,
+                })).collect::<Vec<_>>(),
+                "omissions": packet.omissions,
             })))
         }
         "route_ledger" => Ok(ToolDispatch::Complete(
@@ -452,7 +472,7 @@ fn input_required_result(pending: PendingSynthesis) -> Value {
                     }],
                     "modelPreferences": request.model_preferences,
                     "maxTokens": 2048,
-                    "_meta": {"qualityFloor": request.quality_floor}
+                    "_meta": {"qualityFloor": request.quality_floor, "qualityPolicy": request.quality_policy}
                 }
             }),
         );

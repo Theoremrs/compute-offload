@@ -12,6 +12,8 @@ pub mod frontier;
 pub use frontier::{FrontierBindingKey, Precision};
 
 pub mod binding;
+pub mod budget;
+pub mod context;
 pub mod contracts;
 pub mod costs;
 pub mod decompose;
@@ -241,7 +243,7 @@ fn default_injected_token() -> f64 {
 /// A rough 4-chars-per-token estimate, used to budget injected facts without a
 /// tokenizer dependency. The real injected count is confirmed from provider
 /// usage at run time; this only bounds the block.
-fn estimate_fact_tokens(text: &str) -> u64 {
+pub(crate) fn estimate_fact_tokens(text: &str) -> u64 {
     (text.trim().len() as f64 / 4.0).ceil() as u64
 }
 
@@ -375,6 +377,14 @@ pub struct Operation {
     pub selectivity: f64,
     #[serde(default)]
     pub quality_floor: f64,
+    /// Explicit pre-dispatch quality policy. Absent keeps the v0 exploratory
+    /// behavior: the floor is advisory and the best available route is chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_policy: Option<contracts::QualityPolicy>,
+    /// Declared interpretation dependencies (model, prompt/procedure version,
+    /// output schema, extraction, scope, policy). Part of the cache identity.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub interpretation: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fusion_key: Option<String>,
     #[serde(default)]
@@ -393,6 +403,8 @@ impl Operation {
             estimated_rows: 1,
             selectivity: 1.0,
             quality_floor: 0.0,
+            quality_policy: None,
+            interpretation: Value::Null,
             fusion_key: None,
             dependencies: Vec::new(),
             candidates: Vec::new(),
@@ -440,6 +452,10 @@ pub struct PlannerConfig {
     /// replaced by the observed estimate, and the ledger records the source.
     #[serde(default)]
     pub observed_costs: Option<costs::ObservedCostStore>,
+    /// Enforceable allowances for this run. Absent means the host enforces no
+    /// budget here; the run records reservations as unbounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<budget::BudgetLimits>,
 }
 
 impl Default for PlannerConfig {
@@ -449,6 +465,7 @@ impl Default for PlannerConfig {
             cost_weights: CostWeights::default(),
             fusion_follow_on_cost_ratio: default_fusion_follow_on_cost_ratio(),
             observed_costs: None,
+            budget: None,
         }
     }
 }
@@ -480,6 +497,38 @@ impl InMemoryComputationCache {
             maintenance: CacheMaintenance::Versioned,
             value,
             provenance,
+            quality: None,
+            evidence: Vec::new(),
+            coverage: None,
+            quality_reports: Vec::new(),
+            source_receipt: None,
+        };
+        self.entries.insert(entry.cache_key.clone(), entry.clone());
+        entry
+    }
+
+    /// Store a producing receipt verbatim: value, quality, evidence class,
+    /// quality reports and coverage all travel with the entry.
+    pub fn put_receipt(
+        &mut self,
+        operation: &Operation,
+        graph_version: u64,
+        receipt: &executors::ExecutionReceipt,
+    ) -> CachedComputation {
+        let entry = CachedComputation {
+            cache_key: cache_key_for_operation(operation),
+            operation_id: operation.operation_id.clone(),
+            operation_kind: operation.kind.clone(),
+            input_hash: stable_hash(&operation.input_key),
+            graph_version,
+            maintenance: CacheMaintenance::Versioned,
+            value: receipt.output.clone(),
+            provenance: json!({"source_receipt": receipt.receipt_hash}),
+            quality: Some(receipt.cost.quality),
+            evidence: receipt.evidence.clone(),
+            coverage: receipt.coverage.clone(),
+            quality_reports: receipt.quality_reports.clone(),
+            source_receipt: Some(receipt.receipt_hash.clone()),
         };
         self.entries.insert(entry.cache_key.clone(), entry.clone());
         entry
@@ -502,6 +551,11 @@ impl InMemoryComputationCache {
             maintenance: CacheMaintenance::MaintainedDelta,
             value,
             provenance,
+            quality: None,
+            evidence: Vec::new(),
+            coverage: None,
+            quality_reports: Vec::new(),
+            source_receipt: None,
         };
         self.entries.insert(entry.cache_key.clone(), entry.clone());
         entry
@@ -560,6 +614,18 @@ pub struct CachedComputation {
     pub value: Value,
     #[serde(default)]
     pub provenance: Value,
+    /// Quality recorded by the producing receipt. Absent legacy entries carry
+    /// no quality claim; a hit never invents 1.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<contracts::EvidenceClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<contracts::Coverage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quality_reports: Vec<contracts::QualityEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_receipt: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -585,10 +651,16 @@ pub struct CacheLookup {
     pub entry: Option<CachedComputation>,
 }
 
+/// Cache identity covers the operation semantics, its resolved-or-declared
+/// input, the declared interpretation dependencies and the quality policy.
+/// Two operations that differ only in ID share an entry; a changed model,
+/// prompt version, schema, extraction or scope does not.
 pub fn cache_key_for_operation(operation: &Operation) -> String {
     stable_hash(json!({
         "kind": operation.kind,
-        "input": operation.input_key
+        "input": operation.input_key,
+        "interpretation": operation.interpretation,
+        "quality_policy": operation.quality_policy,
     }))
 }
 
@@ -699,6 +771,7 @@ impl OperationPlanner {
             }
 
             let quality_floor_met = selected.cost.quality + f64::EPSILON >= operation.quality_floor;
+            let blocked = quality_block(&operation, &selected);
             let output_rows = if operation.kind.is_filter() {
                 (current_rows * operation.selectivity).ceil().max(1.0)
             } else {
@@ -725,6 +798,7 @@ impl OperationPlanner {
                 cache_status: cache_lookup.status,
                 output_rows_estimate: output_rows as u64,
                 quality_floor_met,
+                blocked,
                 ledger_entry,
             });
         }
@@ -803,16 +877,24 @@ impl OperationPlanner {
                 });
             }
         }
-        if cache_lookup.status == CacheLookupStatus::Fresh {
+        if let Some(entry) = cache_lookup
+            .entry
+            .as_ref()
+            .filter(|_| cache_lookup.status == CacheLookupStatus::Fresh)
+        {
+            let mut notes = vec!["cache-as-router-arm".to_string()];
+            if entry.quality.is_none() {
+                notes.push("cache-quality-unrecorded".to_string());
+            }
             candidates.push(PhysicalCandidate {
                 executor: ExecutorKind::Cache,
                 affordance_id: Some("computation_cache".to_string()),
                 model_id: None,
                 cost: CostEstimate {
-                    quality: 1.0,
+                    quality: entry.quality.unwrap_or(0.0),
                     ..CostEstimate::default()
                 },
-                notes: vec!["cache-as-router-arm".to_string()],
+                notes,
             });
         }
         candidates
@@ -896,7 +978,20 @@ pub struct PlannedOperation {
     pub cache_status: CacheLookupStatus,
     pub output_rows_estimate: u64,
     pub quality_floor_met: bool,
+    /// Present when an explicit `require` policy has no eligible route. The
+    /// runtime must not dispatch this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<QualityBlock>,
     pub ledger_entry: LedgerEntry,
+}
+
+/// Why a step was refused before dispatch under an explicit quality policy.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct QualityBlock {
+    pub metric: String,
+    pub minimum: f64,
+    pub best_available_quality: f64,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1449,6 +1544,32 @@ pub fn plan_from_json(
     Ok(OperationPlanner::new(invocation.config)
         .with_cache(cache)
         .plan(invocation.operations))
+}
+
+/// An explicit `require` policy blocks when the selected route's quality is
+/// below the declared minimum. `permit_degraded` and absent policies never
+/// block here; the runtime records the degraded outcome after execution.
+#[must_use]
+pub fn quality_block(operation: &Operation, selected: &PhysicalCandidate) -> Option<QualityBlock> {
+    let contracts::QualityPolicy::Require { metric, minimum } =
+        operation.quality_policy.as_ref()?
+    else {
+        return None;
+    };
+    let minimum = f64::from(*minimum);
+    let quality = selected.cost.quality;
+    if quality.is_finite() && quality + f64::EPSILON >= minimum {
+        return None;
+    }
+    Some(QualityBlock {
+        metric: metric.as_str().to_string(),
+        minimum,
+        best_available_quality: quality,
+        reason: format!(
+            "no eligible route meets the required {} minimum {minimum}; best available quality {quality}",
+            metric.as_str()
+        ),
+    })
 }
 
 fn default_pagerank_damping() -> f64 {

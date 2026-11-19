@@ -30,12 +30,15 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use crate::binding::{binding_parts, collect_binding_targets, resolve_bindings, BindingError};
+use crate::binding::{collect_binding_targets, resolve_bindings, BindingError};
+use crate::budget::{BudgetError, BudgetLedger, Reservation, SpendKind};
+use crate::context::{ContextPacket, ResolvedContext};
+use crate::contracts::{Coverage, CoverageScope, EvidenceClass, QualityEvidence};
 use crate::graph::{stable_hash, GraphSnapshot};
 use crate::{
     verify_claims_against_graph, CalibrationSample, ClaimCheck, CostEstimate, ExecutorKind,
-    FactBlock, GraphAffordanceEngine, GraphAffordanceRequest, OffloadLedger, Operation,
-    OperationKind, DEFAULT_FACT_TOKEN_BUDGET,
+    GraphAffordanceEngine, GraphAffordanceRequest, OffloadLedger, Operation, OperationKind,
+    QualityBlock, DEFAULT_FACT_TOKEN_BUDGET,
 };
 
 /// Context handed to every executor. Carries the graph snapshot the graph and
@@ -87,7 +90,27 @@ pub struct ExecutionReceipt {
     pub output: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<BindingError>,
+    /// How this result was obtained. Absent keeps the v0 receipt encoding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<EvidenceClass>,
+    /// Orthogonal quality reports; never a substitute for `cost.quality`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quality_reports: Vec<QualityEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Coverage>,
+    /// Explicit authorization that this result is below the declared floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<DegradedOutcome>,
     pub receipt_hash: String,
+}
+
+/// A permitted-degraded outcome, recorded with the policy that allowed it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DegradedOutcome {
+    pub metric: String,
+    pub minimum: f64,
+    pub achieved: f64,
+    pub reason: String,
 }
 
 impl ExecutionReceipt {
@@ -118,8 +141,107 @@ impl ExecutionReceipt {
             cpu_time_observation: ObservationAvailability::Observed,
             output,
             error: None,
+            evidence: Vec::new(),
+            quality_reports: Vec::new(),
+            coverage: None,
+            degraded: None,
             receipt_hash: String::new(),
         };
+        receipt.receipt_hash = receipt.computed_hash();
+        receipt
+    }
+
+    /// Record how the result was obtained and re-seal the receipt.
+    #[must_use]
+    pub fn with_evidence(mut self, evidence: Vec<EvidenceClass>) -> Self {
+        self.evidence = evidence;
+        self.receipt_hash = self.computed_hash();
+        self
+    }
+
+    /// Record the evaluated domain and re-seal the receipt.
+    #[must_use]
+    pub fn with_coverage(
+        mut self,
+        scope: CoverageScope,
+        evaluated: u64,
+        total: Option<u64>,
+        omissions: Vec<String>,
+    ) -> Self {
+        self.coverage = Some(Coverage {
+            scope,
+            evaluated,
+            total,
+            omissions,
+        });
+        self.receipt_hash = self.computed_hash();
+        self
+    }
+
+    /// Attach orthogonal quality reports and re-seal the receipt.
+    #[must_use]
+    pub fn with_quality_reports(mut self, reports: Vec<QualityEvidence>) -> Self {
+        self.quality_reports = reports;
+        self.receipt_hash = self.computed_hash();
+        self
+    }
+
+    /// Mark an explicitly authorized degraded outcome and re-seal the receipt.
+    #[must_use]
+    pub fn with_degraded(mut self, degraded: DegradedOutcome) -> Self {
+        self.degraded = Some(degraded);
+        self.receipt_hash = self.computed_hash();
+        self
+    }
+
+    /// A refusal before dispatch: no executor ran, nothing was measured.
+    pub(crate) fn blocked(op: &Operation, executor: ExecutorKind, block: &QualityBlock) -> Self {
+        let mut receipt = Self::finalize(
+            op,
+            executor,
+            CostEstimate::default(),
+            json!({"blocked": block}),
+        );
+        receipt.evidence = vec![EvidenceClass::Unresolved];
+        receipt.receipt_hash = receipt.computed_hash();
+        receipt
+    }
+
+    /// A refused budget reservation: no executor ran.
+    pub(crate) fn budget_refused(
+        op: &Operation,
+        executor: ExecutorKind,
+        error: &BudgetError,
+    ) -> Self {
+        let mut receipt = Self::finalize(
+            op,
+            executor,
+            CostEstimate::default(),
+            json!({"budget_refused": error}),
+        );
+        receipt.evidence = vec![EvidenceClass::Unresolved];
+        receipt.receipt_hash = receipt.computed_hash();
+        receipt
+    }
+
+    /// A cache hit reusing the producing receipt's evidence verbatim.
+    pub(crate) fn from_cache(op: &Operation, entry: &crate::CachedComputation) -> Self {
+        let mut receipt = Self::finalize(
+            op,
+            ExecutorKind::Cache,
+            CostEstimate {
+                quality: entry.quality.unwrap_or(0.0),
+                ..CostEstimate::default()
+            },
+            entry.value.clone(),
+        );
+        receipt.evidence = if entry.evidence.is_empty() {
+            vec![EvidenceClass::Unresolved]
+        } else {
+            entry.evidence.clone()
+        };
+        receipt.quality_reports = entry.quality_reports.clone();
+        receipt.coverage = entry.coverage.clone();
         receipt.receipt_hash = receipt.computed_hash();
         receipt
     }
@@ -220,6 +342,18 @@ impl ExecutionReceipt {
         }
         if !self.cpu_time_observation.is_observed() {
             payload["cpu_time_observation"] = json!(self.cpu_time_observation);
+        }
+        if !self.evidence.is_empty() {
+            payload["evidence"] = json!(self.evidence);
+        }
+        if !self.quality_reports.is_empty() {
+            payload["quality_reports"] = json!(self.quality_reports);
+        }
+        if let Some(coverage) = &self.coverage {
+            payload["coverage"] = json!(coverage);
+        }
+        if let Some(degraded) = &self.degraded {
+            payload["degraded"] = json!(degraded);
         }
         payload
     }
@@ -786,6 +920,9 @@ pub struct ExecutionRun {
     pub calibration_samples: Vec<CalibrationSample>,
     #[serde(default)]
     pub learned_feedback: Vec<crate::feedback::LearnedFeedback>,
+    /// Reservations and reconciled spend for this run, when a budget is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<crate::budget::BudgetSnapshot>,
 }
 
 /// Plan the operations, run each one that a shipped executor supports, and fold
@@ -819,10 +956,23 @@ pub fn execute_operations_with_registry(
 
 /// Run the actual selected learned or exact arm, with the host calibrator.
 pub fn execute_operations_with_planner(
+    operations: Vec<Operation>,
+    snapshot: Option<GraphSnapshot>,
+    planner: &crate::OperationPlanner,
+    registry: &ExecutorRegistry,
+) -> ExecutionRun {
+    let budget = planner.config.budget.clone().map(BudgetLedger::new);
+    execute_operations_with_services(operations, snapshot, planner, registry, budget.as_ref())
+}
+
+/// Run with the host's shared budget ledger. Reservations precede dispatch and
+/// every terminal receipt reconciles its reservation exactly once.
+pub fn execute_operations_with_services(
     mut operations: Vec<Operation>,
     snapshot: Option<GraphSnapshot>,
     planner: &crate::OperationPlanner,
     registry: &ExecutorRegistry,
+    budget: Option<&BudgetLedger>,
 ) -> ExecutionRun {
     let config = &planner.config;
     let ids: BTreeSet<String> = operations
@@ -849,6 +999,14 @@ pub fn execute_operations_with_planner(
     let mut receipts_by_id = BTreeMap::new();
     let mut resolved_inputs = BTreeMap::new();
     for step in &plan.steps {
+        if let Some(block) = &step.blocked {
+            let receipt =
+                ExecutionReceipt::blocked(&step.operation, step.selected.executor.clone(), block);
+            ledger.record_measured(&receipt);
+            receipts_by_id.insert(step.operation.operation_id.clone(), receipt.clone());
+            receipts.push(receipt);
+            continue;
+        }
         let op = match prepare_operation_input(step, &receipts_by_id, config, &mut ledger) {
             Ok(operation) => operation,
             Err(error) => {
@@ -868,6 +1026,30 @@ pub fn execute_operations_with_planner(
         };
 
         resolved_inputs.insert(op.operation_id.clone(), op.input_key.clone());
+        if matches!(step.selected.executor, ExecutorKind::Cache) {
+            if let Some(entry) = planner
+                .cache
+                .lookup(&step.operation, config.graph_version)
+                .entry
+            {
+                let receipt = admit_quality(&op, ExecutionReceipt::from_cache(&op, &entry));
+                ledger.record_measured(&receipt);
+                receipts_by_id.insert(op.operation_id.clone(), receipt.clone());
+                receipts.push(receipt);
+            }
+            continue;
+        }
+        let reservation = match reserve_for(budget, &op, step) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                let receipt =
+                    ExecutionReceipt::budget_refused(&op, step.selected.executor.clone(), &error);
+                ledger.record_measured(&receipt);
+                receipts_by_id.insert(op.operation_id.clone(), receipt.clone());
+                receipts.push(receipt);
+                continue;
+            }
+        };
         let selected_local_affordance = matches!(
             step.selected.executor,
             ExecutorKind::CpuAffordance | ExecutorKind::Verification
@@ -888,11 +1070,12 @@ pub fn execute_operations_with_planner(
                     receipts.push(learned_receipt.clone());
                     let mut residual = op.clone();
                     learned::handoff_input(&mut residual, &learned_receipt);
-                    let handoff = execute_operations_with_planner(
+                    let handoff = execute_operations_with_services(
                         vec![residual],
                         ctx.snapshot.clone(),
                         planner,
                         registry,
+                        budget,
                     );
                     resolved_inputs.extend(handoff.resolved_inputs);
                     learned_feedback.extend(handoff.learned_feedback);
@@ -918,11 +1101,12 @@ pub fn execute_operations_with_planner(
                 residual
                     .candidates
                     .retain(|candidate| candidate.executor != step.selected.executor);
-                let fallback = execute_operations_with_planner(
+                let fallback = execute_operations_with_services(
                     vec![residual],
                     ctx.snapshot.clone(),
                     &fallback_planner,
                     registry,
+                    budget,
                 );
                 resolved_inputs.extend(fallback.resolved_inputs);
                 learned_feedback.extend(fallback.learned_feedback);
@@ -945,9 +1129,17 @@ pub fn execute_operations_with_planner(
             registry.execute(&op, &ctx)
         };
         if let Some(receipt) = receipt {
+            let receipt = admit_quality(&op, receipt);
+            reconcile(budget, reservation.as_ref(), &receipt);
             ledger.record_measured(&receipt);
             receipts_by_id.insert(op.operation_id.clone(), receipt.clone());
             receipts.push(receipt);
+        } else if let Some(reservation) = reservation.as_ref() {
+            if let Some(budget) = budget {
+                budget
+                    .cancel(reservation)
+                    .expect("reservation belongs to this ledger");
+            }
         }
     }
     ExecutionRun {
@@ -957,7 +1149,87 @@ pub fn execute_operations_with_planner(
         ledger,
         calibration_samples: Vec::new(),
         learned_feedback,
+        budget: budget.map(BudgetLedger::snapshot),
     }
+}
+
+/// Reserve the selected route's estimate before dispatch. Model-touching
+/// routes reserve tokens; exact routes reserve their CPU estimate.
+pub(crate) fn reserve_for(
+    budget: Option<&BudgetLedger>,
+    op: &Operation,
+    step: &crate::PlannedOperation,
+) -> Result<Option<Reservation>, BudgetError> {
+    let Some(budget) = budget else {
+        return Ok(None);
+    };
+    let kind = if step.selected.executor.is_model() || op.kind == OperationKind::NeuralSynthesis {
+        SpendKind::Synthesis
+    } else {
+        SpendKind::ExactWork
+    };
+    budget
+        .reserve_invocation(
+            &op.operation_id,
+            &op.operation_id,
+            kind,
+            step.selected.cost,
+            step.selected.model_id.as_deref(),
+        )
+        .map(Some)
+}
+
+pub(crate) fn reconcile(
+    budget: Option<&BudgetLedger>,
+    reservation: Option<&Reservation>,
+    receipt: &ExecutionReceipt,
+) {
+    if let (Some(budget), Some(reservation)) = (budget, reservation) {
+        budget
+            .reconcile(reservation, receipt)
+            .expect("reservation belongs to this ledger");
+    }
+}
+
+/// Apply the explicit quality policy to a produced receipt. `require` with a
+/// below-minimum result becomes an unresolved blocked receipt; a
+/// `permit_degraded` result is labeled degraded. Absent policy keeps v0.
+pub(crate) fn admit_quality(op: &Operation, receipt: ExecutionReceipt) -> ExecutionReceipt {
+    use crate::contracts::QualityPolicy;
+    let (metric, minimum, permit_degraded) = match &op.quality_policy {
+        Some(QualityPolicy::Require { metric, minimum }) => (metric, f64::from(*minimum), false),
+        Some(QualityPolicy::PermitDegraded { metric, minimum }) => {
+            (metric, f64::from(*minimum), true)
+        }
+        _ => return receipt,
+    };
+    let achieved = receipt.cost.quality;
+    if achieved.is_finite() && achieved + f64::EPSILON >= minimum {
+        return receipt;
+    }
+    let block = QualityBlock {
+        metric: metric.as_str().to_string(),
+        minimum,
+        best_available_quality: achieved,
+        reason: format!(
+            "result quality {achieved} is below the required {} minimum {minimum}",
+            metric.as_str()
+        ),
+    };
+    if permit_degraded {
+        return receipt.with_degraded(DegradedOutcome {
+            metric: block.metric,
+            minimum: block.minimum,
+            achieved,
+            reason: block.reason,
+        });
+    }
+    let mut blocked = ExecutionReceipt::blocked(op, receipt.executor.clone(), &block);
+    blocked.cost = receipt.cost;
+    blocked.quality_reports = receipt.quality_reports;
+    blocked.coverage = receipt.coverage;
+    blocked.receipt_hash = blocked.computed_hash();
+    blocked
 }
 
 fn execute_registered_or_operation_override(
@@ -977,55 +1249,39 @@ pub(crate) fn prepare_operation_input(
     ledger: &mut OffloadLedger,
 ) -> Result<Operation, BindingError> {
     let mut operation = step.operation.clone();
-    let binding_targets = collect_binding_targets(&operation.input_key);
-    operation.input_key = resolve_bindings(&operation.input_key, receipts_by_id)?;
+    let declared = operation.input_key.clone();
+    operation.input_key = resolve_bindings(&declared, receipts_by_id)?;
 
     if operation.kind != OperationKind::NeuralSynthesis {
         return Ok(operation);
     }
-    let dependency_receipts: Vec<&ExecutionReceipt> = operation
+    let has_dependencies = operation
         .dependencies
         .iter()
-        .filter_map(|dependency| receipts_by_id.get(dependency))
-        .filter(|receipt| receipt.kind != OperationKind::NeuralSynthesis)
-        .collect();
-    if dependency_receipts.is_empty() {
+        .any(|dependency| receipts_by_id.contains_key(dependency));
+    if !has_dependencies {
         return Ok(operation);
     }
 
-    let facts: Vec<String> = if binding_targets.is_empty() {
-        dependency_receipts
-            .iter()
-            .flat_map(|receipt| fact_lines(&receipt.output))
-            .collect()
-    } else {
-        let symbolic_dependencies = dependency_receipts
-            .iter()
-            .map(|receipt| receipt.operation_id.as_str())
-            .collect::<BTreeSet<_>>();
-        bound_fact_lines(
-            &step.operation.input_key,
-            receipts_by_id,
-            &symbolic_dependencies,
-            None,
-        )
-    };
-    let block = FactBlock::canonical(facts, DEFAULT_FACT_TOKEN_BUDGET);
-    let cpu_cost =
-        dependency_receipts
-            .iter()
-            .fold(CostEstimate::default(), |mut total, receipt| {
-                total.prompt_tokens += receipt.cost.prompt_tokens;
-                total.completion_tokens += receipt.cost.completion_tokens;
-                total.gpu_seconds += receipt.cost.gpu_seconds;
-                total.cpu_ms += receipt.cost.cpu_ms;
-                total.latency_ms += receipt.cost.latency_ms;
-                total.quality = total.quality.max(receipt.cost.quality);
-                total
-            });
+    let context =
+        ResolvedContext::from_resolved_input(&declared, &operation.input_key, receipts_by_id);
+    let packet = ContextPacket::pack(&context, DEFAULT_FACT_TOKEN_BUDGET);
+    let cpu_cost = operation
+        .dependencies
+        .iter()
+        .filter_map(|dependency| receipts_by_id.get(dependency))
+        .fold(CostEstimate::default(), |mut total, receipt| {
+            total.prompt_tokens += receipt.cost.prompt_tokens;
+            total.completion_tokens += receipt.cost.completion_tokens;
+            total.gpu_seconds += receipt.cost.gpu_seconds;
+            total.cpu_ms += receipt.cost.cpu_ms;
+            total.latency_ms += receipt.cost.latency_ms;
+            total.quality = total.quality.max(receipt.cost.quality);
+            total
+        });
     let decision = config.cost_weights.decide_injection(
         cpu_cost,
-        block.injected_tokens,
+        packet.injected_tokens,
         step.selected.cost,
         step.baseline.cost,
     );
@@ -1036,130 +1292,14 @@ pub(crate) fn prepare_operation_input(
     {
         entry.injection_decision = Some(decision);
         if decision.offload {
-            entry.selected.prompt_tokens += block.injected_tokens as f64;
+            entry.selected.prompt_tokens += packet.injected_tokens as f64;
             entry.tokens_saved = (entry.baseline.tokens() - entry.selected.tokens()).max(0.0);
         }
     }
     if decision.offload {
-        operation.input_key = Value::String(synthesis_prompt(&step.operation.input_key, &block));
+        operation.input_key = Value::String(packet.render());
     }
     Ok(operation)
-}
-
-/// What the model was asked to do, followed by the exact facts to use. Bound
-/// values leave the request because they arrive as facts.
-fn synthesis_prompt(input: &Value, block: &FactBlock) -> String {
-    let mut facts = block.render();
-    if block.truncated {
-        facts.push_str(&format!(
-            "\n(showing {} of {} facts; the rest did not fit the token budget)",
-            block.facts.len(),
-            block.total_available
-        ));
-    }
-    let request = without_bindings(input).map(|request| match &request {
-        Value::String(text) => text.clone(),
-        Value::Object(fields) if fields.len() == 1 => fields
-            .get("instruction")
-            .or_else(|| fields.get("prompt"))
-            .and_then(Value::as_str)
-            .map_or_else(|| request.to_string(), str::to_string),
-        _ => request.to_string(),
-    });
-    match request {
-        Some(request) => format!("{request}\n\nExact facts:\n{facts}"),
-        None => facts,
-    }
-}
-
-fn without_bindings(value: &Value) -> Option<Value> {
-    match value {
-        Value::Null => None,
-        Value::Object(_) if binding_parts(value).is_some() => None,
-        Value::Object(fields) => {
-            let kept: serde_json::Map<String, Value> = fields
-                .iter()
-                .filter_map(|(key, nested)| Some((key.clone(), without_bindings(nested)?)))
-                .collect();
-            (!kept.is_empty()).then_some(Value::Object(kept))
-        }
-        Value::Array(items) => {
-            let kept: Vec<Value> = items.iter().filter_map(without_bindings).collect();
-            (!kept.is_empty()).then_some(Value::Array(kept))
-        }
-        other => Some(other.clone()),
-    }
-}
-
-/// One line per bound fact. A value under a named field keeps that name so the
-/// model can tell two bound numbers apart; relation pairs stay as `a,b` lines.
-fn bound_fact_lines(
-    value: &Value,
-    receipts_by_id: &BTreeMap<String, ExecutionReceipt>,
-    symbolic_dependencies: &BTreeSet<&str>,
-    label: Option<&str>,
-) -> Vec<String> {
-    if let Some((operation_id, path)) = binding_parts(value) {
-        if !symbolic_dependencies.contains(operation_id) {
-            return Vec::new();
-        }
-        let Some(receipt) = receipts_by_id.get(operation_id) else {
-            return Vec::new();
-        };
-        let bound = if path.is_empty() {
-            Some(&receipt.output)
-        } else {
-            receipt.output.pointer(path)
-        };
-        let Some(bound) = bound else {
-            return Vec::new();
-        };
-        return match (pair_lines(bound), label) {
-            (Some(lines), _) => lines,
-            (None, Some(label)) => vec![format!("{label}: {bound}")],
-            (None, None) => vec![bound.to_string()],
-        };
-    }
-    match value {
-        Value::Object(fields) => fields
-            .iter()
-            .flat_map(|(key, nested)| {
-                bound_fact_lines(nested, receipts_by_id, symbolic_dependencies, Some(key))
-            })
-            .collect(),
-        Value::Array(items) => items
-            .iter()
-            .flat_map(|nested| {
-                bound_fact_lines(nested, receipts_by_id, symbolic_dependencies, label)
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn fact_lines(output: &Value) -> Vec<String> {
-    pair_lines(output).unwrap_or_else(|| vec![output.to_string()])
-}
-
-/// `a,b` lines when the value is a relation, directly or under `closure`.
-fn pair_lines(output: &Value) -> Option<Vec<String>> {
-    let pairs = output
-        .get("closure")
-        .and_then(Value::as_array)
-        .or_else(|| output.as_array())?;
-    let is_relation = pairs.iter().all(|pair| {
-        pair.as_array()
-            .is_some_and(|items| items.len() >= 2 && items[0].is_string() && items[1].is_string())
-    });
-    is_relation.then(|| {
-        pairs
-            .iter()
-            .filter_map(|pair| {
-                let pair = pair.as_array()?;
-                Some(format!("{},{}", pair[0].as_str()?, pair[1].as_str()?))
-            })
-            .collect()
-    })
 }
 
 impl OffloadLedger {
@@ -1773,19 +1913,41 @@ mod tests {
             PlannerConfig::default(),
             &registry_with_synthesis(),
         );
-        assert_eq!(
-            run.resolved_inputs["write"],
-            json!("Summarize the graph.\n\nExact facts:\npair_count: 3")
+        let prompt = run.resolved_inputs["write"].as_str().unwrap().to_string();
+        assert!(
+            prompt.starts_with("Summarize the graph.\n\nFacts:\npair_count: 3 [exact_computation]"),
+            "{prompt}"
         );
+        assert!(prompt.contains("exact over their inputs"), "{prompt}");
     }
 
     #[test]
-    fn a_truncated_fact_block_tells_the_model_it_is_partial() {
-        let block = FactBlock::canonical(["a,b".to_string(), "c,d".to_string()], 2);
-        assert!(block.truncated);
-        assert_eq!(
-            synthesis_prompt(&json!({"instruction": "Summarize."}), &block),
-            "Summarize.\n\nExact facts:\na,b\n(showing 1 of 2 facts; the rest did not fit the token budget)"
+    fn a_truncated_packet_tells_the_model_it_is_partial_and_keeps_handles() {
+        let receipts = BTreeMap::from([(
+            "reach".to_string(),
+            ExecutionReceipt::finalize(
+                &op_with_input("reach", OperationKind::DatalogDerivation, json!({})),
+                ExecutorKind::CpuAffordance,
+                CostEstimate {
+                    quality: 1.0,
+                    ..CostEstimate::default()
+                },
+                json!({"derived_count": 3, "closure": [["a","b"],["c","d"]]}),
+            ),
+        )]);
+        let declared = json!({"instruction": "Summarize.", "first": {"$from": "reach", "path": "/derived_count"}, "ab": {"$from": "reach", "path": "/closure/0"}});
+        let resolved = json!({"instruction": "Summarize.", "first": 3, "ab": ["a","b"]});
+        let context = ResolvedContext::from_resolved_input(&declared, &resolved, &receipts);
+        let packet = ContextPacket::pack(&context, 3);
+        assert!(packet.truncated);
+        assert_eq!(packet.omissions.len(), 1);
+        assert_eq!(packet.omissions[0].producer, "reach");
+        assert_eq!(packet.omissions[0].path, "/closure/0");
+        let rendered = packet.render();
+        assert!(rendered.starts_with("Summarize.\n\nFacts:\nfirst: 3 [exact_computation]\n(1 of 2 facts shown; 1 omitted, reopenable by handle)"), "{rendered}");
+        assert!(
+            rendered.contains("a partial set is not exhaustive"),
+            "{rendered}"
         );
     }
 
@@ -1797,8 +1959,7 @@ mod tests {
             json!({"edges": [["a", "b"], ["b", "c"]]}),
         );
         let write = Operation {
-            dependencies: vec!["reach".to_string()],
-            input_key: json!({"prompt": "original"}),
+            input_key: json!({"prompt": "original", "pairs": {"$from": "reach", "path": "/closure"}}),
             ..Operation::new("write", OperationKind::NeuralSynthesis)
         };
         let run = execute_operations_with_registry(

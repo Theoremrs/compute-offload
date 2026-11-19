@@ -7,13 +7,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::binding::collect_binding_targets;
+use crate::budget::{BudgetError, BudgetLedger, BudgetSnapshot, Reservation};
+use crate::contracts::QualityPolicy;
 use crate::executors::{
-    prepare_operation_input, ExecutionContext, ExecutionReceipt, ExecutionRun, ExecutorRegistry,
+    admit_quality, prepare_operation_input, reconcile, reserve_for, ExecutionContext,
+    ExecutionReceipt, ExecutionRun, ExecutorRegistry,
 };
 use crate::graph::{stable_hash, GraphSnapshot};
 use crate::{
     CalibrationSample, CostEstimate, ExecutorKind, OffloadLedger, OffloadPlan, Operation,
-    OperationKind, OperationPlanner, PlannerConfig,
+    OperationKind, OperationPlanner, PlannerConfig, QualityBlock,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -22,6 +25,9 @@ pub enum ExecutionOutcome {
     Complete(ExecutionRun),
     PendingSynthesis(PendingSynthesis),
     Failed(ExecutionFailure),
+    /// An explicit `require` policy or budget refused a step before dispatch.
+    /// Nothing was sent for the blocked operations; completed work is retained.
+    Blocked(ExecutionFailure),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -31,12 +37,26 @@ pub struct ExecutionFailure {
     pub run: ExecutionRun,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "error", content = "detail")]
 pub enum ExecutionError {
     DependencyDeadlock {
         blocked_operations: Vec<BlockedOperation>,
     },
+    QualityPolicy {
+        blocked_operations: Vec<QualityBlockedOperation>,
+    },
+    Budget {
+        operation_id: String,
+        error: BudgetError,
+    },
+}
+
+/// A step refused before dispatch by its declared quality policy.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct QualityBlockedOperation {
+    pub operation_id: String,
+    pub block: QualityBlock,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -57,6 +77,9 @@ pub struct SynthesisRequest {
     pub operation_id: String,
     pub prompt: String,
     pub quality_floor: f64,
+    /// The policy the reply will be admitted under; absent is exploratory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_policy: Option<QualityPolicy>,
     pub model_preferences: Value,
 }
 
@@ -94,6 +117,10 @@ pub enum ResumeError {
         operation_id: String,
         reason: String,
     },
+    QualityPolicy {
+        operation_id: String,
+        reason: String,
+    },
 }
 
 impl fmt::Display for ResumeError {
@@ -117,6 +144,13 @@ impl fmt::Display for ResumeError {
                 f,
                 "invalid synthesis telemetry for '{operation_id}': {reason}"
             ),
+            Self::QualityPolicy {
+                operation_id,
+                reason,
+            } => write!(
+                f,
+                "synthesis result for '{operation_id}' fails its quality policy: {reason}"
+            ),
         }
     }
 }
@@ -135,6 +169,10 @@ struct ResumeState {
     ledger: OffloadLedger,
     calibration_samples: Vec<CalibrationSample>,
     pending_operation_ids: Vec<String>,
+    #[serde(default)]
+    budget: Option<BudgetSnapshot>,
+    #[serde(default)]
+    pending_reservations: Vec<Reservation>,
 }
 
 fn encode_state(state: &ResumeState) -> String {
@@ -181,9 +219,24 @@ fn decode_state(request_state: &str) -> Result<ResumeState, ResumeError> {
 /// Execute exact work until the next synthesis frontier, or finish in one call
 /// when the plan contains no model operations.
 pub fn execute_until_synthesis(
+    operations: Vec<Operation>,
+    snapshot: Option<GraphSnapshot>,
+    config: PlannerConfig,
+) -> ExecutionOutcome {
+    let registry = ExecutorRegistry::with_default_cpu_arms();
+    let planner = OperationPlanner::new(config.clone());
+    execute_until_synthesis_with(operations, snapshot, config, &registry, &planner)
+}
+
+/// Execute with the same runtime services a later resume will receive: the
+/// host's executor registry and planner (learned executors, calibrator, cache).
+/// Serialized state carries references and receipts, never live services.
+pub fn execute_until_synthesis_with(
     mut operations: Vec<Operation>,
     snapshot: Option<GraphSnapshot>,
     config: PlannerConfig,
+    registry: &ExecutorRegistry,
+    planner: &OperationPlanner,
 ) -> ExecutionOutcome {
     let ids: BTreeSet<String> = operations
         .iter()
@@ -198,21 +251,29 @@ pub fn execute_until_synthesis(
         );
         operation.dependencies = dependencies.into_iter().collect();
     }
-    let plan = OperationPlanner::new(config.clone()).plan(operations.clone());
+    let plan = planner.plan(operations.clone());
     let mut ledger = OffloadLedger::default();
     ledger.record_plan(&plan);
-    advance(ResumeState {
-        version: 1,
-        operations,
-        snapshot,
-        config,
-        plan,
-        receipts: Vec::new(),
-        resolved_inputs: BTreeMap::new(),
-        ledger,
-        calibration_samples: Vec::new(),
-        pending_operation_ids: Vec::new(),
-    })
+    let budget = config.budget.clone().map(BudgetLedger::new);
+    advance(
+        ResumeState {
+            version: 1,
+            operations,
+            snapshot,
+            config,
+            plan,
+            receipts: Vec::new(),
+            resolved_inputs: BTreeMap::new(),
+            ledger,
+            calibration_samples: Vec::new(),
+            pending_operation_ids: Vec::new(),
+            budget: None,
+            pending_reservations: Vec::new(),
+        },
+        registry,
+        budget.as_ref(),
+        planner,
+    )
 }
 
 /// Resume an opaque state with the client-provided synthesis results.
@@ -220,7 +281,39 @@ pub fn resume_plan(
     request_state: &str,
     results: Vec<SynthesisResult>,
 ) -> Result<ExecutionOutcome, ResumeError> {
+    let registry = ExecutorRegistry::with_default_cpu_arms();
+    resume_plan_with(
+        request_state,
+        results,
+        &registry,
+        &OperationPlanner::new(PlannerConfig::default()),
+    )
+}
+
+/// Resume with the host's runtime services. The planner in the checkpoint
+/// supplies configuration; the caller supplies the live registry and learned
+/// runtime, exactly as for initial execution.
+pub fn resume_plan_with(
+    request_state: &str,
+    results: Vec<SynthesisResult>,
+    registry: &ExecutorRegistry,
+    planner: &OperationPlanner,
+) -> Result<ExecutionOutcome, ResumeError> {
     let mut state = decode_state(request_state)?;
+    let budget =
+        match state.budget.take() {
+            Some(snapshot) => Some(BudgetLedger::restore(snapshot).map_err(|error| {
+                ResumeError::InvalidState {
+                    reason: error.to_string(),
+                }
+            })?),
+            None => state.config.budget.clone().map(BudgetLedger::new),
+        };
+    let planner = OperationPlanner {
+        config: state.config.clone(),
+        cache: planner.cache.clone(),
+        runtime: planner.runtime.clone(),
+    };
     let expected: BTreeSet<String> = state.pending_operation_ids.iter().cloned().collect();
     let mut by_id = BTreeMap::new();
     for result in results {
@@ -260,12 +353,7 @@ pub fn resume_plan(
             .iter()
             .find(|step| step.operation.operation_id == operation_id)
             .expect("pending operation belongs to plan");
-        let mut cost = result.cost;
-        if cost.quality == 0.0 {
-            if let Some(raw_confidence) = result.raw_confidence {
-                cost.quality = raw_confidence;
-            }
-        }
+        let cost = result.cost;
         let executor = match step.selected.executor {
             ExecutorKind::ExpensiveModel => ExecutorKind::ExpensiveModel,
             _ => ExecutorKind::CheapModel,
@@ -274,13 +362,42 @@ pub fn resume_plan(
             .model_id
             .or_else(|| step.selected.model_id.clone())
             .or_else(|| Some("client-synthesis".to_string()));
+        let mut reports = Vec::new();
+        if let Some(raw_confidence) = result.raw_confidence {
+            reports.push(crate::contracts::QualityEvidence::RawConfidence {
+                value: crate::contracts::UnitInterval::try_from(raw_confidence).map_err(
+                    |error| ResumeError::InvalidTelemetry {
+                        operation_id: operation_id.clone(),
+                        reason: error.to_string(),
+                    },
+                )?,
+            });
+        }
         let receipt = ExecutionReceipt::finalize_with_model(
             &step.operation,
             executor,
             model_id,
             cost,
             result.output,
-        );
+        )
+        .with_quality_reports(reports);
+        let receipt = admit_quality(&step.operation, receipt);
+        if let Some(blocked) = receipt.output.get("blocked") {
+            return Err(ResumeError::QualityPolicy {
+                operation_id,
+                reason: blocked["reason"]
+                    .as_str()
+                    .unwrap_or("quality policy refused the result")
+                    .to_string(),
+            });
+        }
+        if let Some(reservation) = state
+            .pending_reservations
+            .iter()
+            .find(|reservation| reservation.operation_id == operation_id)
+        {
+            reconcile(budget.as_ref(), Some(reservation), &receipt);
+        }
         state.ledger.record_measured(&receipt);
         state.receipts.push(receipt);
         if let (Some(raw_score), Some(observed_success)) =
@@ -294,16 +411,70 @@ pub fn resume_plan(
         }
     }
     state.pending_operation_ids.clear();
-    Ok(advance(state))
+    state.pending_reservations.clear();
+    Ok(advance(state, registry, budget.as_ref(), &planner))
 }
 
-fn advance(mut state: ResumeState) -> ExecutionOutcome {
-    let registry = ExecutorRegistry::with_default_cpu_arms();
+fn advance(
+    mut state: ResumeState,
+    registry: &ExecutorRegistry,
+    budget: Option<&BudgetLedger>,
+    planner: &OperationPlanner,
+) -> ExecutionOutcome {
     let context = ExecutionContext {
         snapshot: state.snapshot.clone(),
     };
+    let finish = |state: ResumeState, budget: Option<&BudgetLedger>| ExecutionRun {
+        plan: state.plan,
+        receipts: state.receipts,
+        resolved_inputs: state.resolved_inputs,
+        ledger: state.ledger,
+        calibration_samples: state.calibration_samples,
+        learned_feedback: Vec::new(),
+        budget: budget.map(BudgetLedger::snapshot),
+    };
 
     loop {
+        let blocked: Vec<QualityBlockedOperation> = state
+            .plan
+            .steps
+            .iter()
+            .filter(|step| {
+                !state
+                    .receipts
+                    .iter()
+                    .any(|receipt| receipt.operation_id == step.operation.operation_id)
+            })
+            .filter_map(|step| {
+                step.blocked.as_ref().map(|block| QualityBlockedOperation {
+                    operation_id: step.operation.operation_id.clone(),
+                    block: block.clone(),
+                })
+            })
+            .collect();
+        if !blocked.is_empty() {
+            for blocked_operation in &blocked {
+                let step = state
+                    .plan
+                    .steps
+                    .iter()
+                    .find(|step| step.operation.operation_id == blocked_operation.operation_id)
+                    .expect("blocked step belongs to plan");
+                let receipt = ExecutionReceipt::blocked(
+                    &step.operation,
+                    step.selected.executor.clone(),
+                    &blocked_operation.block,
+                );
+                state.ledger.record_measured(&receipt);
+                state.receipts.push(receipt);
+            }
+            return ExecutionOutcome::Blocked(ExecutionFailure {
+                error: ExecutionError::QualityPolicy {
+                    blocked_operations: blocked,
+                },
+                run: finish(state, budget),
+            });
+        }
         let receipts_by_id: BTreeMap<String, ExecutionReceipt> = state
             .receipts
             .iter()
@@ -312,14 +483,7 @@ fn advance(mut state: ResumeState) -> ExecutionOutcome {
             .collect();
         let complete: BTreeSet<&str> = receipts_by_id.keys().map(String::as_str).collect();
         if complete.len() == state.plan.steps.len() {
-            return ExecutionOutcome::Complete(ExecutionRun {
-                plan: state.plan,
-                receipts: state.receipts,
-                resolved_inputs: state.resolved_inputs,
-                ledger: state.ledger,
-                calibration_samples: state.calibration_samples,
-                learned_feedback: Vec::new(),
-            });
+            return ExecutionOutcome::Complete(finish(state, budget));
         }
 
         let ready: Vec<usize> = state
@@ -356,14 +520,7 @@ fn advance(mut state: ResumeState) -> ExecutionOutcome {
                 .collect();
             return ExecutionOutcome::Failed(ExecutionFailure {
                 error: ExecutionError::DependencyDeadlock { blocked_operations },
-                run: ExecutionRun {
-                    plan: state.plan,
-                    receipts: state.receipts,
-                    resolved_inputs: state.resolved_inputs,
-                    ledger: state.ledger,
-                    calibration_samples: state.calibration_samples,
-                    learned_feedback: Vec::new(),
-                },
+                run: finish(state, budget),
             });
         }
 
@@ -376,6 +533,7 @@ fn advance(mut state: ResumeState) -> ExecutionOutcome {
             .collect();
         if !synthesis_ready.is_empty() {
             let mut requests = Vec::new();
+            let mut reservations = Vec::new();
             for index in synthesis_ready {
                 let step = &state.plan.steps[index];
                 match prepare_operation_input(
@@ -385,6 +543,35 @@ fn advance(mut state: ResumeState) -> ExecutionOutcome {
                     &mut state.ledger,
                 ) {
                     Ok(operation) => {
+                        let reservation = match reserve_for(budget, &operation, step) {
+                            Ok(reservation) => reservation,
+                            Err(error) => {
+                                let receipt = ExecutionReceipt::budget_refused(
+                                    &operation,
+                                    step.selected.executor.clone(),
+                                    &error,
+                                );
+                                state.ledger.record_measured(&receipt);
+                                state.receipts.push(receipt);
+                                for reservation in &reservations {
+                                    if let Some(budget) = budget {
+                                        budget
+                                            .cancel(reservation)
+                                            .expect("reservation belongs to this ledger");
+                                    }
+                                }
+                                return ExecutionOutcome::Blocked(ExecutionFailure {
+                                    error: ExecutionError::Budget {
+                                        operation_id: operation.operation_id,
+                                        error,
+                                    },
+                                    run: finish(state, budget),
+                                });
+                            }
+                        };
+                        if let Some(reservation) = reservation {
+                            reservations.push(reservation);
+                        }
                         state
                             .resolved_inputs
                             .insert(operation.operation_id.clone(), operation.input_key.clone());
@@ -396,6 +583,7 @@ fn advance(mut state: ResumeState) -> ExecutionOutcome {
                             operation_id: operation.operation_id,
                             prompt,
                             quality_floor: operation.quality_floor,
+                            quality_policy: operation.quality_policy.clone(),
                             model_preferences: json!({
                                 "executor": step.selected.executor,
                                 "model_id": step.selected.model_id,
@@ -424,6 +612,8 @@ fn advance(mut state: ResumeState) -> ExecutionOutcome {
                 .iter()
                 .map(|request| request.operation_id.clone())
                 .collect();
+            state.pending_reservations = reservations;
+            state.budget = budget.map(BudgetLedger::snapshot);
             let request_state = encode_state(&state);
             return ExecutionOutcome::PendingSynthesis(PendingSynthesis {
                 requests,
@@ -438,18 +628,28 @@ fn advance(mut state: ResumeState) -> ExecutionOutcome {
                     state
                         .resolved_inputs
                         .insert(operation.operation_id.clone(), operation.input_key.clone());
-                    let receipt = registry.execute(&operation, &context).unwrap_or_else(|| {
-                        ExecutionReceipt::finalize_with_model(
-                            &operation,
-                            step.selected.executor.clone(),
-                            step.selected.model_id.clone(),
-                            CostEstimate {
-                                quality: 0.0,
-                                ..CostEstimate::default()
-                            },
-                            json!({"error": "no registered executor"}),
-                        )
-                    });
+                    let reservation = match reserve_for(budget, &operation, step) {
+                        Ok(reservation) => reservation,
+                        Err(error) => {
+                            let receipt = ExecutionReceipt::budget_refused(
+                                &operation,
+                                step.selected.executor.clone(),
+                                &error,
+                            );
+                            state.ledger.record_measured(&receipt);
+                            state.receipts.push(receipt);
+                            return ExecutionOutcome::Blocked(ExecutionFailure {
+                                error: ExecutionError::Budget {
+                                    operation_id: operation.operation_id,
+                                    error,
+                                },
+                                run: finish(state, budget),
+                            });
+                        }
+                    };
+                    let receipt = execute_ready_step(&operation, step, registry, &context, planner);
+                    let receipt = admit_quality(&operation, receipt);
+                    reconcile(budget, reservation.as_ref(), &receipt);
                     state.ledger.record_measured(&receipt);
                     state.receipts.push(receipt);
                 }
@@ -469,6 +669,67 @@ fn advance(mut state: ResumeState) -> ExecutionOutcome {
             }
         }
     }
+}
+
+/// Dispatch one ready non-synthesis step through the same arms the one-shot
+/// executor uses: cache hits reuse stored evidence, learned arms run through
+/// the injected runtime, local affordances may use an operation override.
+fn execute_ready_step(
+    operation: &Operation,
+    step: &crate::PlannedOperation,
+    registry: &ExecutorRegistry,
+    context: &ExecutionContext,
+    planner: &OperationPlanner,
+) -> ExecutionReceipt {
+    if matches!(step.selected.executor, ExecutorKind::Cache) {
+        if let Some(entry) = planner
+            .cache
+            .lookup(&step.operation, planner.config.graph_version)
+            .entry
+        {
+            return ExecutionReceipt::from_cache(operation, &entry);
+        }
+    }
+    if let ExecutorKind::Learned { .. } = step.selected.executor {
+        if let Some((receipt, _)) = planner.runtime.registry.execute(
+            operation,
+            &step.selected.executor,
+            planner.runtime.calibrator.as_ref(),
+        ) {
+            return receipt;
+        }
+    }
+    let local_affordance = matches!(
+        step.selected.executor,
+        ExecutorKind::CpuAffordance | ExecutorKind::Verification
+    ) && step.selected.affordance_id.as_deref()
+        == crate::cpu_affordance_id(&step.operation);
+    let executed = if local_affordance {
+        registry.execute(operation, context).or_else(|| {
+            crate::executors::SmtExecutor::for_operation_override(operation).map(|executor| {
+                crate::executors::OperationExecutor::execute(&executor, operation, context)
+            })
+        })
+    } else if matches!(
+        operation.kind,
+        OperationKind::ConstraintCheck | OperationKind::ConstraintOptimize
+    ) {
+        None
+    } else {
+        registry.execute(operation, context)
+    };
+    executed.unwrap_or_else(|| {
+        ExecutionReceipt::finalize_with_model(
+            operation,
+            step.selected.executor.clone(),
+            step.selected.model_id.clone(),
+            CostEstimate {
+                quality: 0.0,
+                ..CostEstimate::default()
+            },
+            json!({"error": "no registered executor"}),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -660,7 +921,9 @@ mod tests {
         else {
             panic!("expected dependency failure");
         };
-        let ExecutionError::DependencyDeadlock { blocked_operations } = failure.error;
+        let ExecutionError::DependencyDeadlock { blocked_operations } = failure.error else {
+            panic!("expected dependency deadlock");
+        };
         assert_eq!(blocked_operations.len(), 2);
         assert_eq!(blocked_operations[0].operation_id, "left");
         assert_eq!(blocked_operations[1].operation_id, "right");
