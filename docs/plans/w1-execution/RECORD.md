@@ -122,6 +122,15 @@ missing `/Volumes/BuildCache` path and was not used.
 - Aries migration (W3) and Theorem cutover (W6) are untouched. All 68 ledger
   entries are retained; statuses updated only with local test evidence.
 
+## Publication
+
+- Branch `Travis-Gilbert/w1-execution-gaps` pushed as a fast-forward from
+  `origin/main` (`f257135`); PR #1
+  (https://github.com/Travis-Gilbert/compute-offload/pull/1). No push to main.
+- Remote CI run 44625145804 on the PR head: `lint`, `test (1.96.1)`,
+  `test (stable)` all passed on Linux; CodeRabbit check passed. This is the
+  Linux verification for the slice; it is not production acceptance.
+
 ## Next gate
 
 W2 corpus/durable runtime (scoped handles, real process restart with injected

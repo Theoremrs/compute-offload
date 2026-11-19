@@ -1,5 +1,5 @@
 {
-  "code_revision": "7dfbb1528a8b2b212c185ba49df2f1f4e10cfd6d",
+  "code_revision": "45cd87b787488bac88b0288dc381849d75f5330f",
   "platform": "macOS arm64",
   "evidence_class": "local_runtime_tests_and_real_binary_stdio",
   "checks": [
@@ -67,5 +67,15 @@
     "actual tokenizer counting",
     "calibration authenticity",
     "cross-process worker restart with corpus/inference services"
-  ]
+  ],
+  "remote_ci": {
+    "run": 44625145804,
+    "pr": 1,
+    "jobs": {
+      "lint": "passed",
+      "test (1.96.1)": "passed",
+      "test (stable)": "passed"
+    },
+    "platform": "ubuntu-latest"
+  }
 }
