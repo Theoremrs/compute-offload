@@ -44,9 +44,11 @@ contract slice of W1, not completion of W1 or the full architecture.
 
 ## Next gate
 
-This contract slice is complete. Next: close the remaining W1 execution gaps
-(mixed bindings under injection/restart, pre-dispatch quality, cache uncertainty,
-budget/evidence integration), then migrate the native Aries adapter and implement
+This contract slice is complete. The W1 execution gaps (mixed bindings under
+injection/restart, pre-dispatch quality, cache uncertainty, budget/evidence
+integration) were implemented on `Travis-Gilbert/w1-execution-gaps`; see
+`docs/plans/w1-execution/RECORD.md` for scope, evidence and remaining
+boundaries. Next: W2 corpus/durable runtime and W3 native Aries parity, then
 the real LOTUS worker/lowering against these contracts. Preserve all 68 ledger
 entries and the architecture's W2–W7 gates; declaration validation is not live
 backend qualification or Theorem cutover.
