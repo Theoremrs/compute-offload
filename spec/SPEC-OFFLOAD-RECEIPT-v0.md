@@ -36,8 +36,18 @@ type and validates it against the schema, and validates every fixture.
   not resolve its input; its measured quality is zero.
 - `ExecutionRun.resolved_inputs` records the exact post-binding input handed to
   each executor, making a run byte-replayable.
-- `LedgerEntry.injection_decision` records the synthesis-boundary FactBlock
-  choice and injected token count when symbolic dependencies are present.
+- `LedgerEntry.injection_decision` records the synthesis-boundary packet
+  choice and injected token count when resolved dependencies are present.
+- Additive v0.2 fields (absent keeps the v0.1 encoding and hash):
+  `ExecutionReceipt.evidence` (how the result was obtained),
+  `quality_reports` (raw confidence / calibrated estimate / observed outcome,
+  never a substitute for `cost.quality`), `coverage` (evaluated domain and
+  omissions) and `degraded` (an explicit `permit_degraded` authorization).
+  `Operation.quality_policy` (`require`, `permit_degraded`, `exploratory`) and
+  `Operation.interpretation` (cache-identity dependencies) are optional;
+  `PlannedOperation.blocked` records a pre-dispatch `require` refusal.
+  A cache hit reuses the stored evidence, quality and coverage verbatim;
+  a legacy entry without recorded quality claims quality 0, never 1.0.
 
 The binding-specific contract is versioned alongside this document in
 `SPEC-OFFLOAD-BINDING-v0.md`.

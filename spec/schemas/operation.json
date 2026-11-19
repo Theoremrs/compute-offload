@@ -60,6 +60,52 @@
     },
     "candidates": {
       "type": "array"
+    },
+    "quality_policy": {
+      "description": "Explicit pre-dispatch quality policy; absent keeps the v0 exploratory advisory floor.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "mode",
+            "metric",
+            "minimum"
+          ],
+          "properties": {
+            "mode": {
+              "enum": [
+                "require",
+                "permit_degraded"
+              ]
+            },
+            "metric": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minimum": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "const": "exploratory"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "interpretation": {
+      "description": "Declared interpretation dependencies (model, prompt/procedure version, schema, extraction, scope, policy) included in cache identity."
     }
   },
   "additionalProperties": true

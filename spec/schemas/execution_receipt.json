@@ -147,6 +147,103 @@
         "unobserved"
       ],
       "description": "Omitted retains the v0 observed contract. Unobserved CPU never replaces an estimate or trains the cost store."
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "exact_computation",
+          "structural_validation",
+          "solver_result",
+          "source_assertion",
+          "semantic_judgment",
+          "model_hypothesis",
+          "unresolved"
+        ]
+      },
+      "description": "How the result was obtained. Absent retains the v0 encoding; a cache hit reuses the producer's classes."
+    },
+    "quality_reports": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "raw_confidence",
+              "calibrated_estimate",
+              "observed_outcome"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "description": "Orthogonal reports; never a substitute for cost.quality."
+    },
+    "coverage": {
+      "type": "object",
+      "required": [
+        "scope",
+        "evaluated",
+        "total",
+        "omissions"
+      ],
+      "properties": {
+        "scope": {
+          "enum": [
+            "full",
+            "candidate_subset",
+            "sampled",
+            "unknown"
+          ]
+        },
+        "evaluated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "omissions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "degraded": {
+      "type": "object",
+      "required": [
+        "metric",
+        "minimum",
+        "achieved",
+        "reason"
+      ],
+      "properties": {
+        "metric": {
+          "type": "string"
+        },
+        "minimum": {
+          "type": "number"
+        },
+        "achieved": {
+          "type": "number"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Present only when a permit_degraded policy explicitly authorized a below-floor result."
     }
   },
   "additionalProperties": true,

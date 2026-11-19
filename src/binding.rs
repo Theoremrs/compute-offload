@@ -87,7 +87,9 @@ pub fn resolve_bindings(
                 operation_id: operation_id.to_string(),
             })?;
         if receipt.error.is_some()
-            || (receipt.cost.quality == 0.0 && receipt.output.get("error").is_some())
+            || receipt.output.get("error").is_some()
+            || receipt.output.get("blocked").is_some()
+            || receipt.output.get("budget_refused").is_some()
         {
             return Err(BindingError::ProducerFailed {
                 operation_id: operation_id.to_string(),
@@ -167,6 +169,35 @@ mod tests {
             collect_binding_targets(&input),
             BTreeSet::from(["a".to_string(), "b".to_string()])
         );
+    }
+
+    #[test]
+    fn failed_blocked_and_refused_producers_are_distinct_from_missing_paths() {
+        let op = Operation::new("p", OperationKind::NeuralSynthesis);
+        let failed = ExecutionReceipt::finalize_with_model(
+            &op,
+            ExecutorKind::CheapModel,
+            None,
+            CostEstimate {
+                quality: 0.9,
+                ..CostEstimate::default()
+            },
+            json!({"error": "provider outage"}),
+        );
+        let blocked = ExecutionReceipt::finalize_with_model(
+            &op,
+            ExecutorKind::CheapModel,
+            None,
+            CostEstimate::default(),
+            json!({"blocked": {"reason": "quality"}}),
+        );
+        for producer in [failed, blocked] {
+            let receipts = BTreeMap::from([("p".to_string(), producer)]);
+            assert!(matches!(
+                resolve_bindings(&json!({"$from": "p", "path": "/error"}), &receipts),
+                Err(BindingError::ProducerFailed { operation_id }) if operation_id == "p"
+            ));
+        }
     }
 
     #[test]

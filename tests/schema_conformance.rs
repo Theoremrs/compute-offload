@@ -152,6 +152,58 @@ fn crate_serde_output_conforms_to_every_schema() {
 }
 
 #[test]
+fn w1_additive_receipt_and_operation_fields_conform_and_legacy_stays_valid() {
+    use compute_offload::contracts::{CoverageScope, EvidenceClass, QualityPolicy};
+    use compute_offload::executors::{DegradedOutcome, ExecutionReceipt};
+    let mut op = Operation::new("hard", OperationKind::NeuralSynthesis);
+    op.quality_policy = Some(QualityPolicy::PermitDegraded {
+        metric: compute_offload::contracts::OperatorName::new("precision").unwrap(),
+        minimum: compute_offload::contracts::UnitInterval::try_from(0.9).unwrap(),
+    });
+    op.interpretation = json!({"model": "m1", "prompt_version": "p1"});
+    validate(
+        schema!("operation"),
+        "operation with policy",
+        &serde_json::to_value(&op).unwrap(),
+    );
+    let receipt = ExecutionReceipt::finalize_with_model(
+        &op,
+        compute_offload::ExecutorKind::CheapModel,
+        Some("m1".into()),
+        compute_offload::CostEstimate {
+            quality: 0.6,
+            ..Default::default()
+        },
+        json!({"text": "best effort"}),
+    )
+    .with_evidence(vec![EvidenceClass::SemanticJudgment])
+    .with_coverage(CoverageScope::Sampled, 3, Some(10), vec!["sampled".into()])
+    .with_degraded(DegradedOutcome {
+        metric: "precision".into(),
+        minimum: 0.9,
+        achieved: 0.6,
+        reason: "below floor".into(),
+    });
+    assert!(receipt.verify_hash());
+    let wire = serde_json::to_value(&receipt).unwrap();
+    validate(schema!("execution_receipt"), "receipt with evidence", &wire);
+    let legacy = ExecutionReceipt::finalize_with_model(
+        &Operation::new("legacy", OperationKind::NeuralSynthesis),
+        compute_offload::ExecutorKind::CheapModel,
+        None,
+        compute_offload::CostEstimate::default(),
+        json!(true),
+    );
+    let legacy_wire = serde_json::to_value(&legacy).unwrap();
+    assert!(legacy_wire.get("evidence").is_none());
+    assert!(legacy_wire.get("coverage").is_none());
+    validate(schema!("execution_receipt"), "legacy receipt", &legacy_wire);
+    let restored: ExecutionReceipt = serde_json::from_value(wire).unwrap();
+    assert_eq!(restored, receipt);
+    assert!(restored.verify_hash());
+}
+
+#[test]
 fn golden_fixtures_conform_to_their_schemas() {
     let cases = [
         (

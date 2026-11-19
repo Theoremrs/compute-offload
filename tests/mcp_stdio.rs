@@ -393,3 +393,127 @@ fn real_binary_supports_native_mrtr_input_required_and_retry() {
     drop(stdin);
     assert!(wait_bounded(&mut child).success());
 }
+
+#[test]
+fn real_binary_mixed_parents_quality_block_and_evidence_labels_match_library() {
+    use compute_offload::resumable::{execute_until_synthesis, ExecutionOutcome};
+    use compute_offload::{Operation, PlannerConfig};
+    use serde_json::json;
+
+    let operations = json!([
+        {"operation_id": "reach", "kind": "datalog_derivation", "input_key": {"edges": [["a","b"],["b","c"]]}},
+        {"operation_id": "earlier", "kind": "neural_synthesis", "input_key": {"instruction": "name the failing service"}},
+        {"operation_id": "write", "kind": "neural_synthesis", "input_key": {
+            "instruction": "Write the note.",
+            "pairs": {"$from": "reach", "path": "/derived_count"},
+            "earlier_note": {"$from": "earlier", "path": "/text"}
+        }}
+    ]);
+    let typed: Vec<Operation> = serde_json::from_value(operations.clone()).unwrap();
+    let ExecutionOutcome::PendingSynthesis(expected) =
+        execute_until_synthesis(typed, None, PlannerConfig::default())
+    else {
+        panic!("library must pend");
+    };
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_offload-mcp"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn offload-mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let pending = live_call(
+        &mut stdin,
+        &mut stdout,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "execute_plan", "arguments": {"operations": operations}}
+        }),
+    );
+    let structured = &pending["result"]["structuredContent"];
+    assert_eq!(structured["status"], "pending_synthesis");
+    let requests = structured["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), expected.requests.len());
+    for (wire, library) in requests.iter().zip(&expected.requests) {
+        assert_eq!(wire["prompt"].as_str().unwrap(), library.prompt);
+    }
+    let earlier = requests
+        .iter()
+        .find(|request| request["operation_id"] == "earlier")
+        .unwrap();
+    assert_eq!(
+        earlier["prompt"].as_str().unwrap(),
+        expected
+            .requests
+            .iter()
+            .find(|r| r.operation_id == "earlier")
+            .unwrap()
+            .prompt
+    );
+    let resumed = live_call(
+        &mut stdin,
+        &mut stdout,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "resume_plan", "arguments": {
+                "request_state": structured["request_state"],
+                "results": [{"operation_id": "earlier", "output": {"text": "payments is failing"}, "cost": {"quality": 0.9}}]
+            }}
+        }),
+    );
+    let write = &resumed["result"]["structuredContent"]["requests"][0];
+    assert_eq!(write["operation_id"], "write");
+    let prompt = write["prompt"].as_str().unwrap();
+    assert!(prompt.contains("payments is failing"), "{prompt}");
+    assert!(prompt.contains("model_hypothesis"), "{prompt}");
+    assert!(prompt.contains("exact_computation"), "{prompt}");
+    assert!(prompt.contains("pairs: 3"), "{prompt}");
+
+    // Explicit require policy with no qualifying route: typed tool failure, no dispatch.
+    let blocked = live_call(
+        &mut stdin,
+        &mut stdout,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "execute_plan", "arguments": {"operations": [{
+                "operation_id": "hard", "kind": "neural_synthesis", "quality_floor": 0.99,
+                "quality_policy": {"mode": "require", "metric": "precision", "minimum": 0.99},
+                "input_key": {"prompt": "answer"},
+                "candidates": [{"executor": "cheap_model", "model_id": "small", "cost": {"quality": 0.5, "prompt_tokens": 10.0}, "notes": []}]
+            }]}}
+        }),
+    );
+    assert_eq!(blocked["result"]["isError"], true);
+    assert_eq!(
+        blocked["result"]["structuredContent"]["error"]["error"],
+        "quality_policy"
+    );
+    assert_eq!(
+        blocked["result"]["structuredContent"]["error"]["detail"]["blocked_operations"][0]
+            ["operation_id"],
+        "hard"
+    );
+
+    // route_operation labels evidence and never calls a hypothesis exact.
+    let route = live_call(
+        &mut stdin,
+        &mut stdout,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "route_operation", "arguments": {"operations": [
+                {"operation_id": "reach", "kind": "datalog_derivation", "input_key": {"edges": [["a","b"],["b","c"]]}}
+            ]}}
+        }),
+    );
+    let route = &route["result"]["structuredContent"];
+    assert!(route["residual_instruction"]
+        .as_str()
+        .unwrap()
+        .contains("exact over their inputs"));
+    assert_eq!(route["evidence"][0]["evidence"], "exact_computation");
+    assert_eq!(route["evidence"][0]["producer"], "reach");
+    assert_eq!(route["omissions"].as_array().unwrap().len(), 0);
+    drop(stdin);
+    assert!(wait_bounded(&mut child).success());
+}

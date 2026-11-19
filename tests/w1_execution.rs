@@ -592,3 +592,181 @@ fn t10_budget_reserves_before_dispatch_and_reconciles_once() {
     let restored = BudgetLedger::restore(ledger.snapshot()).unwrap();
     assert_eq!(restored.totals(), ledger.totals());
 }
+
+#[test]
+fn t02_failed_producer_and_missing_path_stay_distinct_typed_errors_across_resume() {
+    use compute_offload::binding::BindingError;
+    struct FailingProducer;
+    impl OperationExecutor for FailingProducer {
+        fn supports(&self, kind: &OperationKind) -> bool {
+            *kind == OperationKind::CodeExec
+        }
+        fn execute(&self, op: &Operation, _: &ExecutionContext) -> ExecutionReceipt {
+            ExecutionReceipt::finalize_with_model(
+                op,
+                ExecutorKind::CpuAffordance,
+                None,
+                CostEstimate {
+                    quality: 0.9,
+                    ..CostEstimate::default()
+                },
+                json!({"error": "provider outage"}),
+            )
+        }
+    }
+    let mut registry = ExecutorRegistry::with_default_cpu_arms();
+    registry.register(Box::new(FailingProducer));
+    let producer = Operation {
+        input_key: json!({}),
+        ..Operation::new("upstream", OperationKind::CodeExec)
+    };
+    let consumer = synthesis(
+        "write",
+        json!({"instruction": "explain", "value": {"$from": "upstream", "path": "/answer"}}),
+    );
+    // A declared dependency on a ghost keeps the step in the plan; its binding
+    // target is unknown, which is a different typed error than a failed producer.
+    let mut missing = synthesis(
+        "missing",
+        json!({"instruction": "explain", "value": {"$from": "ghost", "path": "/answer"}}),
+    );
+    missing.dependencies = vec!["ghost".into()];
+    let ExecutionOutcome::Failed(failure) = execute_until_synthesis_with(
+        vec![producer.clone(), consumer.clone(), missing],
+        None,
+        PlannerConfig::default(),
+        &registry,
+        &OperationPlanner::new(PlannerConfig::default()),
+    ) else {
+        panic!("unknown dependency must be a typed failure");
+    };
+    assert!(matches!(
+        failure.error,
+        compute_offload::resumable::ExecutionError::DependencyDeadlock { .. }
+    ));
+    let ExecutionOutcome::Complete(run) = execute_until_synthesis_with(
+        vec![producer, consumer],
+        None,
+        PlannerConfig::default(),
+        &registry,
+        &OperationPlanner::new(PlannerConfig::default()),
+    ) else {
+        panic!("expected complete run with typed consumer failures");
+    };
+    let consumer = run
+        .receipts
+        .iter()
+        .find(|receipt| receipt.operation_id == "write")
+        .unwrap();
+    assert_eq!(
+        consumer.error,
+        Some(BindingError::ProducerFailed {
+            operation_id: "upstream".into()
+        })
+    );
+    assert_eq!(consumer.cost.quality, 0.0);
+    let receipts = BTreeMap::from([("upstream".to_string(), run.receipts[0].clone())]);
+    assert!(matches!(
+        compute_offload::binding::resolve_bindings(&json!({"$from": "ghost", "path": ""}), &receipts),
+        Err(BindingError::UnknownProducer { operation_id }) if operation_id == "ghost"
+    ));
+}
+
+#[test]
+fn t10_run_with_budget_refuses_before_dispatch_and_records_reconciled_spend() {
+    struct CountingModel;
+    static DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+    impl OperationExecutor for CountingModel {
+        fn supports(&self, kind: &OperationKind) -> bool {
+            *kind == OperationKind::NeuralSynthesis
+        }
+        fn execute(&self, op: &Operation, _: &ExecutionContext) -> ExecutionReceipt {
+            DISPATCHES.fetch_add(1, Ordering::SeqCst);
+            ExecutionReceipt::finalize_with_model(
+                op,
+                ExecutorKind::CheapModel,
+                Some("cheap-model".into()),
+                CostEstimate {
+                    prompt_tokens: 30.0,
+                    completion_tokens: 5.0,
+                    quality: 0.9,
+                    ..CostEstimate::default()
+                },
+                json!({"text": "ok"}),
+            )
+        }
+    }
+    let mut registry = ExecutorRegistry::with_default_cpu_arms();
+    registry.register(Box::new(CountingModel));
+    let config = PlannerConfig {
+        budget: Some(compute_offload::budget::BudgetLimits {
+            max_prompt_tokens: Some(250.0),
+            max_calls: Some(1),
+            pricing_version: Some("2026-07".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let first = synthesis("a", json!({"prompt": "one"}));
+    let second = synthesis("b", json!({"prompt": "two"}));
+    let run = execute_operations_with_registry(vec![first, second], None, config, &registry);
+    assert_eq!(
+        DISPATCHES.load(Ordering::SeqCst),
+        1,
+        "second call must be refused before dispatch"
+    );
+    let refused = run
+        .receipts
+        .iter()
+        .find(|receipt| receipt.operation_id == "b")
+        .unwrap();
+    assert!(
+        refused.output["budget_refused"].is_object(),
+        "{}",
+        refused.output
+    );
+    let budget = run.budget.expect("budget snapshot");
+    assert_eq!(budget.reservations.len(), 1);
+    let totals = compute_offload::budget::BudgetLedger::restore(budget)
+        .unwrap()
+        .totals();
+    assert_eq!(totals.reconciled_events, 1);
+    assert_eq!(totals.observed_prompt_tokens, 30.0);
+    assert!(totals.priced_dollars > 0.0);
+    assert_eq!(totals.in_flight, 0);
+}
+
+#[test]
+fn t03_exploratory_default_keeps_v0_advisory_floor_behavior() {
+    let mut op = synthesis("soft", json!({"prompt": "answer"}));
+    op.quality_floor = 0.99;
+    let plan = OperationPlanner::new(PlannerConfig::default()).plan(vec![op.clone()]);
+    assert!(plan.steps[0].blocked.is_none());
+    assert!(!plan.steps[0].quality_floor_met);
+    let run = execute_operations_with_registry(
+        vec![op],
+        None,
+        PlannerConfig::default(),
+        &host_registry(),
+    );
+    assert_eq!(run.receipts[0].cost.quality, 0.9);
+    assert!(run.receipts[0].degraded.is_none());
+    assert!(run.receipts[0].output.get("blocked").is_none());
+}
+
+#[test]
+fn t04_legacy_cache_entry_without_quality_never_claims_perfect_quality() {
+    let op = synthesis("legacy", json!({"prompt": "answer"}));
+    let mut cache = InMemoryComputationCache::default();
+    cache.put(&op, 3, json!({"answer": "old"}), json!({}));
+    let planner = OperationPlanner::new(PlannerConfig {
+        graph_version: 3,
+        ..Default::default()
+    })
+    .with_cache(cache);
+    let run = execute_operations_with_planner(vec![op], None, &planner, &host_registry());
+    let hit = &run.receipts[0];
+    assert_eq!(hit.executor, ExecutorKind::Cache);
+    assert_eq!(hit.cost.quality, 0.0);
+    assert_eq!(hit.evidence, vec![EvidenceClass::Unresolved]);
+}
