@@ -1,0 +1,71 @@
+{
+  "code_revision": "7dfbb1528a8b2b212c185ba49df2f1f4e10cfd6d",
+  "platform": "macOS arm64",
+  "evidence_class": "local_runtime_tests_and_real_binary_stdio",
+  "checks": [
+    {
+      "command": "cargo test --locked",
+      "toolchain": "1.97.1",
+      "status": "passed",
+      "passed": 191,
+      "ignored": 2
+    },
+    {
+      "command": "cargo test --locked --no-default-features",
+      "toolchain": "1.97.1",
+      "status": "passed",
+      "passed": 175,
+      "ignored": 2
+    },
+    {
+      "command": "cargo +1.96.1 test --locked",
+      "toolchain": "1.96.1",
+      "status": "passed",
+      "passed": 191,
+      "ignored": 2
+    },
+    {
+      "command": "cargo +1.96.1 test --locked --no-default-features",
+      "toolchain": "1.96.1",
+      "status": "passed",
+      "passed": 175,
+      "ignored": 2
+    },
+    {
+      "command": "cargo test --locked --manifest-path bench/Cargo.toml",
+      "toolchain": "1.97.1 and 1.96.1",
+      "status": "passed",
+      "passed": 7
+    }
+  ],
+  "additional_checks": {
+    "clippy_root_default_and_no_default": "passed -D warnings",
+    "clippy_bench": "passed -D warnings",
+    "fmt": "passed",
+    "rustdoc": "passed -D warnings",
+    "mixed_workload_example": "passed",
+    "planner_contract_example": "passed",
+    "mcp_stdio_parity": "passed"
+  },
+  "quality_tools": {
+    "crapper": "new/changed functions < 10; legacy SMT/predicate/graph/MCP-loop functions above 10 untouched",
+    "dryer": {
+      "threshold": 0.8,
+      "duplicates": 0
+    },
+    "mutator": {
+      "context_budget_binding_resumable": "all executed sites killed",
+      "executors_changed_functions": "killed",
+      "executors_untouched_survivors": "predicate/reliability/SMT"
+    }
+  },
+  "not_established": [
+    "real LOTUS/Palimpzest execution",
+    "Aries migration",
+    "Theorem cutover",
+    "live provider leases and recursive budget sharing",
+    "actual tokenizer counting",
+    "calibration authenticity",
+    "cross-process worker restart with corpus/inference services"
+  ]
+}
