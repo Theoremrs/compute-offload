@@ -8,15 +8,16 @@ use std::sync::Arc;
 use compute_offload::context::{ContextPacket, ResolvedContext};
 use compute_offload::contracts::{CoverageScope, EvidenceClass, QualityPolicy};
 use compute_offload::executors::{
-    execute_operations_with_planner, execute_operations_with_registry, ExecutionContext,
-    ExecutionReceipt, ExecutorRegistry, OperationExecutor,
+    execute_operations_with_planner, execute_operations_with_registry,
+    execute_operations_with_services, ExecutionContext, ExecutionReceipt, ExecutorRegistry,
+    OperationExecutor,
 };
 use compute_offload::resumable::{
     execute_until_synthesis_with, resume_plan_with, ExecutionOutcome, SynthesisResult,
 };
 use compute_offload::{
-    CostEstimate, ExecutorKind, InMemoryComputationCache, Operation, OperationKind,
-    OperationPlanner, PhysicalCandidate, PlannerConfig,
+    CostEstimate, ExecutorKind, InMemoryComputationCache, LearnedRegistry, Operation,
+    OperationKind, OperationPlanner, PhysicalCandidate, PlannerConfig,
 };
 use serde_json::{json, Value};
 
@@ -1114,6 +1115,142 @@ fn t05_resume_runs_cache_learned_and_solver_override_arms_after_restart() {
 }
 
 #[test]
+fn t05_deadlock_and_quality_block_reports_list_only_unfinished_steps() {
+    use compute_offload::resumable::{ExecutionError, ExecutionOutcome};
+    // "done" completes; "mid" depends on it and on a ghost; "stuck" depends on
+    // a ghost; "later" depends on stuck.
+    let done = exact_producer();
+    let mut mid = Operation {
+        input_key: json!({"rows": [1], "predicate": {"op": ">", "value": 0}}),
+        ..Operation::new("mid", OperationKind::PredicateFilter)
+    };
+    mid.dependencies = vec!["reach".into(), "ghost".into()];
+    let mut stuck = Operation {
+        input_key: json!({"rows": [1], "predicate": {"op": ">", "value": 0}}),
+        ..Operation::new("stuck", OperationKind::PredicateFilter)
+    };
+    stuck.dependencies = vec!["ghost".into()];
+    let later = Operation {
+        dependencies: vec!["stuck".into()],
+        ..synthesis("later", json!({"prompt": "x"}))
+    };
+    let ExecutionOutcome::Failed(failure) = execute_until_synthesis_with(
+        vec![done, mid, stuck, later],
+        None,
+        PlannerConfig::default(),
+        &host_registry(),
+        &OperationPlanner::new(PlannerConfig::default()),
+    ) else {
+        panic!("expected deadlock")
+    };
+    let ExecutionError::DependencyDeadlock { blocked_operations } = failure.error else {
+        panic!("expected deadlock error")
+    };
+    let ids: Vec<&str> = blocked_operations
+        .iter()
+        .map(|b| b.operation_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["mid", "stuck", "later"],
+        "completed steps are not listed"
+    );
+    assert_eq!(
+        failure.run.receipts.len(),
+        1,
+        "only the completed step has a receipt"
+    );
+    assert_eq!(
+        blocked_operations[0].unsatisfied_dependencies,
+        vec!["ghost".to_string()],
+        "satisfied dependencies are excluded"
+    );
+    assert_eq!(
+        blocked_operations[1].unsatisfied_dependencies,
+        vec!["ghost".to_string()]
+    );
+    assert_eq!(
+        blocked_operations[2].unsatisfied_dependencies,
+        vec!["stuck".to_string()]
+    );
+    assert!(failure
+        .run
+        .receipts
+        .iter()
+        .any(|r| r.operation_id == "reach"));
+
+    // A blocked step downstream of completed exact work: only the blocked
+    // one is reported, and the completed receipt is retained.
+    let mut hard2 = synthesis(
+        "hard2",
+        json!({"prompt": "answer", "pairs": {"$from": "reach", "path": "/derived_count"}}),
+    );
+    hard2.quality_policy = Some(QualityPolicy::Require {
+        metric: compute_offload::contracts::OperatorName::new("precision").unwrap(),
+        minimum: compute_offload::contracts::UnitInterval::try_from(0.99).unwrap(),
+    });
+    hard2.candidates = vec![PhysicalCandidate::model(
+        ExecutorKind::CheapModel,
+        "m",
+        CostEstimate {
+            quality: 0.5,
+            ..Default::default()
+        },
+    )];
+    let ExecutionOutcome::Blocked(failure) = execute_until_synthesis_with(
+        vec![exact_producer(), hard2],
+        None,
+        PlannerConfig::default(),
+        &host_registry(),
+        &OperationPlanner::new(PlannerConfig::default()),
+    ) else {
+        panic!("expected quality block after exact work")
+    };
+    let ExecutionError::QualityPolicy { blocked_operations } = failure.error else {
+        panic!("expected quality error")
+    };
+    assert_eq!(blocked_operations.len(), 1);
+    assert_eq!(blocked_operations[0].operation_id, "hard2");
+    eprintln!(
+        "receipts: {:?}",
+        failure
+            .run
+            .receipts
+            .iter()
+            .map(|r| (&r.operation_id, &r.output))
+            .collect::<Vec<_>>()
+    );
+    eprintln!(
+        "steps: {:?}",
+        failure
+            .run
+            .plan
+            .steps
+            .iter()
+            .map(|s| (
+                &s.operation.operation_id,
+                &s.operation.dependencies,
+                &s.blocked
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert!(failure
+        .run
+        .receipts
+        .iter()
+        .any(|r| r.operation_id == "reach"));
+    assert_eq!(
+        failure
+            .run
+            .receipts
+            .iter()
+            .filter(|r| r.operation_id == "hard2")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn t10_pending_synthesis_budget_refusal_cancels_sibling_reservations() {
     use compute_offload::budget::{BudgetLedger, BudgetLimits};
     let config = PlannerConfig {
@@ -1148,6 +1285,17 @@ fn t10_pending_synthesis_budget_refusal_cancels_sibling_reservations() {
         totals.unresolved_in_flight, 1,
         "the sibling reservation stays visible as cancelled exposure"
     );
+    assert_eq!(
+        failure.run.plan.steps.len(),
+        2,
+        "the refused run keeps its plan"
+    );
+    assert!(failure
+        .run
+        .ledger
+        .entries
+        .iter()
+        .any(|e| e.operation_id == "b"));
 }
 
 #[test]
@@ -1216,7 +1364,77 @@ fn executor_preference_rank_orders_cache_before_models() {
     };
     let plan = OperationPlanner::new(PlannerConfig::default()).plan(vec![cache_op]);
     assert_eq!(plan.steps[0].selected.executor, ExecutorKind::Cache);
-    assert_eq!(ranked.len(), 6);
+    // Equal-cost ties resolve by preference rank across every arm.
+    let cost = CostEstimate {
+        quality: 0.9,
+        ..Default::default()
+    };
+    for (preferred, other) in ranked.iter().zip(ranked.iter().skip(1)) {
+        let op = Operation {
+            candidates: vec![
+                PhysicalCandidate {
+                    executor: other.clone(),
+                    affordance_id: None,
+                    model_id: None,
+                    cost,
+                    notes: vec![],
+                },
+                PhysicalCandidate {
+                    executor: preferred.clone(),
+                    affordance_id: None,
+                    model_id: None,
+                    cost,
+                    notes: vec![],
+                },
+            ],
+            ..synthesis(
+                if matches!(preferred, ExecutorKind::Learned { .. }) {
+                    "tie-learned"
+                } else {
+                    "tie"
+                },
+                json!({"prompt": "x"}),
+            )
+        };
+        let mut learned = LearnedRegistry::default();
+        learned.register(Arc::new(TieLearned)).unwrap();
+        let planner =
+            OperationPlanner::new(PlannerConfig::default()).with_learned_registry(learned);
+        let plan = planner.plan(vec![op]);
+        assert_eq!(
+            plan.steps[0].selected.executor, *preferred,
+            "{preferred:?} vs {other:?}"
+        );
+    }
+}
+
+struct TieLearned;
+impl compute_offload::LearnedExecutor for TieLearned {
+    fn id(&self) -> &str {
+        "l"
+    }
+    fn version(&self) -> &str {
+        "v"
+    }
+    fn accepts(&self, op: &Operation) -> bool {
+        op.operation_id == "tie-learned"
+    }
+    fn parameter_count(&self) -> u64 {
+        1
+    }
+    fn prior_confidence(&self, _: &Operation) -> f64 {
+        0.9
+    }
+    fn run(
+        &self,
+        _: &Operation,
+        _: &compute_offload::BoundInputs,
+    ) -> compute_offload::LearnedOutput {
+        compute_offload::LearnedOutput {
+            value: json!({}),
+            raw_confidence: 0.9,
+        }
+    }
 }
 
 #[test]
@@ -1318,5 +1536,642 @@ fn t03_require_with_qualifying_route_and_nonfinite_quality_are_decided_before_di
     assert!(
         run.receipts[0].degraded.is_none(),
         "echo fixture quality 0.9 meets the minimum"
+    );
+}
+
+#[test]
+fn relation_lines_require_two_string_endpoints_and_nonempty_rows() {
+    let receipts = BTreeMap::from([(
+        "p".to_string(),
+        ExecutionReceipt::finalize_with_model(
+            &exact_producer(),
+            ExecutorKind::CpuAffordance,
+            None,
+            CostEstimate {
+                quality: 1.0,
+                ..Default::default()
+            },
+            json!({}),
+        ),
+    )]);
+    for (value, expected_lines) in [
+        (json!([["a", "b"], ["c", "d"]]), 2),
+        (json!([["a", 1]]), 1),            // not a relation: one JSON line
+        (json!([["a"]]), 1),               // single-column rows are not pairs
+        (json!([]), 1),                    // empty array renders as one line
+        (json!([["a", "b", "extra"]]), 1), // projection keeps first two endpoints
+    ] {
+        let declared = json!({"rows": {"$from": "p", "path": ""}});
+        let resolved = json!({"rows": value});
+        let context = ResolvedContext::from_resolved_input(&declared, &resolved, &receipts);
+        if expected_lines == 2 {
+            assert_eq!(
+                context
+                    .facts
+                    .iter()
+                    .map(|f| f.line.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["rows: a,b", "rows: c,d"]
+            );
+        } else if value == json!([["a", "b", "extra"]]) {
+            assert_eq!(context.facts[0].line, "rows: a,b");
+        } else {
+            assert_eq!(context.facts.len(), 1);
+            assert!(
+                context.facts[0].line.starts_with("rows: ["),
+                "{}",
+                context.facts[0].line
+            );
+        }
+    }
+}
+
+#[test]
+fn budget_boundaries_are_inclusive_and_reservation_identity_is_unique() {
+    use compute_offload::budget::{BudgetLedger, BudgetLimits, ReservationState, SpendKind};
+    let ledger = BudgetLedger::new(BudgetLimits {
+        max_calls: Some(2),
+        max_concurrent: Some(2),
+        ..Default::default()
+    });
+    let a = ledger
+        .reserve(
+            "a",
+            SpendKind::Synthesis,
+            CostEstimate {
+                prompt_tokens: 1.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let b = ledger
+        .reserve(
+            "a",
+            SpendKind::Retry,
+            CostEstimate {
+                prompt_tokens: 1.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(
+        a.reservation_id, b.reservation_id,
+        "sequence distinguishes retries of one operation"
+    );
+    assert_eq!(a.invocation_id, "a");
+    assert_eq!(ledger.state(&a), Some(ReservationState::InFlight));
+    let fresh = BudgetLedger::new(BudgetLimits {
+        max_calls: Some(1),
+        ..Default::default()
+    });
+    fresh
+        .reserve("first", SpendKind::Synthesis, CostEstimate::default())
+        .unwrap();
+    assert!(
+        fresh
+            .reserve("second", SpendKind::Synthesis, CostEstimate::default())
+            .is_err(),
+        "a fresh ledger starts with zero calls"
+    );
+    assert!(
+        ledger
+            .reserve("c", SpendKind::Synthesis, CostEstimate::default())
+            .is_err(),
+        "third call exceeds max_calls=2"
+    );
+    let totals = ledger.totals();
+    assert_eq!(totals.in_flight, 2);
+    assert_eq!(totals.calls, 2);
+    assert_eq!(totals.reserved_prompt_tokens, 2.0);
+    assert_eq!(totals.unresolved_in_flight, 0);
+    assert_eq!(totals.reconciled_events, 0);
+    // Concurrency limit counts only in-flight, not reconciled work.
+    let receipt = ExecutionReceipt::finalize_with_model(
+        &synthesis("a", Value::Null),
+        ExecutorKind::CheapModel,
+        None,
+        CostEstimate {
+            prompt_tokens: 1.0,
+            ..Default::default()
+        },
+        json!({}),
+    );
+    ledger.reconcile(&a, &receipt).unwrap();
+    let c = ledger.reserve("c", SpendKind::Synthesis, CostEstimate::default());
+    assert!(c.is_err(), "calls limit still applies after reconcile");
+    let concurrent = BudgetLedger::new(BudgetLimits {
+        max_concurrent: Some(2),
+        ..Default::default()
+    });
+    let x = concurrent
+        .reserve(
+            "x",
+            SpendKind::ExactWork,
+            CostEstimate {
+                cpu_ms: 5.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let x2 = concurrent
+        .reserve("x2", SpendKind::ExactWork, CostEstimate::default())
+        .unwrap();
+    assert_eq!(
+        concurrent.totals().in_flight,
+        2,
+        "two in-flight reservations reach but do not exceed the limit"
+    );
+    assert!(matches!(
+        concurrent.reserve("y", SpendKind::ExactWork, CostEstimate::default()),
+        Err(compute_offload::budget::BudgetError::ConcurrencyExceeded {
+            in_flight: 2,
+            limit: 2
+        })
+    ));
+    concurrent.cancel(&x2).unwrap();
+    concurrent.write_off(&x2).unwrap();
+    let exact_receipt = ExecutionReceipt::finalize_with_model(
+        &Operation::new("x", OperationKind::PredicateFilter),
+        ExecutorKind::CpuAffordance,
+        None,
+        CostEstimate {
+            cpu_ms: 7.0,
+            ..Default::default()
+        },
+        json!({}),
+    )
+    .with_unobserved_cpu();
+    concurrent.reconcile(&x, &exact_receipt).unwrap();
+    let totals = concurrent.totals();
+    assert_eq!(totals.observed_cpu_ms, 0.0);
+    assert_eq!(totals.unobserved_cpu_ms_estimated, 5.0);
+    assert_eq!(totals.unpriced_events, 1);
+    concurrent
+        .reserve("y", SpendKind::ExactWork, CostEstimate::default())
+        .unwrap();
+    // write_off only clears cancelled exposure, never in-flight or reconciled.
+    let y = concurrent
+        .snapshot()
+        .reservations
+        .into_iter()
+        .find(|r| r.reservation.operation_id == "y")
+        .unwrap()
+        .reservation;
+    concurrent.write_off(&y).unwrap();
+    assert_eq!(concurrent.state(&y), Some(ReservationState::InFlight));
+    concurrent.cancel(&y).unwrap();
+    concurrent.write_off(&y).unwrap();
+    assert_eq!(concurrent.totals().cancelled_exposure_prompt_tokens, 0.0);
+    assert_eq!(
+        concurrent.totals().unresolved_in_flight,
+        2,
+        "x2 and y were both cancelled and written off"
+    );
+    // A cancelled reservation can still be reconciled when the outcome arrives.
+    let z = concurrent
+        .reserve(
+            "z",
+            SpendKind::ExactWork,
+            CostEstimate {
+                prompt_tokens: 3.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    concurrent.cancel(&z).unwrap();
+    assert_eq!(concurrent.totals().cancelled_exposure_prompt_tokens, 3.0);
+    concurrent.reconcile(&z, &receipt).unwrap();
+    let totals = concurrent.totals();
+    assert_eq!(totals.cancelled_exposure_prompt_tokens, 0.0);
+    assert_eq!(totals.reconciled_events, 2);
+}
+
+#[test]
+fn receipt_hash_binds_every_additive_evidence_field() {
+    use compute_offload::contracts::{QualityEvidence, ReceiptId, UnitInterval};
+    use compute_offload::executors::DegradedOutcome;
+    let op = synthesis("h", Value::Null);
+    let base = ExecutionReceipt::finalize_with_model(
+        &op,
+        ExecutorKind::CheapModel,
+        Some("m".into()),
+        CostEstimate {
+            quality: 0.6,
+            ..Default::default()
+        },
+        json!({"text": "x"}),
+    );
+    let with_evidence = base
+        .clone()
+        .with_evidence(vec![EvidenceClass::SemanticJudgment]);
+    let with_reports = base
+        .clone()
+        .with_quality_reports(vec![QualityEvidence::RawConfidence {
+            value: UnitInterval::try_from(0.6).unwrap(),
+        }]);
+    let with_coverage =
+        base.clone()
+            .with_coverage(CoverageScope::Sampled, 1, Some(2), vec!["half".into()]);
+    let with_degraded = base.clone().with_degraded(DegradedOutcome {
+        metric: "precision".into(),
+        minimum: 0.9,
+        achieved: 0.6,
+        reason: "below".into(),
+    });
+    let calibrated = base
+        .clone()
+        .with_quality_reports(vec![QualityEvidence::CalibratedEstimate {
+            metric: compute_offload::contracts::OperatorName::new("precision").unwrap(),
+            value: UnitInterval::try_from(0.6).unwrap(),
+            calibration: ReceiptId::new("cal-1").unwrap(),
+        }]);
+    for receipt in [
+        &with_evidence,
+        &with_reports,
+        &with_coverage,
+        &with_degraded,
+        &calibrated,
+    ] {
+        assert!(receipt.verify_hash());
+        assert_ne!(
+            receipt.receipt_hash, base.receipt_hash,
+            "additive field must change the hash"
+        );
+        let mut tampered = receipt.clone();
+        tampered.receipt_hash = base.receipt_hash.clone();
+        assert!(
+            !tampered.verify_hash(),
+            "dropping an additive field must fail verification"
+        );
+    }
+    // Empty additive collections keep the legacy hash.
+    let empty = base
+        .clone()
+        .with_evidence(vec![])
+        .with_quality_reports(vec![]);
+    assert_eq!(empty.receipt_hash, base.receipt_hash);
+    assert!(base.verify_hash());
+}
+
+#[test]
+fn budget_kind_follows_the_selected_route_and_operation_kind() {
+    use compute_offload::budget::{BudgetLedger, BudgetLimits, SpendKind};
+    let ledger = BudgetLedger::new(BudgetLimits::default());
+    // A synthesis operation routed to a cache arm still reserves as synthesis.
+    let mut op = synthesis("s", json!({"prompt": "x"}));
+    op.candidates = vec![PhysicalCandidate::model(
+        ExecutorKind::CheapModel,
+        "m",
+        CostEstimate::default(),
+    )];
+    let mut cache = InMemoryComputationCache::default();
+    let stored = ExecutionReceipt::finalize_with_model(
+        &op,
+        ExecutorKind::CheapModel,
+        Some("m".into()),
+        CostEstimate {
+            quality: 0.9,
+            ..Default::default()
+        },
+        json!({"text": "cached"}),
+    );
+    cache.put_receipt(&op, 0, &stored);
+    let planner = OperationPlanner::new(PlannerConfig::default()).with_cache(cache);
+    let run =
+        execute_operations_with_services(vec![op], None, &planner, &host_registry(), Some(&ledger));
+    assert_eq!(run.receipts[0].executor, ExecutorKind::Cache);
+    // Cache arm does not reserve.
+    assert_eq!(ledger.totals().calls, 0);
+    // A synthesis-kind operation whose selected arm is a learned executor
+    // still reserves as synthesis, because the operation kind is model work.
+    let mut learned_synth = synthesis("ls", json!({"prompt": "x"}));
+    learned_synth.candidates = vec![PhysicalCandidate {
+        executor: ExecutorKind::Learned {
+            executor_id: "synth-learned".into(),
+            version: "v1".into(),
+        },
+        affordance_id: None,
+        model_id: None,
+        cost: CostEstimate {
+            quality: 0.9,
+            ..Default::default()
+        },
+        notes: vec![],
+    }];
+    let mut learned = LearnedRegistry::default();
+    learned.register(Arc::new(SynthLearned)).unwrap();
+    let lp = OperationPlanner::new(PlannerConfig::default()).with_learned_registry(learned);
+    let run = execute_operations_with_services(
+        vec![learned_synth],
+        None,
+        &lp,
+        &ExecutorRegistry::with_default_cpu_arms(),
+        Some(&ledger),
+    );
+    assert!(matches!(
+        run.receipts[0].executor,
+        ExecutorKind::Learned { .. }
+    ));
+    assert_eq!(
+        ledger
+            .snapshot()
+            .reservations
+            .last()
+            .unwrap()
+            .reservation
+            .kind,
+        SpendKind::Synthesis
+    );
+    let mut code = Operation {
+        input_key: json!({"prompt": "x"}),
+        ..Operation::new("c", OperationKind::NeuralSynthesis)
+    };
+    code.candidates = vec![PhysicalCandidate::model(
+        ExecutorKind::CheapModel,
+        "m",
+        CostEstimate {
+            prompt_tokens: 5.0,
+            quality: 0.9,
+            ..Default::default()
+        },
+    )];
+    let run = execute_operations_with_services(
+        vec![code],
+        None,
+        &OperationPlanner::new(PlannerConfig::default()),
+        &host_registry(),
+        Some(&ledger),
+    );
+    assert_eq!(run.receipts[0].executor, ExecutorKind::CheapModel);
+    let snapshot = ledger.snapshot();
+    assert_eq!(snapshot.reservations.len(), 2);
+    assert_eq!(
+        snapshot.reservations[1].reservation.kind,
+        SpendKind::Synthesis
+    );
+    // An exact route reserves as exact work.
+    let run = execute_operations_with_services(
+        vec![exact_producer()],
+        None,
+        &OperationPlanner::new(PlannerConfig::default()),
+        &host_registry(),
+        Some(&ledger),
+    );
+    assert_eq!(run.receipts[0].executor, ExecutorKind::CpuAffordance);
+    let snapshot = ledger.snapshot();
+    let exact = snapshot
+        .reservations
+        .iter()
+        .find(|r| r.reservation.operation_id == "reach")
+        .unwrap();
+    assert_eq!(exact.reservation.kind, SpendKind::ExactWork);
+}
+
+struct CodeExecHostModel;
+impl OperationExecutor for CodeExecHostModel {
+    fn supports(&self, kind: &OperationKind) -> bool {
+        *kind == OperationKind::CodeExec
+    }
+    fn execute(&self, op: &Operation, _: &ExecutionContext) -> ExecutionReceipt {
+        ExecutionReceipt::finalize_with_model(
+            op,
+            ExecutorKind::ExpensiveModel,
+            Some("frontier".into()),
+            CostEstimate {
+                quality: 0.99,
+                ..Default::default()
+            },
+            op.input_key.clone(),
+        )
+    }
+}
+
+struct SynthLearned;
+impl compute_offload::LearnedExecutor for SynthLearned {
+    fn id(&self) -> &str {
+        "synth-learned"
+    }
+    fn version(&self) -> &str {
+        "v1"
+    }
+    fn accepts(&self, op: &Operation) -> bool {
+        op.kind == OperationKind::NeuralSynthesis
+    }
+    fn parameter_count(&self) -> u64 {
+        1
+    }
+    fn prior_confidence(&self, _: &Operation) -> f64 {
+        0.9
+    }
+    fn run(
+        &self,
+        _: &Operation,
+        _: &compute_offload::BoundInputs,
+    ) -> compute_offload::LearnedOutput {
+        compute_offload::LearnedOutput {
+            value: json!({"text": "ok"}),
+            raw_confidence: 0.9,
+        }
+    }
+}
+
+#[test]
+fn learned_handoff_boundary_at_exactly_the_floor_does_not_hand_off() {
+    use compute_offload::executors::learned::BoundInputs;
+    use compute_offload::{LearnedExecutor, LearnedOutput, LearnedRegistry};
+    struct AtFloor;
+    impl LearnedExecutor for AtFloor {
+        fn id(&self) -> &str {
+            "at-floor"
+        }
+        fn version(&self) -> &str {
+            "v1"
+        }
+        fn accepts(&self, op: &Operation) -> bool {
+            op.kind == OperationKind::CodeExec
+        }
+        fn parameter_count(&self) -> u64 {
+            1
+        }
+        fn prior_confidence(&self, _: &Operation) -> f64 {
+            0.8
+        }
+        fn run(&self, _: &Operation, _: &BoundInputs) -> LearnedOutput {
+            LearnedOutput {
+                value: json!({"ok": true}),
+                raw_confidence: 0.8,
+            }
+        }
+    }
+    let mut learned = LearnedRegistry::default();
+    learned.register(Arc::new(AtFloor)).unwrap();
+    let planner = OperationPlanner::new(PlannerConfig::default()).with_learned_registry(learned);
+    let mut op = Operation {
+        input_key: json!({}),
+        quality_floor: 0.8,
+        ..Operation::new("c", OperationKind::CodeExec)
+    };
+    op.candidates = vec![PhysicalCandidate::model(
+        ExecutorKind::ExpensiveModel,
+        "frontier",
+        CostEstimate {
+            quality: 0.99,
+            prompt_tokens: 1000.0,
+            ..Default::default()
+        },
+    )];
+    let run = execute_operations_with_planner(vec![op], None, &planner, &host_registry());
+    assert_eq!(
+        run.receipts.len(),
+        1,
+        "fitness equal to the floor is accepted without handoff"
+    );
+    assert!(matches!(
+        run.receipts[0].executor,
+        ExecutorKind::Learned { .. }
+    ));
+    assert_eq!(run.receipts[0].output, json!({"ok": true}));
+}
+
+#[test]
+fn quality_reports_and_cpu_observation_change_the_hash_only_when_present() {
+    use compute_offload::contracts::{QualityEvidence, UnitInterval};
+    let op = synthesis("q", Value::Null);
+    let base = ExecutionReceipt::finalize_with_model(
+        &op,
+        ExecutorKind::CheapModel,
+        None,
+        CostEstimate::default(),
+        json!({}),
+    );
+    let reports = base
+        .clone()
+        .with_quality_reports(vec![QualityEvidence::RawConfidence {
+            value: UnitInterval::try_from(0.5).unwrap(),
+        }]);
+    assert_ne!(reports.receipt_hash, base.receipt_hash);
+    let mut stripped = reports.clone();
+    stripped.quality_reports = vec![];
+    assert!(
+        !stripped.verify_hash(),
+        "removing reports without resealing fails"
+    );
+    // A receipt whose stored hash was computed without the reports must not
+    // verify once reports are present, even under the legacy encoding.
+    let mut forged = base.clone();
+    forged.quality_reports = reports.quality_reports.clone();
+    assert!(!forged.verify_hash());
+    let unobserved = base.clone().with_unobserved_cpu();
+    assert_ne!(unobserved.receipt_hash, base.receipt_hash);
+    assert!(unobserved.verify_hash());
+}
+
+#[test]
+fn non_cache_selected_arm_never_reuses_a_fresh_cache_entry() {
+    // The cache holds a fresh entry, but the operation declares only a model
+    // arm with a higher quality; the planner picks the model, not the cache.
+    let mut op = synthesis("nc", json!({"prompt": "x"}));
+    op.quality_floor = 0.8;
+    op.candidates = vec![PhysicalCandidate::model(
+        ExecutorKind::ExpensiveModel,
+        "m",
+        CostEstimate {
+            quality: 0.95,
+            prompt_tokens: 1000.0,
+            ..Default::default()
+        },
+    )];
+    let mut cache = InMemoryComputationCache::default();
+    let stored = ExecutionReceipt::finalize_with_model(
+        &op,
+        ExecutorKind::CheapModel,
+        Some("m".into()),
+        CostEstimate {
+            quality: 0.6,
+            ..Default::default()
+        },
+        json!({"text": "cached"}),
+    );
+    cache.put_receipt(&op, 0, &stored);
+    let planner = OperationPlanner::new(PlannerConfig::default()).with_cache(cache);
+    let run = execute_operations_with_planner(vec![op], None, &planner, &host_registry());
+    assert_ne!(run.receipts[0].executor, ExecutorKind::Cache);
+    assert_eq!(run.receipts[0].output, json!({"received": {"prompt": "x"}}));
+    assert_ne!(
+        run.receipts[0].output,
+        json!({"text": "cached"}),
+        "a non-cache arm must not read the cache entry"
+    );
+}
+
+#[test]
+fn learned_fitness_just_below_the_floor_hands_off_even_by_epsilon() {
+    use compute_offload::executors::learned::BoundInputs;
+    use compute_offload::{LearnedExecutor, LearnedOutput, LearnedRegistry};
+    struct JustBelow;
+    impl LearnedExecutor for JustBelow {
+        fn id(&self) -> &str {
+            "just-below"
+        }
+        fn version(&self) -> &str {
+            "v1"
+        }
+        fn accepts(&self, op: &Operation) -> bool {
+            op.kind == OperationKind::CodeExec
+        }
+        fn parameter_count(&self) -> u64 {
+            1
+        }
+        fn prior_confidence(&self, _: &Operation) -> f64 {
+            0.9
+        }
+        fn estimated_cost(&self, _: &Operation) -> CostEstimate {
+            CostEstimate {
+                prompt_tokens: 1.0,
+                ..Default::default()
+            }
+        }
+        fn run(&self, _: &Operation, _: &BoundInputs) -> LearnedOutput {
+            LearnedOutput {
+                value: json!({"ok": false}),
+                raw_confidence: 0.5,
+            }
+        }
+    }
+    let mut learned = LearnedRegistry::default();
+    learned.register(Arc::new(JustBelow)).unwrap();
+    let planner = OperationPlanner::new(PlannerConfig::default()).with_learned_registry(learned);
+    // CodeExec has no shipped executor; the host supplies the model fallback.
+    let mut host = ExecutorRegistry::with_default_cpu_arms();
+    host.register(Box::new(CodeExecHostModel));
+    let mut op = Operation {
+        input_key: json!({}),
+        quality_floor: 0.8,
+        ..Operation::new("c", OperationKind::CodeExec)
+    };
+    op.candidates = vec![PhysicalCandidate::model(
+        ExecutorKind::ExpensiveModel,
+        "frontier",
+        CostEstimate {
+            quality: 0.99,
+            prompt_tokens: 1000.0,
+            ..Default::default()
+        },
+    )];
+    let run = execute_operations_with_planner(vec![op], None, &planner, &host);
+    assert_eq!(run.receipts.len(), 2);
+    assert!(matches!(
+        run.receipts[0].executor,
+        ExecutorKind::Learned { .. }
+    ));
+    assert_eq!(run.receipts[0].fitness, Some(0.5));
+    assert_eq!(run.receipts[1].executor, ExecutorKind::ExpensiveModel);
+    assert_eq!(
+        run.receipts[1].output["learned_handoff"]["value"],
+        json!({"ok": false})
+    );
+    assert_eq!(
+        run.receipts[1].output["learned_handoff"]["fitness"],
+        json!(0.5)
     );
 }

@@ -434,9 +434,6 @@ fn advance(
     let context = ExecutionContext {
         snapshot: state.snapshot.clone(),
     };
-    if let Some(blocked) = quality_blocked_steps(&state) {
-        return ExecutionOutcome::Blocked(record_quality_blocks(state, blocked, budget));
-    }
     loop {
         let receipts_by_id = receipts_by_id(&state.receipts);
         let complete: BTreeSet<&str> = receipts_by_id.keys().map(String::as_str).collect();
@@ -444,7 +441,15 @@ fn advance(
             return ExecutionOutcome::Complete(state.into_run(budget));
         }
         let ready = ready_steps(&state, &complete);
-        if ready.is_empty() {
+        // A quality-blocked step is never dispatched. Run every step that can
+        // still progress; when none can, report the refusals, then deadlock.
+        let runnable = ready
+            .iter()
+            .any(|index| state.plan.steps[*index].blocked.is_none());
+        if !runnable {
+            if let Some(blocked) = quality_blocked_steps(&state) {
+                return ExecutionOutcome::Blocked(record_quality_blocks(state, blocked, budget));
+            }
             return ExecutionOutcome::Failed(ExecutionFailure {
                 error: ExecutionError::DependencyDeadlock {
                     blocked_operations: deadlocked_steps(&state, &complete),
@@ -493,6 +498,9 @@ fn dispatch_ready(
         };
     }
     for index in ready {
+        if state.plan.steps[index].blocked.is_some() {
+            continue;
+        }
         if let Err(failure) = run_ready_step(
             state,
             index,
@@ -533,7 +541,10 @@ fn try_pend_synthesis(
     let synthesis_ready: Vec<usize> = ready
         .iter()
         .copied()
-        .filter(|index| state.plan.steps[*index].operation.kind == OperationKind::NeuralSynthesis)
+        .filter(|index| {
+            let step = &state.plan.steps[*index];
+            step.operation.kind == OperationKind::NeuralSynthesis && step.blocked.is_none()
+        })
         .collect();
     if synthesis_ready.is_empty() {
         return None;
@@ -670,30 +681,29 @@ fn budget_failure(
             operation_id: operation.operation_id.clone(),
             error,
         },
-        run: std::mem::replace(state, ResumeState::empty()).into_run(budget),
+        run: state.take_run(budget),
     }
 }
 
 impl ResumeState {
-    fn empty() -> Self {
-        Self {
-            version: 1,
-            operations: Vec::new(),
-            snapshot: None,
-            config: PlannerConfig::default(),
-            plan: OffloadPlan {
-                graph_version: 0,
-                steps: Vec::new(),
-                rewrites: Vec::new(),
-                totals: crate::CostSummary::default(),
-            },
-            receipts: Vec::new(),
-            resolved_inputs: BTreeMap::new(),
-            ledger: OffloadLedger::default(),
-            calibration_samples: Vec::new(),
-            pending_operation_ids: Vec::new(),
-            budget: None,
-            pending_reservations: Vec::new(),
+    /// Move the accumulated run out, leaving an inert state behind.
+    fn take_run(&mut self, budget: Option<&BudgetLedger>) -> ExecutionRun {
+        ExecutionRun {
+            plan: std::mem::replace(
+                &mut self.plan,
+                OffloadPlan {
+                    graph_version: 0,
+                    steps: Vec::new(),
+                    rewrites: Vec::new(),
+                    totals: crate::CostSummary::default(),
+                },
+            ),
+            receipts: std::mem::take(&mut self.receipts),
+            resolved_inputs: std::mem::take(&mut self.resolved_inputs),
+            ledger: std::mem::take(&mut self.ledger),
+            calibration_samples: std::mem::take(&mut self.calibration_samples),
+            learned_feedback: Vec::new(),
+            budget: budget.map(BudgetLedger::snapshot),
         }
     }
 }
@@ -710,6 +720,9 @@ fn pend_synthesis(
     let mut reservations = Vec::new();
     for index in synthesis_ready {
         let step = state.plan.steps[*index].clone();
+        if step.blocked.is_some() {
+            continue;
+        }
         let operation = match prepare_operation_input(
             &step,
             receipts_by_id,
