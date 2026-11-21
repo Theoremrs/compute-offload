@@ -183,10 +183,20 @@ The existing execution API below remains v0.
 
 - **The crate never calls a model.** It returns prompts and takes replies, so your
   application keeps its own client, credentials, and retry policy.
-- **Exact results reach the model as named facts.** A `$from` binding pulls a value
-  out of an earlier receipt. The prompt keeps your instruction and adds the facts up
-  to an 800-token budget. If a large relation doesn't fit, the prompt says how many
-  facts were left out.
+- **Resolved results reach the model as labeled facts.** A `$from` binding pulls a
+  value out of an earlier receipt, exact or model-produced. The prompt keeps your
+  instruction and adds the resolved facts up to an 800-token budget, each labeled
+  with its evidence class; omitted facts keep producer handles and the residual
+  instruction describes what was actually supplied.
+- **Quality policy is explicit.** Set `Operation.quality_policy` to `require` or
+  `permit_degraded` (reusing the v1 `QualityPolicy`) to block before dispatch or to
+  record an authorized degraded result. Absent keeps the v0 advisory floor. Raw
+  model confidence never becomes quality.
+- **Budgets reserve before dispatch.** `PlannerConfig.budget` holds allowances;
+  each dispatch reserves, each receipt reconciles once, and cancelled reservations
+  keep their exposure visible in `ExecutionRun.budget`.
+- **Restart uses your services.** `execute_until_synthesis_with` / `resume_plan_with`
+  take the same executor registry and planner, so custom executors survive a resume.
 - **Limits refuse.** A Datalog operation with `max_work` that runs out of budget
   returns an error and no partial tuples, so a truncated answer can't pass as exact.
 - **Unknown stays unknown.** A cost that wasn't measured is marked as unobserved

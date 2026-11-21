@@ -40,16 +40,25 @@ a zero-quality `ExecutionReceipt` with one of these typed errors:
 
 ## Synthesis boundaries
 
-When a `neural_synthesis` operation has completed symbolic dependencies, their
-outputs are canonicalized into a stable, deduplicated `FactBlock` under the
-configured token budget. `CostWeights::decide_injection` compares CPU work plus
-injection plus residual synthesis against pure synthesis.
+When a `neural_synthesis` operation has completed dependencies, context is
+built from the **resolved** typed input (`context::ResolvedContext`), pairing
+each declared binding with its resolved value and producer receipt. Exact and
+earlier model outputs are both retained; `false`, `0` and `null` survive.
+`context::ContextPacket::pack` fits facts under the configured token budget in
+declared order; every dropped fact becomes an `Omission` carrying its producer
+and pointer so a host can reopen it. `CostWeights::decide_injection` compares
+CPU work plus injection plus residual synthesis against pure synthesis.
 
-- On `offload: true`, the host synthesis executor receives the rendered fact
-  block and the injected token count is priced on the synthesis ledger entry.
-- On `offload: false`, the executor receives the original resolved input.
+- On `offload: true`, the host synthesis executor receives the rendered packet:
+  the instruction, one fact per line labeled with its evidence class (and
+  quality/coverage for non-exact evidence), an omission notice, and a residual
+  instruction describing the evidence actually supplied. The injected token
+  count is priced on the synthesis ledger entry.
+- On `offload: false`, the executor receives the resolved input unchanged.
 - The `InjectionDecision` is recorded on the synthesis `LedgerEntry` in both
   cases.
+- A producer whose receipt carries `error`, `blocked` or `budget_refused` is a
+  `producer_failed` binding error regardless of its numeric quality.
 
 ## Replay fields
 

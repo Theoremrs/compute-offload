@@ -48,11 +48,21 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "an exact-only deployment requires no Python runtime; requesting an absent backend returns a typed unavailable result before work is dispatched.",
+      "status": "partial",
+      "implementation": [
+        "src/budget.rs",
+        "src/resumable.rs"
+      ],
+      "acceptance_tests": [
+        "tests/w1_execution.rs::t10_run_with_budget_refuses_before_dispatch_and_records_reconciled_spend"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w1-execution/RECORD.md"
+        }
+      ],
+      "remaining": "BudgetLimits states the enforceable bounds; absent-backend typed unavailable results for semantic workers remain W4.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-OWN-04": {
@@ -215,11 +225,26 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "mixed exact and neural parents survive context injection, truncation and a persisted resume; missing paths and failed producers remain distinct typed errors.",
+      "status": "implemented",
+      "implementation": [
+        "src/binding.rs",
+        "src/context.rs",
+        "src/executors/mod.rs",
+        "src/resumable.rs"
+      ],
+      "acceptance_tests": [
+        "tests/w1_execution.rs::t02_mixed_parents_survive_injection_truncation_and_persisted_resume",
+        "tests/w1_execution.rs::t02_resolved_context_keeps_semantic_values_and_typed_omission_handles",
+        "tests/w1_execution.rs::t02_failed_producer_and_missing_path_stay_distinct_typed_errors_across_resume",
+        "tests/mcp_stdio.rs::real_binary_mixed_parents_quality_block_and_evidence_labels_match_library"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w1-execution/RECORD.md"
+        }
+      ],
+      "remaining": "",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-IR-03": {
@@ -304,11 +329,20 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "real custom native and worker backends execute after process restart; serialized state contains references rather than credentials or live pointers.",
+      "status": "partial",
+      "implementation": [
+        "src/resumable.rs"
+      ],
+      "acceptance_tests": [
+        "tests/w1_execution.rs::t05_restart_uses_the_injected_custom_executor_not_the_default_registry"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w1-execution/RECORD.md"
+        }
+      ],
+      "remaining": "Initial execution and resume share the injected registry/planner; corpus, inference, checkpoint and lease services and real process-restart worker tests remain W2.",
       "next_gate": "W2 acceptance in docs/architecture.md"
     },
     "CO-RUN-02": {
@@ -321,11 +355,22 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "duplicate, missing, unknown or schema-invalid synthesis replies cannot silently advance a run; old checkpoint versions are migrated or explicitly rejected.",
+      "status": "partial",
+      "implementation": [
+        "src/resumable.rs",
+        "src/budget.rs"
+      ],
+      "acceptance_tests": [
+        "tests/w1_execution.rs::t03_require_resume_rejects_unqualified_result_without_advancing",
+        "tests/w1_execution.rs::t05_restart_uses_the_injected_custom_executor_not_the_default_registry"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w1-execution/RECORD.md"
+        }
+      ],
+      "remaining": "Pending reservations and budget snapshot persist; unqualified replies are refused without advancing. Snapshot/plan-revision binding and old-version migration remain W2.",
       "next_gate": "W2 acceptance in docs/architecture.md"
     },
     "CO-RUN-03": {
@@ -641,21 +686,33 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "partial",
+      "status": "implemented",
       "implementation": [
         "src/contracts/",
-        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+        "spec/SPEC-PLANNER-CONTRACT-v1.md",
+        "src/lib.rs",
+        "src/executors/mod.rs",
+        "src/resumable.rs",
+        "bins/offload-mcp.rs"
       ],
       "acceptance_tests": [
-        "tests/planner_contracts.rs"
+        "tests/planner_contracts.rs",
+        "tests/w1_execution.rs::t03_require_blocks_before_dispatch_and_permit_degraded_is_explicit",
+        "tests/w1_execution.rs::t03_require_resume_rejects_unqualified_result_without_advancing",
+        "tests/w1_execution.rs::t03_exploratory_default_keeps_v0_advisory_floor_behavior",
+        "tests/mcp_stdio.rs::real_binary_mixed_parents_quality_block_and_evidence_labels_match_library"
       ],
       "evidence": [
         {
           "class": "fixture_contract",
           "path": "docs/plans/planner-contracts/RECORD.md"
+        },
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w1-execution/RECORD.md"
         }
       ],
-      "remaining": "Result admission checks explicit policy and declared calibration; pre-dispatch candidate quality and calibration authenticity remain.",
+      "remaining": "Candidate quality is the declared estimate; calibration authenticity of candidate estimates (PLAN-06) remains open. v1 result admission unchanged.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-PLAN-02": {
@@ -665,11 +722,23 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "nested events reconcile once, with separate estimated, observed, priced and unobserved fields and versioned pricing inputs.",
+      "status": "partial",
+      "implementation": [
+        "src/budget.rs",
+        "src/executors/mod.rs",
+        "src/resumable.rs"
+      ],
+      "acceptance_tests": [
+        "tests/w1_execution.rs::t10_budget_reserves_before_dispatch_and_reconciles_once",
+        "tests/w1_execution.rs::t10_run_with_budget_refuses_before_dispatch_and_records_reconciled_spend"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w1-execution/RECORD.md"
+        }
+      ],
+      "remaining": "One ledger reconciles reservations once with estimated/observed/priced/unobserved fields and versioned pricing; recursive child runs and host judge/embedding calls must reserve through the same ledger (RUN-04).",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-PLAN-03": {
@@ -679,11 +748,23 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "concurrent workers cannot independently spend the same remaining allowance; cancellation exposes unresolved in-flight exposure. Where providers cannot bound a charge in advance, the deployment profile must state the bound it can actually enforce.",
+      "status": "partial",
+      "implementation": [
+        "src/budget.rs",
+        "src/executors/mod.rs",
+        "src/resumable.rs"
+      ],
+      "acceptance_tests": [
+        "tests/w1_execution.rs::t10_budget_reserves_before_dispatch_and_reconciles_once",
+        "tests/w1_execution.rs::t10_run_with_budget_refuses_before_dispatch_and_records_reconciled_spend"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w1-execution/RECORD.md"
+        }
+      ],
+      "remaining": "Reservations precede dispatch and enforce concurrency; cancellation exposes unresolved exposure. Live provider leases and optimizer-call accounting remain host/W2 work.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-PLAN-04": {
@@ -747,18 +828,28 @@
       "status": "partial",
       "implementation": [
         "src/contracts/",
-        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+        "spec/SPEC-PLANNER-CONTRACT-v1.md",
+        "src/context.rs",
+        "src/executors/mod.rs",
+        "bins/offload-mcp.rs"
       ],
       "acceptance_tests": [
-        "tests/planner_contracts.rs"
+        "tests/planner_contracts.rs",
+        "tests/w1_execution.rs::t02_resolved_context_keeps_semantic_values_and_typed_omission_handles",
+        "tests/mcp_stdio.rs::real_binary_mixed_parents_quality_block_and_evidence_labels_match_library",
+        "tests/schema_conformance.rs::w1_additive_receipt_and_operation_fields_conform_and_legacy_stays_valid"
       ],
       "evidence": [
         {
           "class": "fixture_contract",
           "path": "docs/plans/planner-contracts/RECORD.md"
+        },
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w1-execution/RECORD.md"
         }
       ],
-      "remaining": "Evidence classes remain typed in v1; backend truthfulness and v0 MCP evidence wording remain.",
+      "remaining": "v0 receipts carry evidence classes and MCP residual instructions describe them; backend truthfulness and real semantic adapters remain.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-EVID-02": {
@@ -819,18 +910,26 @@
       "status": "partial",
       "implementation": [
         "src/contracts/",
-        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+        "spec/SPEC-PLANNER-CONTRACT-v1.md",
+        "src/resumable.rs",
+        "src/executors/mod.rs"
       ],
       "acceptance_tests": [
-        "tests/planner_contracts.rs"
+        "tests/planner_contracts.rs",
+        "tests/w1_execution.rs::t03_require_blocks_before_dispatch_and_permit_degraded_is_explicit",
+        "tests/w1_execution.rs::t03_require_resume_rejects_unqualified_result_without_advancing"
       ],
       "evidence": [
         {
           "class": "fixture_contract",
           "path": "docs/plans/planner-contracts/RECORD.md"
+        },
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w1-execution/RECORD.md"
         }
       ],
-      "remaining": "Raw confidence, calibrated estimates and observed outcomes are separate types; live calibration pipeline remains.",
+      "remaining": "Resume records raw confidence as a typed report and never substitutes it for quality; live calibration pipeline remains.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-EVID-05": {
@@ -843,18 +942,26 @@
       "status": "partial",
       "implementation": [
         "src/contracts/",
-        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+        "spec/SPEC-PLANNER-CONTRACT-v1.md",
+        "src/executors/mod.rs",
+        "src/budget.rs"
       ],
       "acceptance_tests": [
-        "tests/planner_contracts.rs"
+        "tests/planner_contracts.rs",
+        "tests/schema_conformance.rs::w1_additive_receipt_and_operation_fields_conform_and_legacy_stays_valid",
+        "tests/w1_execution.rs::t10_run_with_budget_refuses_before_dispatch_and_records_reconciled_spend"
       ],
       "evidence": [
         {
           "class": "fixture_contract",
           "path": "docs/plans/planner-contracts/RECORD.md"
+        },
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w1-execution/RECORD.md"
         }
       ],
-      "remaining": "Result correlation includes plan/source/relation/backend identities and receipt references; full receipt hashing/replay remains.",
+      "remaining": "Receipts bind evidence/coverage/degradation and reservations bind invocation identity; full plan-revision/source binding in v0 receipts remains.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-CTX-01": {
@@ -864,11 +971,23 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "the G01 regression with mixed parents passes under forced injection, truncation and restart; the packet does not reconstruct its inputs from unresolved bindings.",
+      "status": "implemented",
+      "implementation": [
+        "src/context.rs",
+        "src/executors/mod.rs",
+        "src/resumable.rs"
+      ],
+      "acceptance_tests": [
+        "tests/w1_execution.rs::t02_mixed_parents_survive_injection_truncation_and_persisted_resume",
+        "tests/mcp_stdio.rs::real_binary_mixed_parents_quality_block_and_evidence_labels_match_library"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w1-execution/RECORD.md"
+        }
+      ],
+      "remaining": "Actual tokenizer counting (CTX-02) and bundle constraints (CTX-03) remain W5; the packet uses the documented chars/4 estimate.",
       "next_gate": "W1 acceptance in docs/architecture.md"
     },
     "CO-CTX-02": {
@@ -983,11 +1102,23 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a cached estimate below a required quality floor remains below that floor; fresh storage does not assign quality 1.0, and cached negatives retain their search scope.",
+      "status": "partial",
+      "implementation": [
+        "src/lib.rs",
+        "src/executors/mod.rs",
+        "src/resumable.rs"
+      ],
+      "acceptance_tests": [
+        "tests/w1_execution.rs::t04_cache_hit_keeps_uncertainty_and_key_covers_interpretation_dependencies",
+        "tests/w1_execution.rs::t04_legacy_cache_entry_without_quality_never_claims_perfect_quality"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w1-execution/RECORD.md"
+        }
+      ],
+      "remaining": "Hits reuse recorded evidence/quality/coverage; key covers declared interpretation dependencies and policy. Durable dependency invalidation (CACHE-03/04) and corrected entity merges remain W2.",
       "next_gate": "W2 acceptance in docs/architecture.md"
     },
     "CO-CACHE-03": {

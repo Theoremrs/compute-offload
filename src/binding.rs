@@ -81,29 +81,7 @@ pub fn resolve_bindings(
     receipts: &BTreeMap<String, ExecutionReceipt>,
 ) -> Result<Value, BindingError> {
     if let Some((operation_id, path)) = binding_parts(input_key) {
-        let receipt = receipts
-            .get(operation_id)
-            .ok_or_else(|| BindingError::UnknownProducer {
-                operation_id: operation_id.to_string(),
-            })?;
-        if receipt.error.is_some()
-            || (receipt.cost.quality == 0.0 && receipt.output.get("error").is_some())
-        {
-            return Err(BindingError::ProducerFailed {
-                operation_id: operation_id.to_string(),
-            });
-        }
-        if path.is_empty() {
-            return Ok(receipt.output.clone());
-        }
-        return receipt
-            .output
-            .pointer(path)
-            .cloned()
-            .ok_or_else(|| BindingError::PathMissing {
-                operation_id: operation_id.to_string(),
-                path: path.to_string(),
-            });
+        return resolve_one(operation_id, path, receipts);
     }
 
     match input_key {
@@ -121,6 +99,43 @@ pub fn resolve_bindings(
             .map(Value::Object),
         _ => Ok(input_key.clone()),
     }
+}
+
+fn resolve_one(
+    operation_id: &str,
+    path: &str,
+    receipts: &BTreeMap<String, ExecutionReceipt>,
+) -> Result<Value, BindingError> {
+    let receipt = receipts
+        .get(operation_id)
+        .ok_or_else(|| BindingError::UnknownProducer {
+            operation_id: operation_id.to_string(),
+        })?;
+    if producer_failed(receipt) {
+        return Err(BindingError::ProducerFailed {
+            operation_id: operation_id.to_string(),
+        });
+    }
+    if path.is_empty() {
+        return Ok(receipt.output.clone());
+    }
+    receipt
+        .output
+        .pointer(path)
+        .cloned()
+        .ok_or_else(|| BindingError::PathMissing {
+            operation_id: operation_id.to_string(),
+            path: path.to_string(),
+        })
+}
+
+/// A receipt is a failed producer when it carries a typed error, an executor
+/// error payload, or a pre-dispatch refusal, regardless of numeric quality.
+fn producer_failed(receipt: &ExecutionReceipt) -> bool {
+    receipt.error.is_some()
+        || receipt.output.get("error").is_some()
+        || receipt.output.get("blocked").is_some()
+        || receipt.output.get("budget_refused").is_some()
 }
 
 #[cfg(test)]
@@ -167,6 +182,35 @@ mod tests {
             collect_binding_targets(&input),
             BTreeSet::from(["a".to_string(), "b".to_string()])
         );
+    }
+
+    #[test]
+    fn failed_blocked_and_refused_producers_are_distinct_from_missing_paths() {
+        let op = Operation::new("p", OperationKind::NeuralSynthesis);
+        let failed = ExecutionReceipt::finalize_with_model(
+            &op,
+            ExecutorKind::CheapModel,
+            None,
+            CostEstimate {
+                quality: 0.9,
+                ..CostEstimate::default()
+            },
+            json!({"error": "provider outage"}),
+        );
+        let blocked = ExecutionReceipt::finalize_with_model(
+            &op,
+            ExecutorKind::CheapModel,
+            None,
+            CostEstimate::default(),
+            json!({"blocked": {"reason": "quality"}}),
+        );
+        for producer in [failed, blocked] {
+            let receipts = BTreeMap::from([("p".to_string(), producer)]);
+            assert!(matches!(
+                resolve_bindings(&json!({"$from": "p", "path": "/error"}), &receipts),
+                Err(BindingError::ProducerFailed { operation_id }) if operation_id == "p"
+            ));
+        }
     }
 
     #[test]
