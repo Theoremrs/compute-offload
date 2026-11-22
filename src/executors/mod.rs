@@ -17,11 +17,16 @@ pub mod cp;
 mod datalog;
 pub mod declared_entity;
 pub use ::datalog::DerivationReceipt;
+pub(crate) use datalog::REACHABILITY_RULES;
 pub use datalog::{DatalogExecutor, DatalogInput};
+pub(crate) mod equality;
+pub use equality::EqualityExecutor;
 pub mod learned;
 pub mod sets;
 pub use sets::{AdamicAdarInput, SetExecutor, SetIntersectionInput, SetOperationOutput};
 pub mod smt;
+pub mod sygus;
+pub use sygus::{CapabilityError, SynthesisCapability, SynthesisExecutor};
 pub mod temporal;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -210,9 +215,19 @@ impl ExecutionReceipt {
         Self::refused(op, executor, json!({"budget_refused": error}))
     }
 
+    /// A prompt refused admission before any budget hold or dispatch.
+    pub(crate) fn prompt_refused(
+        op: &Operation,
+        executor: ExecutorKind,
+        refusal: &crate::context::AdmissionRefusal,
+    ) -> Self {
+        Self::refused(op, executor, json!({"prompt_refused": refusal}))
+    }
+
     fn refused(op: &Operation, executor: ExecutorKind, payload: Value) -> Self {
         Self::finalize(op, executor, CostEstimate::default(), payload)
             .with_evidence(vec![EvidenceClass::Unresolved])
+            .with_unobserved_cpu()
     }
 
     /// A cache hit reusing the producing receipt's evidence verbatim.
@@ -233,8 +248,7 @@ impl ExecutionReceipt {
         };
         receipt.quality_reports = entry.quality_reports.clone();
         receipt.coverage = entry.coverage.clone();
-        receipt.receipt_hash = receipt.computed_hash();
-        receipt
+        receipt.with_unobserved_cpu()
     }
 
     /// Frozen v0 encoding; named v0.1 receipts canonicalize object key order.
@@ -295,6 +309,7 @@ impl ExecutionReceipt {
             },
             json!({ "error": reason }),
         )
+        .with_unobserved_cpu()
     }
 
     pub(crate) fn binding_error(
@@ -549,6 +564,7 @@ impl SmtExecutor {
             },
             output,
         )
+        .with_unobserved_cpu()
     }
 }
 
@@ -696,6 +712,7 @@ impl OperationExecutor for PredicateExecutor {
             ..CostEstimate::default()
         };
         ExecutionReceipt::finalize(op, ExecutorKind::CpuAffordance, cost, output)
+            .with_unobserved_cpu()
     }
 }
 
@@ -739,6 +756,7 @@ impl OperationExecutor for ReliabilityExecutor {
             ..CostEstimate::default()
         };
         ExecutionReceipt::finalize(op, ExecutorKind::CpuAffordance, cost, output)
+            .with_unobserved_cpu()
     }
 }
 
@@ -806,6 +824,7 @@ impl OperationExecutor for GraphExecutor {
             receipt.cost,
             receipt.payload,
         )
+        .with_unobserved_cpu()
     }
 }
 
@@ -824,29 +843,45 @@ impl OperationExecutor for VerificationExecutor {
                 op,
                 ExecutorKind::Verification,
                 "verification executor requires a snapshot in the ExecutionContext",
-            );
+            )
+            .with_evidence(vec![EvidenceClass::Unresolved])
+            .with_unobserved_cpu();
         };
-        let checks: Vec<ClaimCheck> = op
+        let Some(checks) = op
             .input_key
             .get("checks")
             .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
+            .and_then(|v| serde_json::from_value::<Vec<ClaimCheck>>(v).ok())
+        else {
+            return ExecutionReceipt::error(
+                op,
+                ExecutorKind::Verification,
+                "verification requires a well-formed 'checks' array",
+            )
+            .with_evidence(vec![EvidenceClass::Unresolved])
+            .with_unobserved_cpu();
+        };
         let receipt = verify_claims_against_graph(snapshot, &checks);
-        let output = serde_json::to_value(&receipt).unwrap_or(Value::Null);
+        let mut output = serde_json::to_value(&receipt).unwrap_or(Value::Null);
+        let evidence = if receipt.checked_claims == 0 {
+            output["error"] = json!("invalid structural obligations");
+            EvidenceClass::Unresolved
+        } else {
+            EvidenceClass::StructuralValidation
+        };
         let cost = CostEstimate {
-            cpu_ms: (snapshot.nodes.len() + snapshot.edges.len()) as f64,
-            quality: 1.0,
+            quality: u8::from(receipt.checked_claims != 0) as f64,
             ..CostEstimate::default()
         };
         ExecutionReceipt::finalize(op, ExecutorKind::Verification, cost, output)
+            .with_evidence(vec![evidence])
+            .with_unobserved_cpu()
     }
 }
 
 /// A set of executors, tried in registration order. `execute` returns `None`
-/// when no registered executor supports the operation kind (for example
-/// [`OperationKind::CodeExec`] with no host sandbox, or a model-only kind); the
-/// caller then routes the operation to a model, as the plan already selected.
+/// when no registered executor supports the operation kind. The enclosing
+/// runtime interprets absence and reports unavailable for required host routes.
 pub struct ExecutorRegistry {
     executors: Vec<Box<dyn OperationExecutor>>,
 }
@@ -861,18 +896,35 @@ impl ExecutorRegistry {
     /// The always-present CPU arms plus solver arms available in this build and
     /// on this host.
     pub fn with_default_cpu_arms() -> Self {
-        let mut registry = Self::new();
-        registry.register(Box::new(PredicateExecutor));
-        registry.register(Box::new(DatalogExecutor));
-        registry.register(Box::new(ReliabilityExecutor));
-        registry.register(Box::new(GraphExecutor));
-        registry.register(Box::new(SetExecutor));
-        registry.register(Box::new(VerificationExecutor));
+        let mut registry = Self::with_recomputation_arms();
         if let Some(executor) = SmtExecutor::discover() {
             registry.register(Box::new(executor));
         }
         #[cfg(feature = "cp")]
         registry.register(Box::new(cp::ConstraintOptimizeExecutor::default()));
+        registry
+    }
+
+    /// The shipped arms whose result is recomputation over declared inputs and
+    /// receipts already in the run: in-process, no solver subprocess, no host
+    /// sandbox, no model route and no semantic worker. `with_default_cpu_arms`
+    /// adds the solver arms on top of these, so this is exactly the subset an
+    /// in-run overlap advance (CO-RUN-05) may dispatch without any caller
+    /// service - a host contributes no code, process or route to what runs here.
+    ///
+    /// Every kind in [`is_recomputation_kind`] must have an arm in this
+    /// registry; [`resumable`](crate::resumable) tests pin the two together so a
+    /// kind cannot become overlap-eligible without a shipped arm behind it.
+    #[must_use]
+    pub(crate) fn with_recomputation_arms() -> Self {
+        let mut registry = Self::new();
+        registry.register(Box::new(PredicateExecutor));
+        registry.register(Box::new(DatalogExecutor));
+        registry.register(Box::new(EqualityExecutor));
+        registry.register(Box::new(ReliabilityExecutor));
+        registry.register(Box::new(GraphExecutor));
+        registry.register(Box::new(SetExecutor));
+        registry.register(Box::new(VerificationExecutor));
         registry
     }
 
@@ -965,8 +1017,7 @@ pub fn execute_operations_with_services(
     registry: &ExecutorRegistry,
     budget: Option<&BudgetLedger>,
 ) -> ExecutionRun {
-    let operations = with_binding_dependencies(operations);
-    let plan = planner.plan(operations);
+    let mut plan = planner.plan(operations);
     let mut ledger = OffloadLedger::default();
     ledger.record_plan(&plan);
     let ctx = ExecutionContext { snapshot };
@@ -977,8 +1028,15 @@ pub fn execute_operations_with_services(
         budget,
     };
     let mut run = RunAccumulator::default();
-    for step in &plan.steps {
-        run.run_step(step, &services, &mut ledger);
+    for index in 0..plan.steps.len() {
+        crate::replan::revise_ready_steps(
+            &mut plan,
+            &mut ledger,
+            &[index],
+            &run.receipts_by_id,
+            planner,
+        );
+        run.run_step(&plan.steps[index], &services, &mut ledger);
     }
     ExecutionRun {
         plan,
@@ -1067,11 +1125,22 @@ impl RunAccumulator {
         };
         self.resolved_inputs
             .insert(op.operation_id.clone(), op.input_key.clone());
-        if let Some(receipt) = temporal_admission(&op) {
+        if let Some(receipt) = pre_dispatch_refusal(&op, step, services.registry) {
             self.record(receipt, ledger);
             return;
         }
-        if let Some(receipt) = self.cache_hit(&op, step, services.planner) {
+        if let Some(receipt) = replay_selected_cache(&op, step, services.planner) {
+            self.record(receipt, ledger);
+            return;
+        }
+        if let Some(refusal) = admit_synthesis_prompt(
+            &op,
+            step,
+            &services.planner.config.prompt_policy,
+            &services.planner.runtime.counters,
+        ) {
+            let receipt =
+                ExecutionReceipt::prompt_refused(&op, step.selected.executor.clone(), &refusal);
             self.record(receipt, ledger);
             return;
         }
@@ -1088,22 +1157,6 @@ impl RunAccumulator {
         self.finish_dispatch(&op, receipt, reservation.as_ref(), services.budget, ledger);
     }
 
-    fn cache_hit(
-        &self,
-        op: &Operation,
-        step: &crate::PlannedOperation,
-        planner: &crate::OperationPlanner,
-    ) -> Option<ExecutionReceipt> {
-        if temporal::requested(op) || !matches!(step.selected.executor, ExecutorKind::Cache) {
-            return None;
-        }
-        let entry = planner
-            .cache
-            .lookup(&step.operation, planner.config.graph_version)
-            .entry?;
-        Some(admit_quality(op, ExecutionReceipt::from_cache(op, &entry)))
-    }
-
     fn finish_dispatch(
         &mut self,
         op: &Operation,
@@ -1113,8 +1166,7 @@ impl RunAccumulator {
         ledger: &mut OffloadLedger,
     ) {
         if let Some(receipt) = receipt {
-            let receipt = admit_quality(op, receipt);
-            reconcile(budget, reservation, &receipt);
+            let receipt = account_dispatch(op, receipt, budget, reservation);
             self.record(receipt, ledger);
         } else if let Some(reservation) = reservation {
             if let Some(budget) = budget {
@@ -1134,7 +1186,7 @@ impl RunAccumulator {
         services: &RunServices<'_>,
         ledger: &mut OffloadLedger,
     ) -> Option<ExecutionReceipt> {
-        if !temporal::requested(op)
+        if !op.requires_local_execution()
             && matches!(step.selected.executor, ExecutorKind::Learned { .. })
         {
             return self.dispatch_learned(op, step, services, ledger);
@@ -1202,9 +1254,69 @@ impl RunAccumulator {
     }
 }
 
+pub(crate) fn pre_dispatch_refusal(
+    op: &Operation,
+    step: &crate::PlannedOperation,
+    registry: &ExecutorRegistry,
+) -> Option<ExecutionReceipt> {
+    if op.kind == OperationKind::CodeExec
+        && !matches!(
+            step.selected.executor,
+            ExecutorKind::Cache | ExecutorKind::Learned { .. }
+        )
+        && registry.executor_for(&op.kind).is_none()
+    {
+        return Some(code_exec_unavailable(op));
+    }
+    // A missing synthesis capability is refused before any allowance is held, so
+    // a saturated budget cannot misreport it as a budget refusal.
+    if op.kind == OperationKind::UnarySynthesis && registry.executor_for(&op.kind).is_none() {
+        return Some(sygus::unavailable_receipt(op));
+    }
+    temporal_admission(op)
+}
+
+fn code_exec_unavailable(op: &Operation) -> ExecutionReceipt {
+    ExecutionReceipt::refused(
+        op,
+        ExecutorKind::CpuAffordance,
+        json!({"status": "unavailable", "error": "no host CodeExec executor is registered"}),
+    )
+    .with_unobserved_cpu()
+}
+
+/// A selected cache route must still have fresh evidence at dispatch, including
+/// after a host restarts. It can neither return stale data nor authorize new work.
+pub(crate) fn replay_selected_cache(
+    op: &Operation,
+    step: &crate::PlannedOperation,
+    planner: &crate::OperationPlanner,
+) -> Option<ExecutionReceipt> {
+    if op.requires_local_execution() || step.selected.executor != ExecutorKind::Cache {
+        return None;
+    }
+    let lookup = planner
+        .cache
+        .lookup_for_execution(op, planner.config.graph_version);
+    if let Some(entry) = lookup
+        .entry
+        .filter(|_| lookup.status == crate::CacheLookupStatus::Fresh)
+    {
+        return Some(admit_quality(op, ExecutionReceipt::from_cache(op, &entry)));
+    }
+    Some(
+        ExecutionReceipt::refused(
+            op,
+            ExecutorKind::Cache,
+            json!({"status": "cache_unavailable", "error": "selected cache route has no fresh evidence for the execution input"}),
+        )
+        .with_unobserved_cpu(),
+    )
+}
+
 /// Admission for the resolved temporal template, including a template selected
 /// by a producer binding after the initial plan was created.
-pub(crate) fn temporal_admission(op: &Operation) -> Option<ExecutionReceipt> {
+fn temporal_admission(op: &Operation) -> Option<ExecutionReceipt> {
     if !temporal::requested(op) {
         return None;
     }
@@ -1256,12 +1368,36 @@ pub(crate) fn reconcile(
     budget: Option<&BudgetLedger>,
     reservation: Option<&Reservation>,
     receipt: &ExecutionReceipt,
-) {
+) -> Result<(), BudgetError> {
     if let (Some(budget), Some(reservation)) = (budget, reservation) {
-        budget
-            .reconcile(reservation, receipt)
-            .expect("reservation belongs to this ledger");
+        budget.reconcile(reservation, receipt)?;
     }
+    Ok(())
+}
+
+/// A broken executor receipt cannot turn an admitted hold into measured zero.
+/// Keep its exposure and prevent downstream steps from binding the bad output.
+pub(crate) fn account_dispatch(
+    op: &Operation,
+    receipt: ExecutionReceipt,
+    budget: Option<&BudgetLedger>,
+    reservation: Option<&Reservation>,
+) -> ExecutionReceipt {
+    let (Some(budget), Some(reservation)) = (budget, reservation) else {
+        return admit_quality(op, receipt);
+    };
+    let executor = receipt.executor.clone();
+    let accounted = crate::budget::validate_receipt(reservation, &receipt).and_then(|()| {
+        let receipt = admit_quality(op, receipt);
+        budget.reconcile(reservation, &receipt)?;
+        Ok(receipt)
+    });
+    accounted.unwrap_or_else(|error| {
+        let _ = budget.cancel(reservation);
+        ExecutionReceipt::error(op, executor, &error.to_string())
+            .with_evidence(vec![EvidenceClass::Unresolved])
+            .with_unobserved_cpu()
+    })
 }
 
 /// Apply the explicit quality policy to a produced receipt. `require` with a
@@ -1299,6 +1435,8 @@ pub(crate) fn admit_quality(op: &Operation, receipt: ExecutionReceipt) -> Execut
     }
     let mut blocked = ExecutionReceipt::blocked(op, receipt.executor.clone(), &block);
     blocked.cost = receipt.cost;
+    blocked.model_id = receipt.model_id;
+    blocked.cpu_time_observation = receipt.cpu_time_observation;
     blocked.quality_reports = receipt.quality_reports;
     blocked.coverage = receipt.coverage;
     blocked.receipt_hash = blocked.computed_hash();
@@ -1334,6 +1472,27 @@ pub(crate) fn dispatch_registered(
                 .unwrap_or_else(|| temporal::unavailable_receipt(op)),
         );
     }
+    if op.kind == OperationKind::EqualityRewrite {
+        return Some(
+            registry
+                .execute(op, ctx)
+                .unwrap_or_else(|| equality::unavailable_receipt(op)),
+        );
+    }
+    if op.kind == OperationKind::CodeExec {
+        return Some(
+            registry
+                .execute(op, ctx)
+                .unwrap_or_else(|| code_exec_unavailable(op)),
+        );
+    }
+    if op.kind == OperationKind::UnarySynthesis {
+        return Some(
+            registry
+                .execute(op, ctx)
+                .unwrap_or_else(|| sygus::unavailable_receipt(op)),
+        );
+    }
     let local_affordance = matches!(
         step.selected.executor,
         ExecutorKind::CpuAffordance | ExecutorKind::Verification
@@ -1349,6 +1508,107 @@ pub(crate) fn dispatch_registered(
     } else {
         registry.execute(op, ctx)
     }
+}
+
+/// The prompt bytes a synthesis step hands the host. Both runtime paths take
+/// the prompt from here, so strict admission counts exactly what is dispatched:
+/// a packet render is a string, and any other resolved input is the same
+/// canonical JSON text the request builder would send.
+pub(crate) fn synthesis_prompt(op: &Operation) -> String {
+    match &op.input_key {
+        Value::String(text) => text.clone(),
+        value => value.to_string(),
+    }
+}
+
+/// CO-CTX-02: admit a synthesis prompt before any budget hold or external
+/// dispatch, under the plan's [`crate::context::PromptPolicy`]. `None` means dispatch may
+/// proceed; `Some(refusal)` names what the host must change, and leaves the
+/// caller to record or surface it with [`ExecutionReceipt::prompt_refused`].
+///
+/// Legacy requests and replays are not admitted against a prompt limit.
+pub(crate) fn admit_synthesis_prompt(
+    op: &Operation,
+    step: &crate::PlannedOperation,
+    policy: &crate::context::PromptPolicy,
+    counters: &crate::context::TokenCounters,
+) -> Option<crate::context::AdmissionRefusal> {
+    if policy.is_legacy()
+        || op.kind != OperationKind::NeuralSynthesis
+        || matches!(step.selected.executor, ExecutorKind::Cache)
+    {
+        return None;
+    }
+    match policy.admit(counters, &synthesis_prompt(op)) {
+        crate::context::Admission::Unchecked | crate::context::Admission::Fitted { .. } => None,
+        crate::context::Admission::Refused(reason) => Some(reason),
+    }
+}
+
+/// Whether this kind's result is pure recomputation over declared inputs and
+/// receipts already in the run, with no model call, no host sandbox, no solver
+/// process and no semantic worker. The match is exhaustive so a new operation
+/// kind is classified deliberately rather than inheriting dispatch rights.
+///
+/// This is narrower than what a checkpoint append may *declare*
+/// ([`crate::resumable::adaptive`]): an append only queues work that the reply
+/// path later runs under the host's own registry and solver boundaries, while an
+/// in-run overlap advance runs the operation now with no caller service at all.
+/// The solver kinds are the difference: declaring a constraint check or optimize
+/// is exact preparation, while running one needs a solver process or a search
+/// the host bounds and may cancel - neither belongs to a call that overlaps an
+/// outstanding inference request. [`ExecutorRegistry::with_recomputation_arms`]
+/// ships an arm for every kind this accepts.
+#[must_use]
+pub(crate) fn is_recomputation_kind(kind: &OperationKind) -> bool {
+    match kind {
+        OperationKind::PredicateFilter
+        | OperationKind::DatalogDerivation
+        | OperationKind::ProbabilisticReliability
+        | OperationKind::GraphPageRank
+        | OperationKind::GraphCommunity
+        | OperationKind::GraphShortestPath
+        | OperationKind::SetIntersection
+        | OperationKind::AdamicAdar
+        | OperationKind::VerificationCheck
+        | OperationKind::EqualityRewrite => true,
+        // A model request: the frontier owns it, and it is never local CPU work.
+        OperationKind::NeuralSynthesis => false,
+        // Planned onto a model or learned route; no shipped CPU arm exists.
+        OperationKind::CodeSynthesisSurrogate => false,
+        // The qualified synthesis route invokes a native solver.
+        OperationKind::UnarySynthesis => false,
+        // Host-sandboxed code: caller-provided, and it may observe or change
+        // state outside the run. Bounding it is the open CO-RUN-07 gate.
+        OperationKind::CodeExec => false,
+        // Solver routes: z3 or cvc5 run as subprocesses, and the temporal
+        // template needs an installed Aries the host owns. Their cost and
+        // cancellation belong to a host boundary this call does not have.
+        OperationKind::ConstraintCheck | OperationKind::ConstraintOptimize => false,
+    }
+}
+
+/// Whether a planned step may be dispatched by an in-run overlap advance: a pure
+/// recomputation kind *and* the route the run recorded for it is this crate's own
+/// shipped local affordance. Both halves are required: the kind names what the
+/// operation may do, and the recorded route says which arm answers it, so an
+/// operation the planner sent to a cache, learned, model or host arm is never
+/// rerouted here.
+///
+/// This is deliberately stricter than the local-affordance test the dispatch
+/// path uses to decide whether a recorded route may take an operation-level
+/// solver override. The overlap must know exactly which shipped arm will run
+/// and must be able to promise that no caller code, process or route stands
+/// behind it. An absent affordance id is not a shipped route here.
+#[must_use]
+pub(crate) fn is_shipped_recomputation_route(step: &crate::PlannedOperation) -> bool {
+    is_recomputation_kind(&step.operation.kind)
+        && matches!(
+            step.selected.executor,
+            ExecutorKind::CpuAffordance | ExecutorKind::Verification
+        )
+        && crate::cpu_affordance_id(&step.operation)
+            .is_some_and(|affordance| step.selected.affordance_id.as_deref() == Some(affordance))
 }
 
 pub(crate) fn prepare_operation_input(
@@ -1383,7 +1643,17 @@ pub(crate) fn prepare_operation_input(
             total.prompt_tokens += receipt.cost.prompt_tokens;
             total.completion_tokens += receipt.cost.completion_tokens;
             total.gpu_seconds += receipt.cost.gpu_seconds;
-            total.cpu_ms += receipt.cost.cpu_ms;
+            total.cpu_ms += if receipt.cpu_time_observation.is_observed() {
+                receipt.cost.cpu_ms
+            } else {
+                // Preserve the plan's estimate rather than using a work-unit
+                // counter or a zero placeholder as if it were timing.
+                ledger
+                    .entries
+                    .iter()
+                    .find(|entry| entry.operation_id == receipt.operation_id)
+                    .map_or(0.0, |entry| entry.selected.cpu_ms)
+            };
             total.latency_ms += receipt.cost.latency_ms;
             total.quality = total.quality.max(receipt.cost.quality);
             total
@@ -1444,7 +1714,7 @@ impl OffloadLedger {
 mod tests {
     use super::*;
     use crate::graph::{EdgeRecord, NodeRecord};
-    use crate::{CostEstimate, OffloadAxis, OperationPlanner, PhysicalCandidate, PlannerConfig};
+    use crate::{CostEstimate, OperationPlanner, PhysicalCandidate, PlannerConfig};
 
     #[test]
     fn browser_voice_receipt_verifies_across_json_feature_sets() {
@@ -1588,6 +1858,33 @@ mod tests {
         let receipt = VerificationExecutor.execute(&op, &ExecutionContext::with_snapshot(snapshot));
         assert_eq!(receipt.output["passed"], json!(true));
         assert_eq!(receipt.executor, ExecutorKind::Verification);
+        assert_eq!(receipt.evidence, [EvidenceClass::StructuralValidation]);
+    }
+
+    #[test]
+    fn verification_never_passes_without_an_admitted_obligation() {
+        let ctx = ExecutionContext::with_snapshot(GraphSnapshot {
+            version: 3,
+            nodes: vec![NodeRecord::new("n:a", ["Thing"], json!({}))],
+            edges: vec![],
+        });
+        for input in [
+            json!({}),
+            json!({"checks": []}),
+            json!({"checks": [{"claim_id": "c1", "required_node_ids": "n:a"}]}),
+            json!({"checks": [{"claim_id": "c1"}]}),
+            json!({"checks": [
+                {"claim_id": "c1", "required_node_ids": ["n:a"]},
+                {"claim_id": "c1", "required_node_ids": ["n:a"]}
+            ]}),
+        ] {
+            let op = op_with_input("verify", OperationKind::VerificationCheck, input);
+            let receipt = VerificationExecutor.execute(&op, &ctx);
+            assert_ne!(receipt.output["passed"], true, "{receipt:?}");
+            assert_eq!(receipt.evidence, [EvidenceClass::Unresolved]);
+            assert_eq!(receipt.cost.quality, 0.0);
+            assert!(!receipt.cpu_time_observation.is_observed());
+        }
     }
 
     #[test]
@@ -1798,7 +2095,7 @@ mod tests {
     }
 
     #[test]
-    fn ledger_totals_reflect_measured_cpu_cost_after_round_trip() {
+    fn ledger_uses_a_cpu_meter_not_the_number_of_predicate_rows() {
         let op = op_with_input(
             "flt",
             OperationKind::PredicateFilter,
@@ -1818,35 +2115,57 @@ mod tests {
         let receipt = ExecutorRegistry::with_default_cpu_arms()
             .execute(&op, &ExecutionContext::default())
             .expect("predicate executor runs");
+        assert!(!receipt.cpu_time_observation.is_observed());
         ledger.record_measured(&receipt);
-        let measured_cpu = ledger.totals().selected_cpu_ms;
-
-        assert_ne!(
-            estimated_cpu, measured_cpu,
-            "measured should replace estimate"
+        assert_eq!(
+            ledger.totals().selected_cpu_ms,
+            estimated_cpu,
+            "work units are not timing observations"
         );
-        assert_eq!(measured_cpu, receipt.cost.cpu_ms);
-        assert_eq!(measured_cpu, 4.0);
+        let host_measured = ExecutionReceipt::finalize(
+            &op,
+            ExecutorKind::CpuAffordance,
+            CostEstimate {
+                cpu_ms: 0.125,
+                ..receipt.cost
+            },
+            receipt.output,
+        );
+        ledger.record_measured(&host_measured);
+        assert_eq!(ledger.totals().selected_cpu_ms, 0.125);
     }
 
     #[test]
-    fn code_exec_has_no_executor_and_plans_to_a_model() {
-        let registry = ExecutorRegistry::with_default_cpu_arms();
-        assert!(registry.executor_for(&OperationKind::CodeExec).is_none());
-
+    fn code_exec_without_a_host_executor_returns_typed_unavailable() {
         let op = Operation::new("code", OperationKind::CodeExec);
-        let plan = OperationPlanner::new(PlannerConfig::default()).plan(vec![op]);
-        let step = &plan.steps[0];
-        // Fell back to a model, but the receipt still records the symbolic axis.
-        assert!(matches!(
-            step.selected.executor,
-            ExecutorKind::CheapModel | ExecutorKind::ExpensiveModel
-        ));
-        assert_eq!(step.ledger_entry.axis, OffloadAxis::SymbolicOffload);
-        assert!(matches!(
-            step.ledger_entry.selected_executor,
-            ExecutorKind::CheapModel | ExecutorKind::ExpensiveModel
-        ));
+        let run = execute_operations(vec![op.clone()], None, PlannerConfig::default());
+        let [receipt] = run.receipts.as_slice() else {
+            panic!("the runtime must record why the operation did not execute");
+        };
+        assert_eq!(receipt.output["status"], "unavailable");
+        assert_eq!(receipt.evidence, [EvidenceClass::Unresolved]);
+        assert!(receipt.verify_hash());
+        let crate::resumable::ExecutionOutcome::Complete(run) =
+            crate::resumable::execute_until_synthesis(vec![op], None, PlannerConfig::default())
+        else {
+            panic!("no model request can stand in for a missing code executor");
+        };
+        assert_eq!(run.receipts[0], *receipt);
+
+        let config = PlannerConfig {
+            budget: Some(crate::budget::BudgetLimits {
+                max_calls: Some(0),
+                ..crate::budget::BudgetLimits::default()
+            }),
+            ..PlannerConfig::default()
+        };
+        let run = execute_operations(
+            vec![Operation::new("code", OperationKind::CodeExec)],
+            None,
+            config,
+        );
+        assert_eq!(run.receipts[0].output["status"], "unavailable");
+        assert!(run.budget.unwrap().reservations.is_empty());
     }
 
     struct SynthesisEchoExecutor;

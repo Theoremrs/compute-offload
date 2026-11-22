@@ -1,0 +1,148 @@
+{
+  "pack_id": "grant_research",
+  "title": "Grant and partnership research (synthetic fixture, Pack A)",
+  "summary": "Narrow synthetic funding programs with an exact eligibility filter, derive partnership candidates from cited collaborations, price a claim that two sources disagree on, and compare extracted claims against the corpus so missing support is named explicitly. Every organization, program, source id and number below is fabricated fixture data.",
+  "definitions": {
+    "research_ops": [
+      {
+        "operation_id": "a_eligibility_filter",
+        "kind": "predicate_filter",
+        "description": "Exact eligibility narrowing: keep programs whose minimum award is at least 500000.",
+        "input_key": {
+          "rows": [
+            { "program": "aurora_lead", "region_code": 1, "min_award": 750000, "source_id": "src_registry_v1" },
+            { "program": "kestrel_match", "region_code": 2, "min_award": 400000, "source_id": "src_registry_v1" },
+            { "program": "meridian_joint", "region_code": 1, "min_award": 900000, "source_id": "src_bulletin_3" },
+            { "program": "vantage_seed", "region_code": 3, "min_award": 150000, "source_id": "src_blog_2" }
+          ],
+          "predicate": { "op": ">=", "field": "/min_award", "value": 500000 }
+        }
+      },
+      {
+        "operation_id": "b_partnership_closure",
+        "kind": "datalog_derivation",
+        "description": "Transitive partnership candidates over cited collaborations.",
+        "input_key": {
+          "edges": [
+            ["org_meridian", "org_kestrel"],
+            ["org_kestrel", "funder_aurora"]
+          ]
+        }
+      },
+      {
+        "operation_id": "c_source_conflict",
+        "kind": "probabilistic_reliability",
+        "description": "Reliability posterior for a claim carried with 5 corroborations and 3 contradictions across sources src_registry_v1 and src_blog_2.",
+        "input_key": {
+          "corroborations": 5,
+          "contradictions": 3,
+          "prior_alpha": 1,
+          "prior_beta": 1
+        }
+      },
+      {
+        "operation_id": "d_support_gaps",
+        "kind": "verification_check",
+        "description": "Compare extracted claims to the corpus. claim_vantage_funded requires a node and an edge the corpus does not carry, so the missing evidence is named, not guessed.",
+        "input_key": {
+          "checks": [
+            {
+              "claim_id": "claim_meridian_kestrel",
+              "required_node_ids": ["org_meridian", "org_kestrel"],
+              "required_edges": [
+                { "from_id": "org_meridian", "edge_type": "co_piloted", "to_id": "org_kestrel" }
+              ]
+            },
+            {
+              "claim_id": "claim_vantage_funded",
+              "required_node_ids": ["org_vantage"],
+              "required_edges": [
+                { "from_id": "funder_aurora", "edge_type": "awards_to", "to_id": "org_vantage" }
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "corpus": {
+      "version": 7,
+      "nodes": [
+        { "id": "org_meridian", "labels": ["organization"], "properties": {}, "version": 1, "tombstone": false },
+        { "id": "org_kestrel", "labels": ["organization"], "properties": {}, "version": 1, "tombstone": false },
+        { "id": "funder_aurora", "labels": ["funder"], "properties": {}, "version": 1, "tombstone": false }
+      ],
+      "edges": [
+        {
+          "id": "e_co_piloted_registry",
+          "from_id": "org_meridian",
+          "to_id": "org_kestrel",
+          "type": "co_piloted",
+          "properties": {},
+          "version": 1,
+          "tombstone": false,
+          "confidence": 0.9,
+          "epistemic_type": "supports",
+          "provenance": { "source_id": "src_registry_v1", "timestamp": "2026-03-02", "method": "curated_extract" }
+        },
+        {
+          "id": "e_co_piloted_blog",
+          "from_id": "org_meridian",
+          "to_id": "org_kestrel",
+          "type": "co_piloted",
+          "properties": {},
+          "version": 1,
+          "tombstone": false,
+          "confidence": 0.35,
+          "epistemic_type": "contradicts",
+          "provenance": { "source_id": "src_blog_2", "timestamp": "2026-03-09", "method": "unreviewed_scrape" }
+        },
+        {
+          "id": "e_awards_bulletin",
+          "from_id": "funder_aurora",
+          "to_id": "org_kestrel",
+          "type": "awards_to",
+          "properties": {},
+          "version": 1,
+          "tombstone": false,
+          "confidence": 0.8,
+          "epistemic_type": "supports",
+          "provenance": { "source_id": "src_bulletin_3", "timestamp": "2026-02-15" }
+        }
+      ]
+    }
+  },
+  "calls": [
+    {
+      "call_id": "route_full",
+      "expect": { "truncated": false, "omissions": 0, "fit": null, "rendered_prompt": false },
+      "params": {
+        "name": "route_operation",
+        "arguments": {
+          "operations_from": "research_ops",
+          "snapshot_from": "corpus",
+          "detail": "full",
+          "caller_surface": "domain_pack:grant_research"
+        }
+      }
+    }
+  ],
+  "expected_evidence_classes": ["exact_computation", "structural_validation"],
+  "fact_payload_probes": [
+    "aurora_lead",
+    "src_registry_v1",
+    "org_vantage",
+    "funder_aurora",
+    "claim_vantage_funded"
+  ],
+  "core_neutral_probes": [
+    "aurora",
+    "kestrel",
+    "meridian",
+    "vantage",
+    "award",
+    "funder",
+    "program",
+    "registry",
+    "bulletin"
+  ]
+}

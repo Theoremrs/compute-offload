@@ -282,6 +282,7 @@ dependencies = [
  "petgraph",
  "pumpkin-solver",
  "rustyred-datalog",
+ "rustyred-egraph",
  "schemars",
  "serde",
  "serde_json",

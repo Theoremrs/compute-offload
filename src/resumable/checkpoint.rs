@@ -4,15 +4,19 @@
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tempfile::{Builder, NamedTempFile};
 
 use crate::executors::{ExecutionRun, ExecutorRegistry};
-use crate::storage::{create_private_directory, sync_directory};
+use crate::storage::{create_private_directory, sync_directory, FileLock};
 use crate::OperationPlanner;
 
+use super::adaptive::{append_fragment, AppendCheckpointError};
+use super::overlap::{self, OverlapCheckpointError, OverlapProgress};
 use super::{
     continue_execution, decode_state, prepare_resume, ExecutionOutcome, PendingSynthesis,
     ResumeError, SynthesisResult,
@@ -183,6 +187,99 @@ impl FileCheckpointStore {
         }
     }
 
+    /// Append one bounded fragment of pure operations to a current durable
+    /// synthesis checkpoint (CO-RUN-03). The host authorizes the extension and
+    /// supplies the live services it already granted to the run; a client that
+    /// only holds a handle cannot widen the run's work list.
+    ///
+    /// Nothing is dispatched and no budget is reserved. The outstanding
+    /// frontier, its replies, the recorded receipts and the run's budget and
+    /// scope are carried into the next revision unchanged, so the appended
+    /// unstarted work runs only after the correlated replies arrive via
+    /// [`Self::resume`]. A stale or duplicate revision, a finished run and an
+    /// interrupted dispatch are all refused before the fragment is examined.
+    ///
+    /// The wrapper keeps the store's own refusals (`InvalidHandle`, `Stale`,
+    /// `ScopeMismatch`, `Busy`, `Interrupted`, record and storage) exactly as
+    /// they are reported elsewhere, separate from the fragment diagnostic.
+    pub fn append(
+        &self,
+        scope: &str,
+        handle: &str,
+        fragment: &Value,
+        registry: &ExecutorRegistry,
+        planner: &OperationPlanner,
+    ) -> Result<PendingSynthesis, AppendCheckpointError> {
+        let token = Token::parse(handle)?;
+        let directory = self.run_directory(token.run);
+        let _lock = directory.lock()?;
+        let mut record = directory.read(scope)?;
+        let pending = record.pending(token.revision)?.clone();
+        let request_state = append_fragment(&pending.request_state, fragment, registry, planner)?;
+        record.revision += 1;
+        record.status = CheckpointStatus::Pending(Box::new(PendingSynthesis {
+            requests: pending.requests,
+            request_state,
+        }));
+        directory.write(&record)?;
+        match record.into_status(token.run) {
+            CheckpointStatus::Pending(pending) => Ok(*pending),
+            _ => unreachable!("the appended record is pending"),
+        }
+    }
+
+    /// Advance a bounded ready subset of the run's shipped deterministic local
+    /// CPU work while a synthesis request is outstanding (CO-RUN-05 in-run
+    /// overlap). This is the same run, not a second one: the outstanding
+    /// synthesis requests, their reservations and the plan are carried through
+    /// untouched, and nothing is re-issued or re-routed.
+    ///
+    /// The host authorizes the advance but supplies no service to it. Dispatch
+    /// runs on the shipped recomputation registry against the routes
+    /// the run already recorded, so caller-provided code, a model, a solver
+    /// process, a learned arm, a cache and a semantic worker cannot reach an
+    /// early dispatch - and `limit` is how many operations this call may commit,
+    /// bounding overlap work by the caller as well as by the frontier. Only
+    /// operations already ready at this frontier, and not appended afterwards,
+    /// are candidates; each is bound, reserved, executed and reconciled through
+    /// the run's own accounting path.
+    ///
+    /// Progress commits under the run's existing exclusive lock at the *same*
+    /// revision, because a revision names the pending request set and an overlap
+    /// does not change it: the handle this call was made with stays valid for the
+    /// reply batch it was issued with. Appends and reply acceptance still advance
+    /// the revision as before, so a handle either of them superseded is still
+    /// refused here. A call that records nothing writes nothing.
+    ///
+    /// The returned progress is the call's response, not durable state: if it is
+    /// lost after a successful commit, the receipts it reported are still in the
+    /// record and reach the host through the reply path. See
+    /// [`crate::resumable::overlap`] for what a crash inside this call may
+    /// recompute and what spend it leaves unacknowledged.
+    pub fn advance_ready_cpu(
+        &self,
+        scope: &str,
+        handle: &str,
+        limit: NonZeroUsize,
+    ) -> Result<OverlapProgress, OverlapCheckpointError> {
+        let token = Token::parse(handle)?;
+        let directory = self.run_directory(token.run);
+        let _lock = directory.lock()?;
+        let mut record = directory.read(scope)?;
+        let pending = record.pending(token.revision)?.clone();
+        let (request_state, progress) = overlap::advance(&pending.request_state, limit)?;
+        let Some(request_state) = request_state else {
+            // Nothing was recorded, so the frontier stands exactly as it is.
+            return Ok(progress);
+        };
+        record.status = CheckpointStatus::Pending(Box::new(PendingSynthesis {
+            requests: pending.requests,
+            request_state,
+        }));
+        directory.write(&record)?;
+        Ok(progress)
+    }
+
     fn run_directory(&self, run: &str) -> RunDirectory {
         RunDirectory {
             path: self.root.join(run),
@@ -242,15 +339,15 @@ struct RunDirectory {
 }
 
 impl RunDirectory {
-    fn lock(&self) -> Result<File, CheckpointError> {
+    fn lock(&self) -> Result<FileLock, CheckpointError> {
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(self.path.join("lock"))
             .map_err(not_found)?;
-        match lock.try_lock() {
-            Ok(()) => Ok(lock),
+        match FileLock::try_exclusive(lock) {
+            Ok(lock) => Ok(lock),
             Err(TryLockError::WouldBlock) => Err(CheckpointError::Busy),
             Err(TryLockError::Error(error)) => Err(error.into()),
         }

@@ -1,0 +1,418 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://travisgilbert.dev/compute-offload/schemas/unary_synthesis_run.json",
+  "title": "unary_synthesis_run",
+  "description": "Canonical `output` of a `unary_synthesis` execution receipt. Solution, no-solution, unknown, timeout, invalid candidate, protocol failure, transport failure, request refusal, stale backend and missing capability are distinct statuses. Only a `solution` names a validated term and a reuse scope; every other status carries `assurance: none` or no search header at all, so a resource limit or a transport fault cannot read as 'no such function exists'.",
+  "type": "object",
+  "required": [
+    "status"
+  ],
+  "properties": {
+    "status": {
+      "enum": [
+        "solution",
+        "no_solution",
+        "unknown",
+        "timeout",
+        "invalid_candidate",
+        "protocol_failure",
+        "transport_failure",
+        "invalid_input",
+        "stale_backend",
+        "unavailable"
+      ]
+    },
+    "profile": {
+      "$ref": "#/$defs/profile"
+    },
+    "problem": {
+      "description": "The exact obligation the search ran against, including the host's interpretation revision.",
+      "type": "object",
+      "required": [
+        "profile",
+        "specification",
+        "lower",
+        "upper",
+        "grammar",
+        "source_revision"
+      ],
+      "properties": {
+        "profile": {
+          "$ref": "#/$defs/profile"
+        },
+        "specification": {
+          "type": "object",
+          "required": [
+            "scale",
+            "offset"
+          ],
+          "properties": {
+            "scale": {
+              "$ref": "#/$defs/canonical_integer"
+            },
+            "offset": {
+              "$ref": "#/$defs/canonical_integer"
+            }
+          },
+          "additionalProperties": false
+        },
+        "lower": {
+          "$ref": "#/$defs/canonical_integer"
+        },
+        "upper": {
+          "$ref": "#/$defs/canonical_integer"
+        },
+        "grammar": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/term"
+          }
+        },
+        "source_revision": {
+          "$ref": "#/$defs/digest"
+        }
+      },
+      "additionalProperties": false
+    },
+    "problem_id": {
+      "$ref": "#/$defs/digest"
+    },
+    "backend_identity": {
+      "description": "Deployment-bound identity of the cvc5 that answered: solver version, host deployment digest and fixed command.",
+      "$ref": "#/$defs/digest"
+    },
+    "backend_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "search_deadline_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 30000
+    },
+    "assurance": {
+      "enum": [
+        "none",
+        "cvc5_search_plus_affine_endpoint_validation",
+        "cvc5_infeasible_for_admitted_grammar"
+      ]
+    },
+    "term": {
+      "$ref": "#/$defs/term"
+    },
+    "validator": {
+      "const": "affine_interval_endpoints_i128_v1"
+    },
+    "artifact_reuse": {
+      "const": "in_memory_report_only",
+      "description": "A solution is reusable only as this process's in-memory report, inside its own interval. Nothing here is a durable artifact and no serialized report is re-admitted without revalidation."
+    },
+    "rejection": {
+      "description": "Why a candidate was refused, stated apart from the search result.",
+      "type": "object",
+      "required": [
+        "code"
+      ],
+      "properties": {
+        "code": {
+          "enum": [
+            "outside_grammar",
+            "counterexample",
+            "validation_budget"
+          ]
+        },
+        "input": {
+          "$ref": "#/$defs/canonical_integer"
+        }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "code": {
+              "const": "counterexample"
+            }
+          },
+          "required": [
+            "input"
+          ]
+        },
+        {
+          "properties": {
+            "code": {
+              "enum": [
+                "outside_grammar",
+                "validation_budget"
+              ]
+            }
+          },
+          "not": {
+            "required": [
+              "input"
+            ]
+          }
+        }
+      ]
+    },
+    "error": {
+      "type": "string",
+      "minLength": 1
+    },
+    "expected_backend_identity": {
+      "$ref": "#/$defs/digest"
+    },
+    "installed_backend_identity": {
+      "$ref": "#/$defs/digest"
+    }
+  },
+  "$defs": {
+    "canonical_integer": {
+      "type": "string",
+      "pattern": "^(0|-?[1-9][0-9]*)$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "profile": {
+      "const": "cvc5_unary_integer_v1"
+    },
+    "term": {
+      "enum": [
+        "input",
+        "negate",
+        "increment",
+        "decrement",
+        "zero",
+        "one"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "Every status that ran or could have run a search carries the full header.",
+      "if": {
+        "properties": {
+          "status": {
+            "enum": [
+              "solution",
+              "no_solution",
+              "unknown",
+              "timeout",
+              "invalid_candidate",
+              "protocol_failure",
+              "transport_failure"
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "required": [
+          "profile",
+          "problem",
+          "problem_id",
+          "backend_identity",
+          "backend_version",
+          "search_deadline_ms",
+          "assurance"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "solution"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "required": [
+          "term",
+          "validator",
+          "artifact_reuse"
+        ],
+        "properties": {
+          "assurance": {
+            "const": "cvc5_search_plus_affine_endpoint_validation"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "no_solution"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "term"
+              ]
+            },
+            {
+              "required": [
+                "validator"
+              ]
+            },
+            {
+              "required": [
+                "artifact_reuse"
+              ]
+            },
+            {
+              "required": [
+                "rejection"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "assurance": {
+            "const": "cvc5_infeasible_for_admitted_grammar"
+          }
+        }
+      }
+    },
+    {
+      "$comment": "A search that bore no claim: cvc5's fail/unknown, the wall deadline, a protocol fault, a transport fault, or a candidate the separate validator refused.",
+      "if": {
+        "properties": {
+          "status": {
+            "enum": [
+              "unknown",
+              "timeout",
+              "protocol_failure",
+              "transport_failure",
+              "invalid_candidate"
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "assurance": {
+            "const": "none"
+          }
+        },
+        "not": {
+          "required": [
+            "term",
+            "validator",
+            "artifact_reuse"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "invalid_candidate"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "required": [
+          "rejection"
+        ]
+      }
+    },
+    {
+      "$comment": "Refused before dispatch: no search ran, so the receipt asserts nothing about the grammar, the interval, or cvc5.",
+      "if": {
+        "properties": {
+          "status": {
+            "enum": [
+              "invalid_input",
+              "unavailable"
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "required": [
+          "error"
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "problem"
+              ]
+            },
+            {
+              "required": [
+                "problem_id"
+              ]
+            },
+            {
+              "required": [
+                "term"
+              ]
+            },
+            {
+              "required": [
+                "assurance"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "stale_backend"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "required": [
+          "error",
+          "expected_backend_identity",
+          "installed_backend_identity"
+        ],
+        "not": {
+          "required": [
+            "problem",
+            "term"
+          ]
+        }
+      }
+    }
+  ],
+  "additionalProperties": false
+}

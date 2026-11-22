@@ -1,0 +1,15 @@
+{
+  "profile_id": "co-t17-synthetic-fixture-1",
+  "route_id": "retrieval",
+  "model_ids": ["synth-completion-a"],
+  "corpus_ids": ["synth-corpus-a@r1"],
+  "notes": "Fixture replay, not a live run. A weaker route that ties the direct route on candidate full recall while losing on answer exactness, citations and composition: ins-0003 answers where held-out support is absent, and ins-0005 is unresolved.",
+  "instances": [
+    {"instance_id": "ins-0001", "status": "observed", "candidates": ["cand-alpha"], "answers": [{"answer_id": "ans-fit", "citations": ["src-report@r3"]}]},
+    {"instance_id": "ins-0002", "status": "observed", "candidates": ["cand-gamma", "cand-rho"], "answers": [{"answer_id": "ans-pair", "citations": ["src-letter@r1", "src-form@r2"]}]},
+    {"instance_id": "ins-0003", "status": "observed", "candidates": ["cand-delta"], "answers": [{"answer_id": "ans-unsupported-claim", "citations": ["src-note@r1"]}]},
+    {"instance_id": "ins-0004", "status": "observed", "candidates": [], "answers": []},
+    {"instance_id": "ins-0005", "status": "failed", "reason": "worker outage after dispatch: retrieval service exited mid-invocation"},
+    {"instance_id": "ins-0006", "status": "observed", "candidates": ["cand-theta"], "answers": [{"answer_id": "ans-org", "citations": ["src-dir@r4", "src-unrelated@r1"]}]}
+  ]
+}

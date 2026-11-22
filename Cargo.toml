@@ -30,6 +30,12 @@ include = [
 default = ["cp"]
 cp = ["dep:pumpkin-solver"]
 aries = ["cp", "dep:aries-solver"]
+# Explicit Rusty Red query-plan rewriting. Opt-in: the pinned query saturator
+# pulls the Rusty Red graph engine and its vendored egg backend into the package
+# graph, and the adapter is not yet reachable from the MCP route or from a
+# standalone operation. See docs/plans/w9-equality/query-rewrite/RECORD.md for the remaining
+# lowering and routing gates before this becomes a default dependency.
+query-rewrite = ["dep:rustyred_thg_core", "dep:rustyred_thg_query_saturate"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -46,6 +52,13 @@ petgraph = { version = "0.8", default-features = false, features = ["std", "grap
 # family. Published packages resolve `version`; the git source builds this repo
 # until that version is on crates.io.
 datalog = { package = "rustyred-datalog", version = "=0.1.0-beta.2", git = "https://github.com/Travis-Gilbert/RustyRedDB", rev = "bf6e58ef633de88ae6e0816a9ac43db0bce6b942" }
+# Direct dependency for the equality adapter, at the same pin as Datalog.
+egraph = { package = "rustyred-egraph", version = "=0.1.0-beta.2", git = "https://github.com/Travis-Gilbert/RustyRedDB", rev = "bf6e58ef633de88ae6e0816a9ac43db0bce6b942" }
+# Rusty Red query-plan saturation and the graph-engine registries it binds, at
+# the same pin. Dependency keys match the upstream lib names so the crates resolve
+# regardless of the package rename. `query-rewrite` feature only.
+rustyred_thg_query_saturate = { package = "rustyred-query-saturate", version = "=0.1.0-beta.2", optional = true, git = "https://github.com/Travis-Gilbert/RustyRedDB", rev = "bf6e58ef633de88ae6e0816a9ac43db0bce6b942" }
+rustyred_thg_core = { package = "rustyred-engine", version = "=0.1.0-beta.2", optional = true, git = "https://github.com/Travis-Gilbert/RustyRedDB", rev = "bf6e58ef633de88ae6e0816a9ac43db0bce6b942" }
 # Pricing table parsing for the observed cost model.
 toml = "0.8"
 # Keep Pumpkin's pre-1.0 API behind `executors::cp::ConstraintSolverBackend`.
@@ -60,6 +73,9 @@ path = "bins/offload-mcp.rs"
 [dev-dependencies]
 wait-timeout = "0.2"
 proptest = "1.7"
+# Check scoped Rust item references in the architecture ledger using the
+# parser already in the lockfile, rather than matching comments or strings.
+syn = { version = "2", default-features = false, features = ["full", "parsing"] }
 
 # Standalone crate: its own workspace root so cargo never adopts a parent workspace.
 [workspace]

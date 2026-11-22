@@ -1,5 +1,8 @@
 //! Bounded, snapshot-scoped corpus access. Hosts publish source bodies and
-//! issue grants out of band. Handles and citations are portable identifiers.
+//! issue grants out of band. Handles and citations are portable identifiers:
+//! [`SourceCitation`] pairs one handle with one source range so a fact can name
+//! the exact bytes it was materialized from, and [`FileCorpus::reopen`] reads
+//! those bytes back only under a grant the host issued now.
 
 mod files;
 
@@ -23,6 +26,8 @@ const ADAPTER: &str = "compute-offload.file-corpus";
 const SNAPSHOT_SCHEMA: &str = "compute-offload.corpus-snapshot.v1";
 const CHUNK_BYTES: usize = 64 * 1024;
 const MAX_CHUNKS: usize = MAX_CONTROL_BYTES / 80;
+pub const MAX_LITERAL_BYTES: usize = 256;
+pub const MAX_LITERAL_MATCHES: usize = 128;
 
 #[derive(Copy, Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,11 +63,55 @@ pub struct SourceMetadata {
     pub byte_len: u64,
 }
 
+/// One authorized read: the range it covered and the bytes it returned.
+///
+/// This is a response, not a credential. Both fields are public, so anyone can
+/// build one; agreeing with a citation's `SourceRef` therefore says nothing about
+/// content. Nothing here or in [`crate::context`] trusts caller-supplied bytes —
+/// a context fact reopens its citation through [`FileCorpus::reopen`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceRead {
     pub source: SourceRef,
     pub bytes: Vec<u8>,
+}
+
+/// A source range inside one snapshot, bound to the grant that authorized
+/// reading it: the handle it was issued under, and the source revision and
+/// locator it names. Carrying no authority, it is the identifier a context fact
+/// cites so an omission can name what to fetch again. Reopening needs the same
+/// store plus a live grant the host chose under its current policy; this record
+/// only says which grant the bytes belonged to, and its fields are private so
+/// only [`FileCorpus::cite`] can fill them in this process.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceCitation {
+    handle: RelationHandle,
+    source: SourceRef,
+}
+
+impl SourceCitation {
+    /// The handle the cited read was authorized under. Identification, not
+    /// authorization.
+    pub fn handle(&self) -> &RelationHandle {
+        &self.handle
+    }
+
+    /// The source revision and range the cited text covers.
+    pub fn source(&self) -> &SourceRef {
+        &self.source
+    }
+}
+
+/// Literal byte matches and their requested scope. An untruncated result
+/// covers exactly `ranges`, not the rest of a source or snapshot.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiteralMatches {
+    pub ranges: Vec<SourceRef>,
+    pub matches: Vec<SourceRef>,
+    /// An additional hit was found and the search stopped at the match limit.
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -133,6 +182,7 @@ pub enum CorpusError {
     UnsupportedLocator,
     SnapshotRequiresWholeSource,
     InvalidRange,
+    EmptySearch,
     MissingLineage,
     LimitExceeded { axis: String, maximum: u64 },
     Corrupt { reason: String },
@@ -154,6 +204,7 @@ impl fmt::Display for CorpusError {
                 write!(f, "snapshot members must name whole source revisions")
             }
             Self::InvalidRange => write!(f, "source byte range is outside the revision"),
+            Self::EmptySearch => write!(f, "literal search requires a phrase and source ranges"),
             Self::MissingLineage => write!(f, "derived source lacks resolvable source lineage"),
             Self::LimitExceeded { axis, maximum } => {
                 write!(f, "corpus {axis} exceeds {maximum}")
@@ -392,14 +443,47 @@ impl FileCorpus {
         handle: &RelationHandle,
         source: &SourceRef,
     ) -> Result<SourceRead, CorpusError> {
+        self.read_cited(access, run, handle, source)
+    }
+
+    /// Bind a source range to the grant it is issued under, producing the
+    /// identifier a context fact cites. This applies the same policy as
+    /// [`Self::read`] — same store, run, scope, snapshot, expiry and handle, and
+    /// a source the snapshot holds at a supported locator — and transfers no
+    /// bytes. A citation names the whole source revision or one byte range of it,
+    /// never a derived representation's own semantics.
+    pub fn cite(
+        &self,
+        access: &CorpusAccess,
+        run: &RunId,
+        handle: &RelationHandle,
+        source: &SourceRef,
+    ) -> Result<SourceCitation, CorpusError> {
         self.check_access(access, run, handle)?;
-        let range = requested_range(&access.entries, source)?;
-        check_limit(
-            "transfer_bytes",
-            range.end - range.start,
-            access.limits.max_bytes,
-        )?;
-        self.read_range(source, range)
+        requested_range(&access.entries, source)?;
+        Ok(SourceCitation {
+            handle: handle.clone(),
+            source: source.clone(),
+        })
+    }
+
+    /// Read back exactly the bytes one citation covers, under a grant this host
+    /// holds now. After a restart the store is reopened and the grant reissued
+    /// from the current policy; the citation decides nothing. A snapshot or scope
+    /// the new grant no longer carries is refused, and the new grant's byte limit
+    /// applies to the reopened range rather than the one that sufficed before.
+    ///
+    /// Chunk digests are what make the result the cited bytes. The declared
+    /// representation is not rechecked, so a range published as `Text` that holds
+    /// non-UTF-8 bytes still returns them; refusing that content is the caller's
+    /// boundary, not this read's.
+    pub fn reopen(
+        &self,
+        access: &CorpusAccess,
+        run: &RunId,
+        citation: &SourceCitation,
+    ) -> Result<SourceRead, CorpusError> {
+        self.read_cited(access, run, &citation.handle, &citation.source)
     }
 
     /// Resolve the entire batch and check aggregate admission before loading
@@ -432,6 +516,67 @@ impl FileCorpus {
             .collect()
     }
 
+    /// Find exact UTF-8 byte sequences within explicitly selected sources or
+    /// ranges. This does not normalize text, search across separate ranges, or
+    /// infer any semantic conclusion. The grant's aggregate read limits apply
+    /// before any bodies are loaded; hits cite exact offsets in each revision.
+    pub fn find_literal(
+        &self,
+        access: &CorpusAccess,
+        run: &RunId,
+        handle: &RelationHandle,
+        sources: &[SourceRef],
+        phrase: &str,
+        limit: NonZeroUsize,
+    ) -> Result<LiteralMatches, CorpusError> {
+        if sources.is_empty() || phrase.is_empty() {
+            return Err(CorpusError::EmptySearch);
+        }
+        check_limit(
+            "literal_bytes",
+            phrase.len() as u64,
+            MAX_LITERAL_BYTES as u64,
+        )?;
+        check_limit(
+            "literal_matches",
+            limit.get() as u64,
+            MAX_LITERAL_MATCHES as u64,
+        )?;
+        let mut matches = Vec::new();
+        let mut truncated = false;
+        for read in self.read_batch(access, run, handle, sources)? {
+            let origin = match read.source.locator {
+                SourceLocator::Bytes { start, .. } => start,
+                _ => 0, // read_batch only admitted byte ranges and whole sources.
+            };
+            for (offset, window) in read.bytes.windows(phrase.len()).enumerate() {
+                if window != phrase.as_bytes() {
+                    continue;
+                }
+                if matches.len() == limit.get() {
+                    truncated = true;
+                    break;
+                }
+                let start = origin + offset as u64;
+                matches.push(SourceRef {
+                    locator: SourceLocator::Bytes {
+                        start,
+                        end: start + phrase.len() as u64,
+                    },
+                    ..read.source.clone()
+                });
+            }
+            if truncated {
+                break;
+            }
+        }
+        Ok(LiteralMatches {
+            ranges: sources.to_vec(),
+            matches,
+            truncated,
+        })
+    }
+
     fn check_access(
         &self,
         access: &CorpusAccess,
@@ -451,6 +596,23 @@ impl FileCorpus {
             return Err(CorpusError::InvalidHandle);
         }
         Ok(())
+    }
+
+    fn read_cited(
+        &self,
+        access: &CorpusAccess,
+        run: &RunId,
+        handle: &RelationHandle,
+        source: &SourceRef,
+    ) -> Result<SourceRead, CorpusError> {
+        self.check_access(access, run, handle)?;
+        let range = requested_range(&access.entries, source)?;
+        check_limit(
+            "transfer_bytes",
+            range.end - range.start,
+            access.limits.max_bytes,
+        )?;
+        self.read_range(source, range)
     }
 
     fn source_index(&self, source: &SourceRef) -> Result<SourceIndex, CorpusError> {

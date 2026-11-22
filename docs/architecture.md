@@ -79,6 +79,8 @@ The original v1 inspected Compute Offload at fe791d696af99c33418ca57175ec320d85c
 
 This is a repository/feature ownership distinction, not a claim that no egglog code runs while an existing Datalog operation executes. The Datalog evaluator may use egglog internally, but that does not make it a general-purpose equality optimization API. The RustyRedDB pure engine exposes content-addressed rule packs, bounded saturation/extraction and typed relational witnesses; its invocation-oriented API is not, by itself, a durable live retraction service. The separate query optimizer accepts Rusty Red query IR, registries and graph revision, with explanations and replay checks. Presence of those implementations in Theorem or RustyRedDB must not be reported as completed upstream Compute Offload integration. [S29–S31, S64]
 
+After the baseline inspection, standalone Compute Offload added a direct `rustyred-egraph` dependency for one [pure expression profile](../spec/decompose-contract.md#equality-rewrite). The query-specific optimizer is not integrated. See the [W9 delivery record](plans/w9-equality/RECORD.md) for evidence and remaining gates.
+
 ### Historical correctness gaps and present disposition
 
 The original gap IDs remain regression obligations; describing all of them as still unfixed would be inaccurate.
@@ -89,7 +91,7 @@ The original gap IDs remain regression obligations; describing all of them as st
 | G02 Advisory quality floors | Explicit policy/admission blocks or labels degradation; confidence substitution removed in the W1 slice. | Genuine calibration/evaluation and compatibility policy; T03. |
 | G03 Cache inflates certainty | Receipt evidence/quality/coverage and declared interpretation identity are retained. | Complete host dependency declarations and durable invalidation; T04. |
 | G04 Resume loses services | Injected registry/planner can be passed to continuation. | Cross-process reopening of actual services; T05. |
-| G05 Replan/fusion overstatement | General integrated replanning and real combined invocation are not established by W1. | Measured plan revisions and invocation-level fusion evidence; T12/T13. |
+| G05 Replan/fusion overstatement | Bound filter counts revise the ready synthesis route; fusion is proposal-only and does not discount admission. [W5 evidence](plans/w5-measured-planning/RECORD.md). | General measured revisions, live leases and combined-invocation evidence; T12/T13. |
 | G06 String-based packing | Typed evidence and omission handles are present; character-based token estimate remains. | Actual token fit, support/contradiction bundles and richer constraints; T14. |
 | G07 Structural evidence overstatement | W1 adds typed evidence and evidence-aware MCP instructions. | Textual entailment/support, profile-specific assurance and downstream truthful interpretation. |
 | G08 Preprocessing/accounting | In-process admission/reservations are implemented. | Deliberate scheduling, recursive/worker/provider accounting and measured total outcomes. |
@@ -386,7 +388,7 @@ The following catalog is retained architecture scope. **Existing** means inspect
 | Semantic corpus operations: extract, compare, join and rank evidence | Actual LOTUS and Palimpzest with Abacus | Committed, separate adapters and locked environments; retain CO-SEM-01–07. |
 | Temporal/resource scheduling | Migrate the existing Aries adapter; retain Pumpkin templates | Committed; fixed-task scheduling first, higher-level action planning remains EXT-03. |
 | Exact graph, set and rule queries | Existing Rusty Red Datalog, graph and set executors | Existing; reuse witness and closure semantics rather than duplicate them. |
-| Equivalent expression and query rewriting | Theorem-embedded egglog integration and external RustyRedDB `rustyred-egraph` / `rustyred-query-saturate` | Selected **upstream migration/integration**, not an existing standalone Compute Offload general capability; different IRs and assurance boundaries, Section 13. |
+| Equivalent expression and query rewriting | Theorem-embedded egglog integration and external RustyRedDB `rustyred-egraph` / `rustyred-query-saturate` | A [pure expression profile](../spec/decompose-contract.md#equality-rewrite) and an opt-in [guarded query adapter](../src/query_rewrite.rs) are integrated. General rewrites and Theorem adoption remain open. |
 | Incremental derived views | Differential Dataflow prototype; DBSP/Feldera alternative | Selected maintenance capability; one initial backend after a recorded selection gate, Section 14. |
 | Small function/predicate synthesis | cvc5 SyGuS | Selected; immutable specification, grammar checks and verification, Section 13. |
 | Incomplete structured problem validation | CUE worker or adapter | Selected; distinguish incomplete, conflicting and concrete values. |
@@ -428,6 +430,8 @@ HiGHS adds numerical LP, MIP and supported convex-QP solving; JuMP is a modeling
 
 SymPy operations take declared domains and assumptions and preserve conditional or unresolved solutions. Numbat illustrates dimension-aware calculation. A result such as a symbolic identity is valid only under its declared domain; a unit conversion does not establish the accuracy of the original measurement. [S41]
 
+Standalone has a [bounded exact unit calculation profile](plans/w12-numeric/RECORD.md) for four binary operations. It is available to Rust hosts but is not yet routed by the planner or MCP, and it does not implement symbolic formulas.
+
 FLINT/Arb supplies ball arithmetic: a midpoint and radius enclosing the result under supplied inputs and supported operations. The canonical result must preserve that enclosure through transfer and printing. Its radius is a numerical error bound, not a statistical credible interval. [S42]
 
 **CO-NUM-01 Numerical representation.** Mathematical operations MUST declare exact/rational/decimal/floating/interval representation, domains, units, precision, rounding and applicable tolerances. Acceptance: incompatible units and unsupported coercions are rejected; changing representation changes the problem identity.
@@ -458,9 +462,9 @@ Julia's Symbolics/ModelingToolkit/SciML profile supplies equation transformation
 
 ### Integrate existing equality engines into the standalone runtime
 
-Theorem currently embeds `theorem-egraph`/egglog through its local `theorem-datalog` path. Separately, RustyRedDB provides a publicly reusable `rustyred-egraph` pure engine and a distinct `rustyred-query-saturate` query optimizer. Standalone Compute Offload depends only on `rustyred-datalog` from that family; neither general equality rewrites nor query-plan saturation are exposed as standalone public operations merely through that dependency.
+Theorem embeds `theorem-egraph`/egglog through its local `theorem-datalog` path. Separately, RustyRedDB provides a publicly reusable `rustyred-egraph` pure engine and a distinct `rustyred-query-saturate` query optimizer. Standalone Compute Offload integrates the pure engine directly for the `i64_add_zero_v1` profile. Its Datalog dependency does not provide a general equality API or access to query-plan saturation.
 
-There are two **candidate backend interfaces to integrate**: the pure RustyRedDB equality engine with admitted rule packs, bounded schedules and expression extraction, and the query-specific `rustyred-query-saturate` backend requiring Rusty Red query IR, registries and graph revisions. First establish semantics and parity against Theorem's embedded implementation; then qualify explicit public operators and their adapters in standalone Compute Offload. The standalone operation DAG is not automatically equivalent to either backend IR. [S29–S31, S64]
+The separate, opt-in [`query-rewrite` profile](plans/w9-equality/query-rewrite/RECORD.md) integrates the pinned query optimizer for Rust hosts that can supply typed Rusty Red query IR, live registries and a graph revision. The adapter checks replay with the same rule library. A standalone query operation, MCP route, and downstream Theorem parity remain open. The standalone operation DAG is not automatically equivalent to either backend IR. [S29–S31, S64]
 
 The general rewrite adapter accepts a typed expression, semantic domain, rule-pack identity, assumptions, cost model and resource limits. The query adapter additionally binds source snapshots and registry identities. Both return a selected representation, stop reason, available explanation and assurance scope. A selected cheaper term is a proposal until actual execution confirms its runtime cost.
 
@@ -483,6 +487,8 @@ The synthesis adapter accepts an immutable formal specification, typed signature
 Initial tasks are small predicates, piecewise arithmetic, bounded normalization and reusable transformations. If the input specification contains only examples, the result remains example-constrained; a passing candidate has not established behavior for unspecified inputs. Source interpretation remains a separate obligation.
 
 cvc5 exposes solution, no-solution and unknown results. Its solution-checking options are useful validation mechanisms, but a check performed by the generating solver is not automatically an independent proof. Some synthesis options can relax grammar reconstruction; the adapter must explicitly validate that the emitted candidate belongs to the admitted grammar. [S35]
+
+Standalone has a host-admitted [unary integer profile](plans/w9-synthesis/RECORD.md) through the common Rust registry and MCP. Rust hosts can revalidate saved typed reports without rerunning search. Automatic cache selection and dependency-driven invalidation remain open.
 
 **CO-SYN-01 Fixed specification.** Search and repair MUST preserve the specification, grammar and assumptions unless a new problem revision is explicitly created. Acceptance: deleting a failing condition cannot turn an unsuccessful candidate into success for the original task.
 
@@ -630,6 +636,8 @@ Architecture acceptance includes ordinary user tasks with no language-specific d
 ### Bidirectional parity inventory
 
 Migration must compare both repositories. Standalone has its own dependency and contract evolution; Theorem has Aries and host integration. Copying one tree over the other risks losing functionality or reintroducing internal path dependencies. The inventory should map every real entry point, operation variant, public type, wire schema, receipt shape, cache behavior, solver feature and recovery path.
+
+The [initial cutover inventory](plans/w6-theorem-cutover/INVENTORY.md) maps the scheduling, context packing and receiver recovery entry points at pinned revisions and records the host decisions before adoption.
 
 | Migration area | Preserve upstream | Preserve in Theorem host |
 | --- | --- | --- |

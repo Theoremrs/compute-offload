@@ -35,7 +35,9 @@
               "code_synthesis_surrogate",
               "code_exec",
               "set_intersection",
-              "adamic_adar"
+              "adamic_adar",
+              "equality_rewrite",
+              "unary_synthesis"
             ]
           }
         }

@@ -1,0 +1,30 @@
+{
+  "status": "solution",
+  "profile": "cvc5_unary_integer_v1",
+  "problem": {
+    "profile": "cvc5_unary_integer_v1",
+    "specification": {
+      "scale": "1",
+      "offset": "1"
+    },
+    "lower": "-10",
+    "upper": "10",
+    "grammar": [
+      "input",
+      "negate",
+      "increment",
+      "decrement",
+      "zero",
+      "one"
+    ],
+    "source_revision": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  "problem_id": "sha256:6a55a84d696c83c8da8e41d878186f60c14b8d593ebeb912318c6fa2ca42546c",
+  "backend_identity": "sha256:64a6c70eef91daa3acb5a3674de1cc1c9e69f582710e61771ce73748eb287ec9",
+  "backend_version": "This is cvc5 version 1.0.3",
+  "search_deadline_ms": 5000,
+  "assurance": "cvc5_search_plus_affine_endpoint_validation",
+  "term": "increment",
+  "validator": "affine_interval_endpoints_i128_v1",
+  "artifact_reuse": "in_memory_report_only"
+}

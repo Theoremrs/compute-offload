@@ -1,0 +1,21 @@
+{
+  "profile_id": "co-t17-synthetic-fixture-1",
+  "split_id": "t17-synthetic-heldout-a",
+  "evidence_class": "fixture",
+  "notes": "Controlled synthetic profile. It pins the denominator, the label/model/corpus identities and the gates before any route output is scored, so the scorer's own behaviour can be tested. These thresholds are fixture decisions, not workload targets.",
+  "instances": ["ins-0001", "ins-0002", "ins-0003", "ins-0004", "ins-0005", "ins-0006"],
+  "routes": ["direct", "retrieval"],
+  "label_digest": "2ddbcbb3e2ff14bea7b937bf040743248075fd4871b067d74103e4251a6922eb",
+  "label_instance_count": 6,
+  "model_ids": ["synth-completion-a"],
+  "corpus_ids": ["synth-corpus-a@r1"],
+  "gates": [
+    {"gate_id": "g-cand-micro", "metric": "candidate_micro_recall", "op": ">=", "threshold": 0.75, "denominator": "gold_candidates"},
+    {"gate_id": "g-cand-full", "metric": "candidate_full_recall_rate", "op": ">=", "threshold": 0.6, "denominator": "candidate_bearing_instances"},
+    {"gate_id": "g-answer-exact", "metric": "exact_supported_rate", "op": ">=", "threshold": 0.8, "denominator": "declared_instances"},
+    {"gate_id": "g-answer-cited", "metric": "exact_supported_cited_rate", "op": ">=", "threshold": 0.6, "denominator": "declared_instances"},
+    {"gate_id": "g-composition", "metric": "clean_composition_rate", "op": ">=", "threshold": 0.5, "denominator": "declared_instances"},
+    {"gate_id": "g-outcomes", "metric": "unresolved_outcome_share", "op": "<=", "threshold": 0.2, "denominator": "declared_instances"}
+  ],
+  "confidence": 0.95
+}

@@ -10,27 +10,36 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
-use compute_offload::context::{ContextPacket, ResolvedContext};
+use compute_offload::budget::BudgetLimits;
+use compute_offload::context::{
+    byte_bound, ContextPacket, Fit, Limits, Material, PromptEnvelope, ResolvedContext,
+    StrictPacket, UnverifiedReason,
+};
 use compute_offload::decompose::decompose_and_plan;
-use compute_offload::executors::{execute_operations, ExecutionRun, ExecutorRegistry};
+use compute_offload::executors::sygus::{parse_digest, SynthesisCapability, SynthesisExecutor};
+use compute_offload::executors::{
+    execute_operations_with_registry, ExecutionRun, ExecutorRegistry,
+};
 use compute_offload::feedback::recalibrate;
 use compute_offload::graph::{stable_hash, GraphSnapshot};
 use compute_offload::resumable::checkpoint::{
     CheckpointError, CheckpointStatus, FileCheckpointStore,
 };
 use compute_offload::resumable::{
-    execute_until_synthesis, resume_plan, schema_constrained_synthesis_ids, ExecutionFailure,
-    ExecutionOutcome, PendingSynthesis, SynthesisResult,
+    execute_until_synthesis_with, resume_plan_with, schema_constrained_synthesis_ids,
+    ExecutionFailure, ExecutionOutcome, PendingSynthesis, SynthesisResult,
 };
 use compute_offload::{
     plan_from_json, CalibrationSample, OffloadLedger, Operation, OperationPlanner, PlannerConfig,
     DEFAULT_FACT_TOKEN_BUDGET,
 };
+use serde::Serialize;
 
 const LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
 const MRTR_PROTOCOL_VERSION: &str = "2026-07-28";
@@ -51,12 +60,77 @@ fn checkpoint_store() -> Result<Option<&'static FileCheckpointStore>, Checkpoint
         .map_err(Clone::clone)
 }
 
+/// Host opt-in for the cvc5 unary synthesis profile. Operation data can never
+/// name an executable, arguments, or a deployment identity, so the trusted
+/// installation is attested once per server process from these variables. All
+/// three are required together: a binary without both real digests is not a
+/// deployment this server can bind results to.
+const CVC5_BINARY_ENV: &str = "OFFLOAD_CVC5_BINARY";
+const CVC5_DEPLOYMENT_ENV: &str = "OFFLOAD_CVC5_DEPLOYMENT_REVISION";
+const CVC5_SOURCE_ENV: &str = "OFFLOAD_CVC5_SOURCE_REVISION";
+
+/// The registry every execution path shares: the crate's CPU arms plus, when the
+/// host opted in, one attested cvc5 deployment. Discovery is never implicit
+/// here, so an absent opt-in yields a typed `unavailable` receipt rather than a
+/// binary picked up from `PATH`. The deployment is probed once per process and
+/// cloned from that attestation, so every receipt in the process carries the
+/// same backend identity.
+fn execution_registry() -> Result<ExecutorRegistry, String> {
+    static EXECUTOR: OnceLock<Result<Option<SynthesisExecutor>, String>> = OnceLock::new();
+    let executor = match EXECUTOR.get_or_init(attested_executor) {
+        Ok(executor) => executor.clone(),
+        Err(error) => return Err(error.clone()),
+    };
+    let mut registry = ExecutorRegistry::with_default_cpu_arms();
+    if let Some(executor) = executor {
+        registry.register(Box::new(executor));
+    }
+    Ok(registry)
+}
+
+fn attested_executor() -> Result<Option<SynthesisExecutor>, String> {
+    let Some(capability) = attested_capability()? else {
+        // No opt-in: the kind stays unregistered, so every synthesis step
+        // reports typed `unavailable` instead of borrowing another engine.
+        return Ok(None);
+    };
+    SynthesisExecutor::connect(&capability)
+        .map(Some)
+        .map_err(|error| format!("{CVC5_BINARY_ENV} deployment is not usable: {error}"))
+}
+
+fn attested_capability() -> Result<Option<SynthesisCapability>, String> {
+    let Some(binary) = std::env::var_os(CVC5_BINARY_ENV) else {
+        return Ok(None);
+    };
+    let binary = PathBuf::from(binary);
+    if !binary.is_absolute() {
+        return Err(format!(
+            "{CVC5_BINARY_ENV} must be an absolute path to a cvc5 executable the host trusts"
+        ));
+    }
+    Ok(Some(SynthesisCapability {
+        binary,
+        deployment_revision: attested(CVC5_DEPLOYMENT_ENV)?,
+        source_revision: attested(CVC5_SOURCE_ENV)?,
+    }))
+}
+
+fn attested(variable: &str) -> Result<[u8; 32], String> {
+    let text = std::env::var_os(variable).ok_or_else(|| {
+        format!("{variable} is required once {CVC5_BINARY_ENV} is set: receipts bind to it")
+    })?;
+    let text = text
+        .to_str()
+        .ok_or_else(|| format!("{variable} must be UTF-8"))?;
+    parse_digest(text).map_err(|error| format!("{variable}: {error}"))
+}
+
 #[derive(Clone)]
 struct SessionRecord<T> {
     value: T,
     last_used: u64,
 }
-
 /// Process-global tap for `route_operation` calls (W4). Every routed call
 /// appends one row so the ledger feeds the observed cost model.
 fn route_ledger() -> &'static Mutex<Vec<Value>> {
@@ -222,8 +296,14 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "execute_plan",
-                "description": "Execute through the next synthesis boundary. Returns a complete run, native MRTR InputRequiredResult on 2026-07-28 clients, or a pending ordinary result on earlier clients.",
-                "inputSchema": { "type": "object", "properties": { "operations": { "type": "array" }, "snapshot": { "type": "object" }, "session_id": { "type": "string" } }, "required": ["operations"] }
+                "description": "Execute through the next synthesis boundary. Optional budget.max_calls and budget.max_concurrent cap this run's dispatch reservations and carry through resume. They do not meter calls made by the host outside this run. Returns a complete run, native MRTR InputRequiredResult on 2026-07-28 clients, or a pending ordinary result on earlier clients.",
+                "inputSchema": { "type": "object", "properties": {
+                    "operations": { "type": "array" }, "snapshot": { "type": "object" }, "session_id": { "type": "string" },
+                    "budget": { "type": "object", "additionalProperties": false, "properties": {
+                        "max_calls": { "type": "integer", "minimum": 0 },
+                        "max_concurrent": { "type": "integer", "minimum": 0 }
+                    } }
+                }, "required": ["operations"] }
             },
             {
                 "name": "resume_plan",
@@ -237,12 +317,12 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "route_operation",
-                "description": "Route symbolic work (reachability, transitive closure, shortest and weighted paths, counts, aggregations, set operations, joins over graph or tabular facts) to the exact CPU executors and return a compact fact block for prompt injection. Call before reasoning over such questions. Returns { facts (one-per-line, capped at the 800-token budget), receipt_digest, residual_instruction (describes the evidence actually supplied), evidence (per-fact class and producer), omissions (reopenable handles), injected_token_estimate, truncated, total_available }. Pass detail: full to return the complete fact set. Input: { operations: [Operation], snapshot?: GraphSnapshot, detail?: \"full\", caller_surface?: string }.",
-                "inputSchema": { "type": "object", "properties": { "operations": { "type": "array" }, "snapshot": { "type": "object" }, "detail": { "type": "string" }, "caller_surface": { "type": "string" } }, "required": ["operations"] }
+                "description": "Route symbolic work (reachability, transitive closure, shortest and weighted paths, counts, aggregations, set operations, joins over graph or tabular facts) to the exact CPU executors and return a compact fact block for prompt injection. Call before reasoning over such questions. Returns { facts (one-per-line), receipt_digest, residual_instruction (describes the evidence actually supplied), evidence (per-fact class and producer), omissions (reopenable handles), injected_token_estimate, token_accounting, truncated, total_available; with token_limit also rendered_prompt, the exact counted prompt bytes }. By default the fact budget is the 800-token heuristic over raw fact lines, so token_accounting.verified is false and the limit is not enforced: injected_token_estimate understates the annotated prompt that is actually rendered. Pass token_limit (with optional stable_prefix_tokens, tool_overhead_tokens, reserved_output_tokens, in preference to detail) to pack against that limit instead: no target tokenizer can cross JSON, so the request is counted by the one-token-per-original-byte bound and rendered_prompt plus the declared envelope are what that figure covers. That bound verifies the limit only when the host attests its condition with tokenizer_attestation = \"one_token_per_original_byte_with_framing_included\": the provider emits at most one token per original byte and every normalization, chat-template marker and framing token it bills is inside rendered_prompt or the declared envelope. Without the attestation the accounting is still returned but token_accounting.fit is unverified (limit reported, never claimed satisfied) — do not infer that all providers fit the bound. A verified fit additionally reserves reserved_output_tokens. token_accounting.total_request_tokens is null when the total exceeds every expressible limit. Present but invalid token options, or any other tokenizer_attestation value, is a typed tool error raised before the operations execute. Pass detail: full to return the complete fact set. Input: { operations: [Operation], snapshot?: GraphSnapshot, detail?: \"full\", token_limit?: integer, stable_prefix_tokens?: integer, tool_overhead_tokens?: integer, reserved_output_tokens?: integer, tokenizer_attestation?: \"one_token_per_original_byte_with_framing_included\", caller_surface?: string }.",
+                "inputSchema": { "type": "object", "properties": { "operations": { "type": "array" }, "snapshot": { "type": "object" }, "detail": { "type": "string" }, "token_limit": { "type": "integer", "minimum": 0 }, "stable_prefix_tokens": { "type": "integer", "minimum": 0 }, "tool_overhead_tokens": { "type": "integer", "minimum": 0 }, "reserved_output_tokens": { "type": "integer", "minimum": 0 }, "tokenizer_attestation": { "type": "string", "enum": ["one_token_per_original_byte_with_framing_included"] }, "caller_surface": { "type": "string" } }, "required": ["operations"] }
             },
             {
                 "name": "route_ledger",
-                "description": "Return the accumulated route_operation ledger rows (operation_kinds, cpu_ms, injected_tokens, receipt_digest, caller_surface). This tap feeds the observed cost model.",
+                "description": "Return route_operation ledger rows. cpu_ms sums observed CPU only; cpu_measurement says whether that total is complete, partial, or unobserved. Also includes operation_kinds, injected_tokens, receipt_digest, and caller_surface.",
                 "inputSchema": { "type": "object", "properties": {} }
             },
             {
@@ -344,7 +424,14 @@ fn legacy_resume(
         }
         effective_arguments["session_id"] = json!(session_id);
     }
-    let outcome = resume_plan(request_state, results).map_err(|error| error.to_string())?;
+    let registry = execution_registry()?;
+    let outcome = resume_plan_with(
+        request_state,
+        results,
+        &registry,
+        &OperationPlanner::new(PlannerConfig::default()),
+    )
+    .map_err(|error| error.to_string())?;
     pending_sessions().lock().unwrap().remove(&state_key);
     dispatch_execution(&effective_arguments, outcome)
 }
@@ -387,18 +474,47 @@ fn tool_decompose_and_plan(arguments: &Value) -> Result<ToolDispatch, String> {
     complete(outcome)
 }
 
+fn parse_run_budget(arguments: &Value) -> Result<Option<BudgetLimits>, String> {
+    let Some(budget) = arguments.get("budget") else {
+        return Ok(None);
+    };
+    let fields = budget.as_object().ok_or("'budget' must be an object")?;
+    let mut limits = BudgetLimits::default();
+    for (axis, value) in fields {
+        let limit = match axis.as_str() {
+            "max_calls" => &mut limits.max_calls,
+            "max_concurrent" => &mut limits.max_concurrent,
+            _ => return Err(format!("unknown budget limit '{axis}'")),
+        };
+        *limit = Some(
+            value
+                .as_u64()
+                .ok_or_else(|| format!("budget.{axis} must be a nonnegative integer"))?,
+        );
+    }
+    Ok(Some(limits))
+}
+
 fn tool_execute_plan(arguments: &Value) -> Result<ToolDispatch, String> {
     let operations = parse_operations(arguments)?;
     let snapshot = parse_snapshot(arguments)?;
     let config = PlannerConfig {
         graph_version: graph_version(arguments),
+        budget: parse_run_budget(arguments)?,
         ..PlannerConfig::default()
     };
     let store = match checkpoint_store() {
         Ok(store) => store,
         Err(error) => return Ok(ToolDispatch::CheckpointRejected(error)),
     };
-    let outcome = execute_until_synthesis(operations, snapshot, config);
+    let registry = execution_registry()?;
+    let outcome = execute_until_synthesis_with(
+        operations,
+        snapshot,
+        config.clone(),
+        &registry,
+        &OperationPlanner::new(config),
+    );
     match (store, outcome) {
         (Some(store), ExecutionOutcome::PendingSynthesis(pending)) => {
             Ok(match store.save(&session_id(arguments), pending) {
@@ -455,7 +571,7 @@ fn resume_execution(
         &session_id(arguments),
         request_state,
         results,
-        &ExecutorRegistry::with_default_cpu_arms(),
+        &execution_registry()?,
         &OperationPlanner::new(PlannerConfig::default()),
     ) {
         Ok(ExecutionOutcome::PendingSynthesis(pending)) => Ok(ToolDispatch::Pending(pending)),
@@ -491,6 +607,9 @@ fn tool_ledger_totals(arguments: &Value) -> Result<ToolDispatch, String> {
 }
 
 fn tool_route_operation(arguments: &Value) -> Result<ToolDispatch, String> {
+    // Parse every routing option before dispatch, so an unusable option is a
+    // typed failure rather than wasted exact work or a silent revert.
+    let routing = Routing::parse(arguments)?;
     let operations = parse_operations(arguments)?;
     let operation_kinds: Vec<String> = operations
         .iter()
@@ -498,46 +617,206 @@ fn tool_route_operation(arguments: &Value) -> Result<ToolDispatch, String> {
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
     let snapshot = parse_snapshot(arguments)?;
-    let detail_full = arguments.get("detail").and_then(Value::as_str) == Some("full");
     let caller_surface = arguments
         .get("caller_surface")
         .and_then(Value::as_str)
         .unwrap_or("mcp")
         .to_string();
 
-    let run = execute_operations(operations, snapshot, PlannerConfig::default());
-    let cpu_ms: f64 = run.receipts.iter().map(|r| r.cost.cpu_ms).sum();
-    let budget = if detail_full {
-        u64::MAX
-    } else {
-        DEFAULT_FACT_TOKEN_BUDGET
+    let registry = execution_registry()?;
+    let run =
+        execute_operations_with_registry(operations, snapshot, PlannerConfig::default(), &registry);
+    let (cpu_count, cpu_ms) = run
+        .receipts
+        .iter()
+        .filter(|receipt| receipt.cpu_time_observation.is_observed())
+        .fold((0, 0.0), |(count, total), receipt| {
+            (count + 1, total + receipt.cost.cpu_ms)
+        });
+    let cpu_measurement = match cpu_count {
+        0 => "unobserved",
+        count if count == run.receipts.len() => "complete",
+        _ => "partial",
     };
     let context = context_from_receipts(&run);
-    let packet = ContextPacket::pack(&context, budget);
+    let strict = strict_pack(&routing, &context)?;
+    let packet = match &strict {
+        Some(packed) => packed.packet().clone(),
+        None => ContextPacket::pack(
+            &context,
+            if routing.detail_full {
+                u64::MAX
+            } else {
+                DEFAULT_FACT_TOKEN_BUDGET
+            },
+        ),
+    };
     let block = packet.fact_block();
     let receipt_digest = stable_hash(&run.receipts);
-
+    let accounting = token_accounting(&packet, strict.as_ref(), routing.attested);
+    // The exact bytes the verdict was drawn on, taken from the strict pack so it
+    // cannot drift from what was counted. `facts` plus `residual_instruction`
+    // are not them: the rendered prompt also carries the instruction, evidence
+    // labels, omission summary and residual text. The legacy path has no counted
+    // text, so it reports none rather than inviting an unverified comparison.
+    let rendered_prompt = strict.as_ref().map(|packed| packed.packet().render());
     // W4 ledger tap: one row per routed call, feeding the observed cost model.
     route_ledger().lock().unwrap().push(json!({
         "operation_kinds": operation_kinds,
         "cpu_ms": cpu_ms,
+        "cpu_measurement": cpu_measurement,
         "injected_tokens": block.injected_tokens,
         "receipt_digest": receipt_digest,
         "caller_surface": caller_surface,
+        "accounting_basis": packet.fit_basis,
     }));
 
-    Ok(ToolDispatch::Complete(json!({
+    let mut result = json!({
         "facts": block.render(),
         "receipt_digest": receipt_digest,
         "residual_instruction": compute_offload::context::residual_instruction(&packet.facts, &packet.omissions),
         "injected_token_estimate": block.injected_tokens,
+        "token_accounting": accounting,
         "truncated": block.truncated,
         "total_available": block.total_available,
         "evidence": packet.facts.iter().map(|fact| json!({
             "label": fact.label, "producer": fact.producer(), "evidence": fact.evidence, "quality": fact.quality,
         })).collect::<Vec<_>>(),
         "omissions": packet.omissions,
-    })))
+    });
+    if let Some(prompt) = rendered_prompt {
+        result["rendered_prompt"] = json!(prompt);
+    }
+    Ok(ToolDispatch::Complete(result))
+}
+
+/// The bound condition a host must attest for a byte-conservative limit to
+/// verify: the target tokenizer emits at most one token per original byte, and
+/// every normalization, chat-template marker and framing token it bills sits
+/// inside the counted prompt plus the declared envelope. Any other value is
+/// rejected rather than guessed.
+const TOKENIZER_ATTESTATION: &str = "one_token_per_original_byte_with_framing_included";
+
+/// How a routed call should be packed, fully validated before dispatch.
+#[derive(Debug)]
+struct Routing {
+    detail_full: bool,
+    limit: Option<u64>,
+    attested: bool,
+    envelope: PromptEnvelope,
+}
+
+impl Routing {
+    fn parse(arguments: &Value) -> Result<Self, String> {
+        let limit = optional_tokens(arguments, "token_limit")?;
+        let attested = attest_tokenizer(arguments)?;
+        if limit.is_none() && attested {
+            return Err(format!(
+                "`tokenizer_attestation` = {TOKENIZER_ATTESTATION} attests a bound for a \
+                 `token_limit`; pass token_limit or omit the attestation"
+            ));
+        }
+        Ok(Self {
+            detail_full: arguments.get("detail").and_then(Value::as_str) == Some("full"),
+            limit,
+            attested,
+            envelope: PromptEnvelope {
+                stable_prefix_tokens: optional_tokens(arguments, "stable_prefix_tokens")?
+                    .unwrap_or_default(),
+                tool_overhead_tokens: optional_tokens(arguments, "tool_overhead_tokens")?
+                    .unwrap_or_default(),
+                reserved_output_tokens: optional_tokens(arguments, "reserved_output_tokens")?
+                    .unwrap_or_default(),
+            },
+        })
+    }
+}
+
+/// An absent token count is unset; a value that is present but not a
+/// non-negative integer is a typed error, never a silent
+/// revert to the legacy path or to zero.
+fn optional_tokens(arguments: &Value, field: &str) -> Result<Option<u64>, String> {
+    match arguments.get(field) {
+        None => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+            format!("`{field}` must be a non-negative integer token count, got {value}")
+        }),
+    }
+}
+
+fn attest_tokenizer(arguments: &Value) -> Result<bool, String> {
+    match arguments.get("tokenizer_attestation") {
+        None => Ok(false),
+        Some(value @ Value::String(_)) if value.as_str() == Some(TOKENIZER_ATTESTATION) => Ok(true),
+        Some(value) => Err(format!(
+            "`tokenizer_attestation` must be {TOKENIZER_ATTESTATION} (the bound's condition \
+             holds for the target tokenizer, with all normalization, markers and framing \
+             inside the counted bytes and envelope), got {value}"
+        )),
+    }
+}
+
+/// Pack against a host-declared limit over the whole rendered request when one
+/// is supplied. Over JSON no target tokenizer can cross the transport, so the
+/// limit is carried by the byte bound; without an explicit attestation that the
+/// bound's condition holds for the tokenizer behind it, the accounting is still
+/// reported but the fit stays unverified rather than claimed.
+fn strict_pack(
+    routing: &Routing,
+    context: &ResolvedContext,
+) -> Result<Option<StrictPacket>, String> {
+    let Some(limit) = routing.limit else {
+        return Ok(None);
+    };
+    let limits = if routing.attested {
+        Limits::conservative(limit)
+    } else {
+        Limits::unattested_bound(limit)
+    };
+    StrictPacket::pack(context, &routing.envelope, &limits, &Material::default())
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+/// What the returned token figures are, whether the limit holds, and whether
+/// anyone attested the counting basis. The heuristic path never reports a
+/// satisfied limit, and an unattested bound never claims one. `null` under
+/// `total_request_tokens` means the total exceeds every expressible limit rather
+/// than standing in for one.
+fn token_accounting(
+    packet: &ContextPacket,
+    strict: Option<&StrictPacket>,
+    attested: bool,
+) -> Value {
+    let mut accounting = json!({
+        "basis": value_of(&packet.fit_basis),
+        "verified": packet.verified,
+        "attested": attested,
+        "fit": value_of(&Fit::Unverified {
+            limit: None,
+            reason: UnverifiedReason::NoBasis,
+        }),
+        "limit": null,
+        "render_tokens": null,
+        "header_tokens": 0,
+        "reserved_output_tokens": 0,
+        "total_request_tokens": null,
+        "render_token_bound": byte_bound(&packet.render()),
+        "injected_token_estimate": packet.injected_tokens,
+    });
+    if let Some(packed) = strict {
+        accounting["fit"] = value_of(&packed.fit());
+        accounting["limit"] = json!(packed.limit());
+        accounting["render_tokens"] = json!(packed.content_tokens());
+        accounting["header_tokens"] = json!(packed.header_tokens());
+        accounting["reserved_output_tokens"] = json!(packed.reserved_output_tokens());
+        accounting["total_request_tokens"] = json!(packed.total_tokens());
+    }
+    accounting
+}
+
+fn value_of<T: Serialize>(value: &T) -> Value {
+    serde_json::to_value(value).unwrap_or_else(|_| json!("unavailable"))
 }
 
 fn protocol_is_mrtr(version: &str) -> bool {
@@ -953,6 +1232,17 @@ mod tests {
             .unwrap()
             .starts_with("sha256:sha256:"));
         assert!(!sc["residual_instruction"].as_str().unwrap().is_empty());
+        assert_eq!(sc["token_accounting"]["verified"], false);
+        assert_eq!(sc["token_accounting"]["basis"]["basis"], "heuristic");
+        assert_eq!(sc["token_accounting"]["fit"]["fit"], "unverified");
+        assert!(sc["token_accounting"]["limit"].is_null());
+        assert!(
+            sc["token_accounting"]["render_token_bound"]
+                .as_u64()
+                .unwrap()
+                > sc["injected_token_estimate"].as_u64().unwrap(),
+            "the sound bound exceeds the raw-line estimate it replaces"
+        );
 
         // detail: full returns the complete set with no truncation.
         let mut full_args = args.clone();
@@ -987,6 +1277,164 @@ mod tests {
             .unwrap()
             .starts_with("sha256:sha256:"));
         assert_eq!(row["caller_surface"], "test");
+    }
+
+    /// A four-edge chain, small enough that its bounded prompt fits an ample
+    /// limit and large enough that omissions are observable.
+    fn routing_fixture() -> Value {
+        let edges: Vec<Value> = (0..4)
+            .map(|i| json!([format!("m{i}"), format!("m{}", i + 1)]))
+            .collect();
+        json!({
+            "operations": [{
+                "operation_id": "reach",
+                "kind": "datalog_derivation",
+                "input_key": { "edges": edges }
+            }],
+            "caller_surface": "test"
+        })
+    }
+
+    /// CO-CTX-02 over MCP: a host-supplied `token_limit` packs the whole rendered
+    /// request and returns the exact counted bytes, but verifies the limit only
+    /// under an explicit host attestation of the bound's condition.
+    #[test]
+    fn route_operation_token_limit_verifies_only_under_attestation() {
+        let mut args = routing_fixture();
+        args["token_limit"] = json!(4000);
+        args["stable_prefix_tokens"] = json!(300);
+        args["tool_overhead_tokens"] = json!(50);
+        args["reserved_output_tokens"] = json!(200);
+        args["tokenizer_attestation"] = json!(TOKENIZER_ATTESTATION);
+        let attested = call(30, "route_operation", args.clone());
+        let sc = &attested["result"]["structuredContent"];
+        assert_eq!(attested["result"]["isError"], false);
+        let accounting = &sc["token_accounting"];
+        assert_eq!(accounting["basis"]["basis"], "conservative");
+        assert_eq!(accounting["basis"]["bytes_per_token"], 1);
+        assert_eq!(accounting["attested"], true);
+        assert_eq!(accounting["verified"], true);
+        assert_eq!(accounting["fit"]["fit"], "verified");
+        assert_eq!(accounting["fit"]["limit"], 4000);
+        assert_eq!(accounting["header_tokens"], 350);
+        assert_eq!(accounting["reserved_output_tokens"], 200);
+        assert_eq!(
+            accounting["total_request_tokens"],
+            accounting["render_tokens"].as_u64().unwrap() + 550,
+            "the header and reserved output are inside the limit"
+        );
+        assert_eq!(sc["truncated"], false);
+
+        // The audited bytes are returned, not raw lines plus separate text.
+        let prompt = sc["rendered_prompt"]
+            .as_str()
+            .expect("the counted prompt is exposed");
+        assert!(prompt.contains("[exact_computation]"), "{prompt}");
+        assert_eq!(
+            accounting["render_tokens"].as_u64().unwrap(),
+            u64::try_from(prompt.len()).unwrap() + 1,
+            "render_tokens is the bound over the exact bytes returned"
+        );
+        assert!(
+            prompt.len() > sc["facts"].as_str().unwrap().len(),
+            "the counted prompt carries more than the raw fact lines"
+        );
+
+        // Without attestation the same accounting is reported against the same
+        // requested limit, and fit stays unverified instead of claiming it.
+        let mut unattested = args.clone();
+        unattested
+            .as_object_mut()
+            .unwrap()
+            .remove("tokenizer_attestation");
+        let unsure = call(31, "route_operation", unattested);
+        let uc = &unsure["result"]["structuredContent"]["token_accounting"];
+        assert_eq!(uc["attested"], false);
+        assert_eq!(uc["verified"], false);
+        assert_eq!(uc["basis"]["basis"], "conservative");
+        assert_eq!(uc["fit"]["fit"], "unverified");
+        assert_eq!(uc["fit"]["reason"]["reason"], "unattested_bound");
+        assert_eq!(uc["fit"]["reason"]["bytes_per_token"], 1);
+        assert_eq!(uc["limit"], 4000, "the requested limit is still named");
+        assert_eq!(uc["render_tokens"], accounting["render_tokens"]);
+        assert_eq!(
+            unsure["result"]["structuredContent"]["rendered_prompt"],
+            json!(prompt)
+        );
+        assert_eq!(
+            unsure["result"]["structuredContent"]["total_available"], sc["total_available"],
+            "nothing is trimmed to chase a limit that was never in play"
+        );
+        assert_eq!(unsure["result"]["structuredContent"]["truncated"], false);
+    }
+
+    /// An attested limit the material cannot meet is an explicit outcome, not a
+    /// quiet trim: every omission keeps a handle and the shortfall is reported.
+    #[test]
+    fn route_operation_reports_needs_more_budget_with_handles() {
+        let mut args = routing_fixture();
+        args["token_limit"] = json!(1);
+        args["tokenizer_attestation"] = json!(TOKENIZER_ATTESTATION);
+        let squeezed = call(32, "route_operation", args);
+        let sc = &squeezed["result"]["structuredContent"];
+        let accounting = &sc["token_accounting"];
+        assert_eq!(accounting["fit"]["fit"], "needs_more_budget");
+        assert_eq!(accounting["fit"]["limit"], 1);
+        assert!(accounting["fit"]["shortfall"].as_u64().unwrap() >= 1);
+        assert_eq!(accounting["verified"], false);
+        assert_eq!(sc["truncated"], true);
+        let omissions = sc["omissions"].as_array().unwrap();
+        assert_eq!(
+            omissions.len(),
+            sc["total_available"].as_u64().unwrap() as usize,
+            "every omitted fact keeps its handle"
+        );
+        for omission in omissions {
+            assert_eq!(omission["producer"], "reach");
+        }
+    }
+
+    /// Present but unusable options are typed errors, not silent reverts to the
+    /// legacy heuristic path or to a zero framing. Parsing happens before the
+    /// operations execute, so no exact work is spent on a bad request.
+    #[test]
+    fn route_operation_rejects_invalid_routing_options_before_dispatch() {
+        let args = routing_fixture();
+        let invalid = [
+            ("token_limit", Value::Null),
+            ("token_limit", json!(-1)),
+            ("token_limit", json!("4000")),
+            ("token_limit", json!(1.5)),
+            ("stable_prefix_tokens", Value::Null),
+            ("stable_prefix_tokens", json!(-5)),
+            ("tool_overhead_tokens", json!(1.5)),
+            ("reserved_output_tokens", json!([4000])),
+            ("tokenizer_attestation", Value::Null),
+            ("tokenizer_attestation", json!("all_providers_fit")),
+            ("tokenizer_attestation", json!(true)),
+        ];
+        for (field, value) in invalid {
+            let mut bad = args.clone();
+            bad[field] = value.clone();
+            let error =
+                Routing::parse(&bad).expect_err(&format!("{field}={value} must be refused"));
+            assert!(error.contains(field), "{error} names {field}");
+            let response = call(33, "route_operation", bad);
+            assert_eq!(response["result"]["isError"], true, "{field}={value}");
+            assert!(response["result"]["structuredContent"].is_null());
+        }
+
+        // An attestation with no limit attests a bound nobody asked to check.
+        let mut orphan = args.clone();
+        orphan["tokenizer_attestation"] = json!(TOKENIZER_ATTESTATION);
+        let error = Routing::parse(&orphan).expect_err("attestation requires a limit");
+        assert!(error.contains("token_limit"), "{error}");
+
+        // Only absent options select the legacy path.
+        let legacy = Routing::parse(&args).expect("no options is the legacy path");
+        assert_eq!(legacy.limit, None);
+        assert!(!legacy.attested);
+        assert_eq!(legacy.envelope, PromptEnvelope::default());
     }
 
     #[test]

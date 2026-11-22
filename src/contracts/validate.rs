@@ -126,7 +126,7 @@ pub(super) fn check_version(value: Option<&Value>) -> Result<(), ContractError> 
     Ok(())
 }
 
-pub(super) fn check_json_bounds(value: &Value) -> Result<(), ContractError> {
+pub(crate) fn check_json_bounds(value: &Value) -> Result<(), ContractError> {
     let mut pending = vec![(value, 0)];
     while let Some((value, depth)) = pending.pop() {
         if depth > MAX_JSON_DEPTH {

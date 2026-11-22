@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://travisgilbert.dev/compute-offload/schemas/unary_synthesis_request.json",
+  "title": "unary_synthesis_request",
+  "description": "Canonical `input_key` for an `unary_synthesis` operation: one universal obligation over a closed integer interval, and one explicitly admitted grammar. The request selects the problem, never the executable, its arguments, or a deployment identity; a host attests those outside the operation. Integers are canonical decimal strings so an IEEE-754 JSON reader cannot round a bound. `lower <= upper` is checked by the adapter, which is the admission gate; this schema describes the wire.",
+  "type": "object",
+  "required": [
+    "profile",
+    "specification",
+    "lower",
+    "upper",
+    "grammar"
+  ],
+  "properties": {
+    "profile": {
+      "const": "cvc5_unary_integer_v1"
+    },
+    "specification": {
+      "description": "The reference function `scale * x + offset` the synthesized term must equal at every integer in the interval.",
+      "type": "object",
+      "required": [
+        "scale",
+        "offset"
+      ],
+      "properties": {
+        "scale": {
+          "$ref": "#/$defs/canonical_integer"
+        },
+        "offset": {
+          "$ref": "#/$defs/canonical_integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    "lower": {
+      "$ref": "#/$defs/canonical_integer"
+    },
+    "upper": {
+      "$ref": "#/$defs/canonical_integer"
+    },
+    "grammar": {
+      "description": "Term constructors the solution may use. Duplicates collapse to a set; the receipt echoes the canonical order.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/term"
+      }
+    },
+    "search_timeout_ms": {
+      "description": "Wall deadline for the search subprocess. It is not a solver impossibility claim. Absent means the profile ceiling.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 30000
+    },
+    "expected_backend_identity": {
+      "description": "Optional pin to the cvc5 deployment the caller intends. Refused before dispatch when it is not the installed one.",
+      "$ref": "#/$defs/digest"
+    }
+  },
+  "$defs": {
+    "canonical_integer": {
+      "type": "string",
+      "pattern": "^(0|-?[1-9][0-9]*)$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "term": {
+      "enum": [
+        "input",
+        "negate",
+        "increment",
+        "decrement",
+        "zero",
+        "one"
+      ]
+    }
+  },
+  "additionalProperties": false
+}

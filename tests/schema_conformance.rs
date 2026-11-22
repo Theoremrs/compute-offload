@@ -247,6 +247,16 @@ fn golden_fixtures_conform_to_their_schemas() {
             fixture!("operation_dag"),
             "operation_dag",
         ),
+        (
+            schema!("unary_synthesis_request"),
+            fixture!("unary_synthesis_request"),
+            "unary_synthesis_request",
+        ),
+        (
+            schema!("unary_synthesis_run"),
+            fixture!("unary_synthesis_run"),
+            "unary_synthesis_run",
+        ),
     ];
     for (schema_src, fixture_src, name) in cases {
         let instance: Value = serde_json::from_str(fixture_src).expect("fixture parses");
