@@ -231,6 +231,25 @@ fn decode_state(request_state: &str) -> Result<ResumeState, ResumeError> {
     Ok(state)
 }
 
+/// Identify the pending replies that require a schema-constrained output.
+/// Transport adapters can use this to decode their reply envelopes before resume.
+pub fn schema_constrained_synthesis_ids(
+    request_state: &str,
+) -> Result<BTreeSet<String>, ResumeError> {
+    let state = decode_state(request_state)?;
+    let pending: BTreeSet<_> = state.pending_operation_ids.into_iter().collect();
+    Ok(state
+        .plan
+        .steps
+        .into_iter()
+        .map(|step| step.operation)
+        .filter(|operation| {
+            pending.contains(&operation.operation_id) && synthesis_schema(operation).is_some()
+        })
+        .map(|operation| operation.operation_id)
+        .collect())
+}
+
 /// Execute exact work until the next synthesis frontier, or finish in one call
 /// when the plan contains no model operations.
 pub fn execute_until_synthesis(

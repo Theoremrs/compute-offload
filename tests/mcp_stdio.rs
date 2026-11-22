@@ -364,7 +364,7 @@ fn real_binary_supports_native_mrtr_input_required_and_retry() {
                 "inputResponses": {
                     "write": {
                         "role": "assistant",
-                        "content": {"type": "text", "text": "done"},
+                        "content": {"type": "text", "text": "false"},
                         "model": "fixture"
                     }
                 }
@@ -372,6 +372,10 @@ fn real_binary_supports_native_mrtr_input_required_and_retry() {
         }),
     );
     assert_eq!(resumed["result"]["isError"], false);
+    assert_eq!(
+        resumed["result"]["structuredContent"]["receipts"][0]["output"]["content"]["text"],
+        "false"
+    );
     let totals = live_call(
         &mut stdin,
         &mut stdout,
@@ -538,6 +542,10 @@ fn durable_mcp_frontier_reopens_and_rejects_wrong_scope_invalid_replies_and_repl
         }),
     );
     let pending = &pending["structuredContent"];
+    assert!(pending["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("original session_id"));
     assert_eq!(
         pending["requests"][0]["output_schema"],
         json!({"type": "boolean"})
@@ -632,6 +640,67 @@ fn durable_mcp_frontier_reopens_and_rejects_wrong_scope_invalid_replies_and_repl
 }
 
 #[test]
+fn native_mrtr_validates_the_json_value_after_reopening_the_frontier() {
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    for root in [None, Some(directory.path())] {
+        let pending = stdio_call(
+            root,
+            json!({
+                "name": "execute_plan",
+                "_meta": {"protocolVersion": "2026-07-28"},
+                "arguments": {
+                    "session_id": "schema-sampling",
+                    "operations": [
+                        {"operation_id": "boolean", "kind": "neural_synthesis",
+                         "interpretation": {"synthesis_output_schema": {"type": "boolean"}}},
+                        {"operation_id": "object", "kind": "neural_synthesis",
+                         "interpretation": {"synthesis_output_schema": {"type": "object"}}}
+                    ],
+                },
+            }),
+        );
+        assert_eq!(pending["resultType"], "input_required");
+        assert_eq!(
+            pending["inputRequests"]["boolean"]["params"]["_meta"]["outputSchema"],
+            json!({"type": "boolean"})
+        );
+
+        let mut retry = json!({
+            "name": "execute_plan",
+            "_meta": {"protocolVersion": "2026-07-28"},
+            "arguments": {"session_id": "schema-sampling"},
+            "requestState": pending["requestState"],
+            "inputResponses": {
+                "boolean": {
+                    "model": "fixture", "role": "assistant",
+                    "content": {"type": "text", "text": "not JSON"}
+                },
+                "object": {
+                    "model": "fixture", "role": "assistant",
+                    "content": [{"type": "text", "text": "{\"items\": []}"}]
+                }
+            },
+        });
+        assert_eq!(stdio_call(root, retry.clone())["isError"], true);
+        retry["inputResponses"]["boolean"]["content"]["text"] = json!("false");
+
+        let resumed = stdio_call(root, retry);
+        assert_eq!(resumed["isError"], false, "{resumed}");
+        let receipts = resumed["structuredContent"]["receipts"].as_array().unwrap();
+        let output = |id: &str| {
+            &receipts
+                .iter()
+                .find(|receipt| receipt["operation_id"] == id)
+                .unwrap()["output"]
+        };
+        assert_eq!(output("boolean"), &json!(false));
+        assert_eq!(output("object"), &json!({"items": []}));
+    }
+}
+
+#[test]
 fn temporal_schedule_has_the_same_status_through_stdio_and_the_library() {
     use compute_offload::executors::{execute_operations, temporal};
     use compute_offload::{Operation, PlannerConfig};
@@ -678,8 +747,17 @@ fn checkpoint_call(root: &std::path::Path, name: &str, arguments: Value) -> Valu
 }
 
 fn checkpoint_rpc(root: &std::path::Path, params: Value) -> Value {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_offload-mcp"))
-        .env("OFFLOAD_CHECKPOINT_DIR", root)
+    stdio_call(Some(root), params)
+}
+
+fn stdio_call(checkpoint_root: Option<&std::path::Path>, params: Value) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_offload-mcp"));
+    if let Some(root) = checkpoint_root {
+        command.env("OFFLOAD_CHECKPOINT_DIR", root);
+    } else {
+        command.env_remove("OFFLOAD_CHECKPOINT_DIR");
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

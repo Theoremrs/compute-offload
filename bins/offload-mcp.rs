@@ -8,7 +8,7 @@
 //! server), swap it for the official `rmcp` SDK; the tool dispatch in `call_tool`
 //! stays the same.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -20,10 +20,12 @@ use compute_offload::decompose::decompose_and_plan;
 use compute_offload::executors::{execute_operations, ExecutionRun, ExecutorRegistry};
 use compute_offload::feedback::recalibrate;
 use compute_offload::graph::{stable_hash, GraphSnapshot};
-use compute_offload::resumable::checkpoint::{CheckpointError, FileCheckpointStore};
+use compute_offload::resumable::checkpoint::{
+    CheckpointError, CheckpointStatus, FileCheckpointStore,
+};
 use compute_offload::resumable::{
-    execute_until_synthesis, resume_plan, ExecutionFailure, ExecutionOutcome, PendingSynthesis,
-    SynthesisResult,
+    execute_until_synthesis, resume_plan, schema_constrained_synthesis_ids, ExecutionFailure,
+    ExecutionOutcome, PendingSynthesis, SynthesisResult,
 };
 use compute_offload::{
     plan_from_json, CalibrationSample, OffloadLedger, Operation, OperationPlanner, PlannerConfig,
@@ -225,7 +227,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "resume_plan",
-                "description": "Resume a pending execution. Input: { request_state: string, results: [SynthesisResult], session_id?: string }.",
+                "description": "Resume a pending execution with request_state and correlated results. Include the original session_id if one was supplied to execute_plan.",
                 "inputSchema": { "type": "object", "properties": { "request_state": { "type": "string" }, "results": { "type": "array" }, "session_id": { "type": "string" } }, "required": ["request_state", "results"] }
             },
             {
@@ -559,7 +561,11 @@ fn input_required_result(pending: PendingSynthesis) -> Value {
     for request in pending.requests {
         let mut meta =
             json!({"qualityFloor": request.quality_floor, "qualityPolicy": request.quality_policy});
+        let mut prompt = request.prompt;
         if let Some(schema) = request.output_schema {
+            prompt = format!(
+                "{prompt}\n\nReturn one JSON value matching this schema in a single text block without Markdown fences.\n{schema}"
+            );
             meta["outputSchema"] = schema;
         }
         input_requests.insert(
@@ -569,7 +575,7 @@ fn input_required_result(pending: PendingSynthesis) -> Value {
                 "params": {
                     "messages": [{
                         "role": "user",
-                        "content": {"type": "text", "text": request.prompt}
+                        "content": {"type": "text", "text": prompt}
                     }],
                     "modelPreferences": request.model_preferences,
                     "maxTokens": 2048,
@@ -590,11 +596,42 @@ fn pending_fallback(pending: PendingSynthesis) -> Value {
         "status": "pending_synthesis",
         "requests": pending.requests,
         "request_state": pending.request_state,
-        "instructions": "Complete every synthesis request, then call resume_plan with request_state and correlated results.",
+        "instructions": "Complete every synthesis request, then call resume_plan with request_state and correlated results. Include the original session_id if one was supplied to execute_plan.",
     })
 }
 
-fn results_from_input_responses(input_responses: &Value) -> Result<Vec<SynthesisResult>, String> {
+fn resume_native_sampling(
+    request_state: &str,
+    arguments: &Value,
+    input_responses: &Value,
+) -> Result<ToolDispatch, String> {
+    let constrained = match checkpoint_store() {
+        Ok(Some(store)) => match store.status(&session_id(arguments), request_state) {
+            Ok(CheckpointStatus::Pending(pending)) if pending.request_state == request_state => {
+                pending
+                    .requests
+                    .into_iter()
+                    .filter(|request| request.output_schema.is_some())
+                    .map(|request| request.operation_id)
+                    .collect()
+            }
+            // Resume returns its normal stale or interrupted error.
+            Ok(_) => BTreeSet::new(),
+            Err(error) => return Ok(ToolDispatch::CheckpointRejected(error)),
+        },
+        Ok(None) => {
+            schema_constrained_synthesis_ids(request_state).map_err(|error| error.to_string())?
+        }
+        Err(error) => return Ok(ToolDispatch::CheckpointRejected(error)),
+    };
+    let results = results_from_input_responses(input_responses, &constrained)?;
+    resume_execution(request_state, arguments, results)
+}
+
+fn results_from_input_responses(
+    input_responses: &Value,
+    constrained: &BTreeSet<String>,
+) -> Result<Vec<SynthesisResult>, String> {
     let responses = input_responses
         .as_object()
         .ok_or_else(|| "inputResponses must be an object keyed by operation_id".to_string())?;
@@ -611,7 +648,11 @@ fn results_from_input_responses(input_responses: &Value) -> Result<Vec<Synthesis
                 .unwrap_or_default();
             Ok(SynthesisResult {
                 operation_id: operation_id.clone(),
-                output: response.clone(),
+                output: if constrained.contains(operation_id) {
+                    native_json_output(operation_id, response)?
+                } else {
+                    response.clone()
+                },
                 cost,
                 raw_confidence: response
                     .get("_meta")
@@ -628,6 +669,21 @@ fn results_from_input_responses(input_responses: &Value) -> Result<Vec<Synthesis
             })
         })
         .collect()
+}
+
+fn native_json_output(operation_id: &str, response: &Value) -> Result<Value, String> {
+    let block = match &response["content"] {
+        Value::Array(blocks) if blocks.len() == 1 => &blocks[0],
+        content => content,
+    };
+    let text = block["text"]
+        .as_str()
+        .filter(|_| block["type"] == "text")
+        .ok_or_else(|| {
+            format!("invalid synthesis output for '{operation_id}': expected one text block")
+        })?;
+    serde_json::from_str(text)
+        .map_err(|error| format!("invalid synthesis output for '{operation_id}': {error}"))
 }
 
 fn wrap_complete_tool_result(structured: Value) -> Value {
@@ -677,8 +733,7 @@ pub fn handle_request(request: &Value) -> Option<Value> {
                     let input_responses = params
                         .get("inputResponses")
                         .ok_or_else(|| "missing inputResponses".to_string())?;
-                    let results = results_from_input_responses(input_responses)?;
-                    resume_execution(request_state, &arguments, results)
+                    resume_native_sampling(request_state, &arguments, input_responses)
                 })()
             } else {
                 call_tool(name, &arguments)
