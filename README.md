@@ -213,6 +213,14 @@ its reply with an offline JSON Schema Draft 2020-12 validator. The legacy MCP
 tool validates `results[].output`. Native MCP retry validates the corresponding
 sampling response object.
 
+## Structured problem preparation
+
+The optional [CUE profile](spec/SPEC-STRUCTURED-PROBLEM-v1.md) checks scalar
+domains and source observations through the Rust library and MCP. It reports
+missing inputs, uncertainty, explicit defaults and conflicts while retaining
+the interpretation and source references. Build the worker separately and
+set `OFFLOAD_CUE_WORKER` when launching the MCP server.
+
 ## Semantic workers
 
 The public Rust `workers::execute_semantic_filter` entry point runs text

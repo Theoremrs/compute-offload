@@ -67,5 +67,7 @@ identifiers!(
     CapabilityId,
     InvocationId,
     ReceiptId,
-    OperatorName
+    OperatorName,
+    ProblemId,
+    FieldId
 );

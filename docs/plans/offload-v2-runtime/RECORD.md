@@ -163,6 +163,25 @@ public adapter and parity evidence for the standalone runtime.
   test forks on Linux. The version-probe test checks the timeout reason and
   prints unexpected errors. [Rust report on executable-file races](https://github.com/rust-lang/rust/issues/114554)
 
+## CUE structured problem preparation
+
+The new [scalar preparation profile](../../../spec/SPEC-STRUCTURED-PROBLEM-v1.md)
+uses a separately locked Go/CUE process behind the versioned Rust contract.
+The Rust and MCP entry points negotiate the profile before sending scalar
+data. Interpretation revisions retain objectives, assumptions, units and
+provenance. CUE checks exact domains, observations and defaults. The host
+keeps the source and interpretation records when reporting each field.
+
+The Go tests exercise exact CUE constraints and the process protocol. The
+Rust front-door tests check incomplete, conflicting and observed inputs,
+explicit defaults, changed revision identity, and exact values beyond the
+JavaScript integer range. The MCP parity test runs the same locked worker
+from an independent stdio process. The CI profile builds and tests that
+worker separately from the exact-only reference build.
+
+This is the scalar slice of T21 and T22. Collections, temporal types, unit
+conversion, coupled constraints and solver handoff remain open.
+
 ## Remaining acceptance boundaries
 
 - Durable storage covers recorded synthesis frontiers and committed progress.

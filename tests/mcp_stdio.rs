@@ -106,7 +106,9 @@ fn stdio_session_covers_all_tools() {
             "ledger_totals",
             "route_operation",
             "route_ledger",
-            "validate_plan_v1"
+            "validate_plan_v1",
+            "structured_problem_profile",
+            "prepare_structured_problem"
         ]
     );
 
@@ -757,6 +759,10 @@ fn stdio_call(checkpoint_root: Option<&std::path::Path>, params: Value) -> Value
     } else {
         command.env_remove("OFFLOAD_CHECKPOINT_DIR");
     }
+    stdio_tool_rpc(command, params)
+}
+
+fn stdio_tool_rpc(mut command: Command, params: Value) -> Value {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -779,4 +785,129 @@ fn stdio_call(checkpoint_root: Option<&std::path::Path>, params: Value) -> Value
     let response: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(response["result"].is_object(), "{response}");
     response["result"].clone()
+}
+
+fn structured_problem_fixture() -> Value {
+    serde_json::json!({
+        "version": 1,
+        "id": "library-capacity",
+        "objective": "Prepare the proposed library capacity",
+        "fields": [
+            {
+                "id": "books",
+                "kind": "integer",
+                "minimum": "1",
+                "observations": [{
+                    "basis": "observed",
+                    "value": {"kind": "integer", "value": "9007199254740993"},
+                    "sources": [{
+                        "id": "inventory",
+                        "revision": "r1",
+                        "extraction": "e1",
+                        "locator": {"kind": "whole"}
+                    }]
+                }]
+            },
+            {"id": "overflow-room", "kind": "text"}
+        ]
+    })
+}
+
+fn structured_problem_call(
+    worker: Option<&std::path::Path>,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_offload-mcp"));
+    match worker {
+        Some(worker) => command.env("OFFLOAD_CUE_WORKER", worker),
+        None => command.env_remove("OFFLOAD_CUE_WORKER"),
+    };
+    stdio_tool_rpc(
+        command,
+        serde_json::json!({"name": name, "arguments": arguments}),
+    )
+}
+
+#[test]
+fn structured_problem_reports_unavailable_when_no_worker_is_configured() {
+    use serde_json::json;
+
+    for (name, arguments) in [
+        ("structured_problem_profile", json!({})),
+        (
+            "prepare_structured_problem",
+            json!({"problem": structured_problem_fixture()}),
+        ),
+    ] {
+        let reply = structured_problem_call(None, name, arguments);
+        assert_eq!(reply["isError"], true, "{reply}");
+        assert_eq!(
+            reply["structuredContent"],
+            json!({"status": "error", "error": {"code": "unavailable"}}),
+            "{reply}"
+        );
+    }
+}
+
+#[test]
+fn structured_problem_call_cannot_supply_a_worker_path() {
+    use serde_json::json;
+
+    let reply = structured_problem_call(
+        None,
+        "prepare_structured_problem",
+        json!({"problem": structured_problem_fixture(), "worker_path": "/usr/bin/false"}),
+    );
+    assert_eq!(reply["isError"], true, "{reply}");
+    assert!(reply["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("worker_path"));
+}
+
+#[test]
+#[ignore = "requires the built CUE executable in OFFLOAD_CUE_WORKER"]
+fn installed_cue_profile_has_library_and_mcp_parity() {
+    use compute_offload::workers::structured_problem::{
+        discover_profile, prepare_problem, StructuredProblem,
+    };
+    use compute_offload::workers::WorkerCommand;
+    use serde_json::json;
+
+    let worker = std::path::PathBuf::from(
+        std::env::var_os("OFFLOAD_CUE_WORKER").expect("configure the CUE worker executable"),
+    );
+    let command = WorkerCommand::new(&worker);
+    let fixture = structured_problem_fixture();
+    let problem: StructuredProblem = serde_json::from_value(fixture.clone()).unwrap();
+    let manifest = discover_profile(Some(&command)).unwrap();
+    let preparation = prepare_problem(&problem, Some(&command)).unwrap();
+
+    let advertised =
+        structured_problem_call(Some(&worker), "structured_problem_profile", json!({}));
+    assert_eq!(advertised["isError"], false, "{advertised}");
+    assert_eq!(
+        advertised["structuredContent"],
+        json!({"status": "available", "manifest": manifest}),
+        "{advertised}"
+    );
+    let reply = structured_problem_call(
+        Some(&worker),
+        "prepare_structured_problem",
+        json!({"problem": fixture}),
+    );
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert_eq!(
+        reply["structuredContent"],
+        json!({"status": "prepared", "preparation": preparation}),
+        "{reply}"
+    );
+    let fields = &reply["structuredContent"]["preparation"]["fields"];
+    assert_eq!(fields[0]["state"], "observed");
+    assert_eq!(
+        fields[0]["value"],
+        json!({"kind": "integer", "value": "9007199254740993"})
+    );
+    assert_eq!(fields[1]["state"], "missing");
 }
