@@ -26,3 +26,12 @@ monotonicity. Reversing equal-score observations previously changed its answer,
 and nonfinite samples could propagate a nonfinite estimate. The refit counts
 only valid observations, and the cascade skips candidates with nonfinite
 scores. These are numerical correctness checks, not live calibration evidence.
+
+## Learned routing admission
+
+Counting executors show that a learned estimate cannot bypass the host's
+budget, authorize an unregistered head, or publish a result below a required
+quality floor. The fallback to a model needs its own reservation. Admitting a
+candidate on an estimate does not waive the check on its result;
+`PermitDegraded` remains an explicit policy. These are runtime fixtures for
+CO-LEARN-02, not model quality or artifact promotion evidence.

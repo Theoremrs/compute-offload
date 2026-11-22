@@ -1818,11 +1818,16 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a score cannot authorize a new tool, increase a budget, override a required quality gate or promote durable capability by itself.",
+      "status": "partial",
+      "implementation": ["src/lib.rs", "src/executors/mod.rs", "src/executors/learned.rs"],
+      "acceptance_tests": [
+        "tests/learned_executor.rs::learned_routes_hold_the_host_budget_before_the_function_runs",
+        "tests/learned_executor.rs::a_learned_handoff_cannot_reach_the_live_head_beyond_the_host_allowance",
+        "tests/learned_executor.rs::required_quality_policy_is_not_satisfiable_by_learned_confidence",
+        "tests/learned_executor.rs::learned_registration_cannot_route_to_a_head_the_host_did_not_register"
+      ],
+      "evidence": [{"class": "fixture_contract", "path": "docs/plans/w7-episodes/RECORD.md#learned-routing-admission"}],
+      "remaining": "The in-process learned route and its handoff remain subject to host registration, budget holds and required quality policy. Promotion and cross-process learned heads still need qualified host admission.",
       "next_gate": "W7 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T19"
