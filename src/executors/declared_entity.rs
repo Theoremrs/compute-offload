@@ -82,12 +82,12 @@ impl OperationExecutor for DeclaredEntityVerifier {
             None,
             CostEstimate {
                 quality: if checked.is_ok() { 1.0 } else { 0.0 },
-                cpu_ms: started.elapsed().as_secs_f64() * 1000.0,
                 latency_ms: started.elapsed().as_secs_f64() * 1000.0,
                 ..Default::default()
             },
             checked.unwrap_or_else(|error| json!({"error":error})),
         )
+        .with_unobserved_cpu()
     }
 }
 #[cfg(test)]

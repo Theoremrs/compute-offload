@@ -13,14 +13,24 @@ pub use frontier::{FrontierBindingKey, Precision};
 
 pub mod binding;
 pub mod budget;
+pub mod budget_tree;
+pub mod cache;
+pub mod capabilities;
+mod child;
 pub mod context;
 pub mod contracts;
 pub mod corpus;
 pub mod costs;
 pub mod decompose;
+pub mod episodes;
 pub mod executors;
 pub mod feedback;
 pub mod graph;
+pub mod numeric;
+#[cfg(feature = "query-rewrite")]
+pub mod query_rewrite;
+pub mod record;
+pub mod recovery;
 pub mod replan;
 pub mod resumable;
 mod storage;
@@ -79,13 +89,17 @@ pub enum OperationKind {
     CodeSynthesisSurrogate,
     /// Host-sandboxed code execution. Its primary axis is symbolic offload, but
     /// no executor ships in this crate; a host provides one behind
-    /// `executors::OperationExecutor`. With no host executor the planner routes
-    /// it to a model candidate, and the receipt records that fallback.
+    /// `executors::OperationExecutor`. Without an admitted host route, runtime
+    /// execution reports unavailable; a planned model is not a code executor.
     CodeExec,
     /// Exact intersection of explicit admitted node-ID sets.
     SetIntersection,
     /// Exact common-neighbor sum of inverse log degree.
     AdamicAdar,
+    /// Pure expression rewriting in an installed, versioned rule profile.
+    EqualityRewrite,
+    /// Bounded unary integer synthesis in a host-admitted cvc5 profile.
+    UnarySynthesis,
 }
 
 impl OperationKind {
@@ -104,7 +118,9 @@ impl OperationKind {
             | Self::CodeExec
             | Self::GraphShortestPath
             | Self::SetIntersection
-            | Self::AdamicAdar => OffloadAxis::SymbolicOffload,
+            | Self::AdamicAdar
+            | Self::EqualityRewrite
+            | Self::UnarySynthesis => OffloadAxis::SymbolicOffload,
         }
     }
 
@@ -192,7 +208,7 @@ impl CostEstimate {
     }
 
     pub fn scaled_model_cost(mut self, factor: f64) -> Self {
-        let factor = factor.clamp(0.0, 1.0);
+        let factor = factor.max(0.0);
         self.prompt_tokens *= factor;
         self.completion_tokens *= factor;
         self.gpu_seconds *= factor;
@@ -243,9 +259,8 @@ fn default_injected_token() -> f64 {
     1.0
 }
 
-/// A rough 4-chars-per-token estimate, used to budget injected facts without a
-/// tokenizer dependency. The real injected count is confirmed from provider
-/// usage at run time; this only bounds the block.
+/// A rough chars/4 estimate for raw fact text, not a bound on the rendered
+/// request. Use a target tokenizer or an admitted bound for strict packing.
 pub(crate) fn estimate_fact_tokens(text: &str) -> u64 {
     (text.trim().len() as f64 / 4.0).ceil() as u64
 }
@@ -419,6 +434,31 @@ impl Operation {
         self
     }
 
+    fn requires_local_execution(&self) -> bool {
+        matches!(
+            self.kind,
+            OperationKind::EqualityRewrite | OperationKind::UnarySynthesis
+        ) || executors::temporal::requested(self)
+    }
+
+    fn candidate_quality_floor(&self) -> f64 {
+        let policy_minimum = match &self.quality_policy {
+            Some(
+                contracts::QualityPolicy::Require { minimum, .. }
+                | contracts::QualityPolicy::PermitDegraded { minimum, .. },
+            ) => f64::from(*minimum),
+            _ => 0.0,
+        };
+        self.quality_floor.max(policy_minimum)
+    }
+
+    /// Only a binding to a filter's whole kept relation supplies row counts.
+    /// Ordering edges, scalar bindings and arbitrary collections do not.
+    fn filter_row_source(&self) -> Option<&str> {
+        let (source, path) = binding::binding_parts(self.input_key.get("rows")?)?;
+        (path == "/kept").then_some(source)
+    }
+
     fn normalized(mut self) -> Self {
         if self.operation_id.trim().is_empty() {
             self.operation_id = stable_hash(json!({
@@ -434,6 +474,20 @@ impl Operation {
         self.dependencies = clean_strings(self.dependencies);
         if executors::temporal::requested(&self) {
             self.candidates = vec![temporal_candidate(&self)];
+        } else if self.kind == OperationKind::EqualityRewrite {
+            self.candidates = vec![PhysicalCandidate::cpu(
+                executors::equality::AFFORDANCE_ID,
+                CostEstimate {
+                    cpu_ms: 5.0,
+                    latency_ms: 20.0,
+                    ..CostEstimate::default()
+                },
+            )];
+        } else if self.kind == OperationKind::UnarySynthesis {
+            self.candidates = vec![PhysicalCandidate::cpu(
+                executors::sygus::AFFORDANCE_ID,
+                executors::sygus::planned_cost(&self.input_key),
+            )];
         } else if self.candidates.is_empty() {
             self.candidates = default_candidates(&self);
         }
@@ -451,6 +505,8 @@ pub struct PlannerConfig {
     pub graph_version: u64,
     #[serde(default)]
     pub cost_weights: CostWeights,
+    /// Hypothetical follow-on cost ratio for fusion proposals. Never applied
+    /// to a route's selected cost or budget without an executed batch.
     #[serde(default = "default_fusion_follow_on_cost_ratio")]
     pub fusion_follow_on_cost_ratio: f64,
     /// When present, candidate costs with at least `min_samples` observations are
@@ -461,6 +517,9 @@ pub struct PlannerConfig {
     /// budget here; the run records reservations as unbounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<budget::BudgetLimits>,
+    /// Opt-in synthesis prompt admission; persisted without host counters.
+    #[serde(default, skip_serializing_if = "context::PromptPolicy::is_legacy")]
+    pub prompt_policy: context::PromptPolicy,
 }
 
 impl Default for PlannerConfig {
@@ -471,6 +530,7 @@ impl Default for PlannerConfig {
             fusion_follow_on_cost_ratio: default_fusion_follow_on_cost_ratio(),
             observed_costs: None,
             budget: None,
+            prompt_policy: context::PromptPolicy::Legacy,
         }
     }
 }
@@ -569,6 +629,24 @@ impl InMemoryComputationCache {
 
     pub fn insert_entry(&mut self, entry: CachedComputation) {
         self.entries.insert(entry.cache_key.clone(), entry);
+    }
+
+    /// A declared operation can identify a runtime replay only when it has
+    /// no upstream inputs. Dependency receipts can change payload, context
+    /// or evidence without changing the declared operation or graph revision.
+    pub(crate) fn lookup_for_execution(
+        &self,
+        operation: &Operation,
+        graph_version: u64,
+    ) -> CacheLookup {
+        if operation.dependencies.is_empty() {
+            self.lookup(operation, graph_version)
+        } else {
+            CacheLookup {
+                status: CacheLookupStatus::Miss,
+                entry: None,
+            }
+        }
     }
 
     pub fn lookup(&self, operation: &Operation, graph_version: u64) -> CacheLookup {
@@ -688,6 +766,12 @@ impl OperationPlanner {
         }
     }
 
+    /// Supply the host tokenizers referenced by a strict prompt policy.
+    pub fn with_counters(mut self, counters: context::TokenCounters) -> Self {
+        self.runtime.counters = counters;
+        self
+    }
+
     pub fn with_calibrator(mut self, calibrator: Arc<dyn Calibrator>) -> Self {
         self.runtime.calibrator = calibrator;
         self
@@ -704,7 +788,15 @@ impl OperationPlanner {
     }
 
     pub fn plan(&self, operations: Vec<Operation>) -> OffloadPlan {
-        let mut original = operations
+        self.plan_with_filter_rows(operations, BTreeMap::new())
+    }
+
+    fn plan_with_filter_rows(
+        &self,
+        operations: Vec<Operation>,
+        mut filter_rows: BTreeMap<String, u64>,
+    ) -> OffloadPlan {
+        let mut original = executors::with_binding_dependencies(operations)
             .into_iter()
             .map(Operation::normalized)
             .collect::<Vec<_>>();
@@ -725,21 +817,24 @@ impl OperationPlanner {
             });
         }
 
-        let mut current_rows = initial_row_estimate(&ordered);
-        let mut previous_fusion_key: Option<String> = None;
         let mut steps = Vec::with_capacity(ordered.len());
         let mut totals = CostSummary::default();
 
         for operation in ordered {
-            let (step, rows, rewrite) =
-                self.plan_step(operation, current_rows, previous_fusion_key.as_deref());
-            current_rows = rows;
-            previous_fusion_key = if step.selected.executor.is_model() {
-                step.operation.fusion_key.clone()
-            } else {
-                None
-            };
-            if let Some(rewrite) = rewrite {
+            let input_rows = operation
+                .filter_row_source()
+                .and_then(|source| filter_rows.get(source).copied())
+                .unwrap_or(operation.estimated_rows);
+            let step = self.plan_step(operation, input_rows);
+            if step.operation.kind.is_filter() {
+                filter_rows.insert(
+                    step.operation.operation_id.clone(),
+                    step.output_rows_estimate,
+                );
+            }
+            if let Some(rewrite) =
+                fusion_proposal(steps.last(), &step, self.config.fusion_follow_on_cost_ratio)
+            {
                 rewrites.push(rewrite);
             }
             totals.add(step.baseline.cost, step.selected.cost);
@@ -754,45 +849,25 @@ impl OperationPlanner {
         }
     }
 
-    /// Select one operation's route, apply the fusion estimate, and record its
-    /// ledger entry. Returns the step, the running row estimate and any
-    /// fusion rewrite.
-    fn plan_step(
-        &self,
-        operation: Operation,
-        current_rows: f64,
-        previous_fusion_key: Option<&str>,
-    ) -> (PlannedOperation, f64, Option<PlannerRewrite>) {
-        let cache_lookup = self.cache.lookup(&operation, self.config.graph_version);
+    /// Select a route using the cardinality of this operation's input only.
+    fn plan_step(&self, operation: Operation, input_rows: u64) -> PlannedOperation {
+        let cache_lookup = self
+            .cache
+            .lookup_for_execution(&operation, self.config.graph_version);
         let baseline = baseline_candidate(&operation);
-        let row_factor = row_factor_for_operation(&operation, current_rows);
-        let mut selected = self.choose_candidate(&operation, &cache_lookup, row_factor);
-        let fused = selected.executor.is_model()
-            && operation.fusion_key.as_deref().is_some()
-            && operation.fusion_key.as_deref() == previous_fusion_key;
-        if fused {
-            let ratio = self.config.fusion_follow_on_cost_ratio;
-            selected.cost.prompt_tokens *= ratio;
-            selected.cost.completion_tokens *= ratio;
-            selected.cost.gpu_seconds *= ratio;
-        }
-        let rewrite = fused.then(|| PlannerRewrite {
-            axis: OffloadAxis::OperatorFusion,
-            description: "adjacent model operations with the same fusion key were batched"
-                .to_string(),
-            operation_ids: vec![operation.operation_id.clone()],
-        });
+        let row_factor = row_factor_for_operation(&operation, input_rows.max(1) as f64);
+        let selected = self.choose_candidate(&operation, &cache_lookup, row_factor);
         let unavailable =
             executors::temporal::requested(&operation) && !executors::temporal::ARIES_AVAILABLE;
-        let quality_floor_met =
-            !unavailable && selected.cost.quality + f64::EPSILON >= operation.quality_floor;
+        let quality_floor_met = !unavailable
+            && selected.cost.quality + f64::EPSILON >= operation.candidate_quality_floor();
         let blocked = (!unavailable)
             .then(|| quality_block(&operation, &selected))
             .flatten();
         let output_rows = if operation.kind.is_filter() {
-            (current_rows * operation.selectivity).ceil().max(1.0)
+            (input_rows as f64 * operation.selectivity).ceil().max(1.0) as u64
         } else {
-            current_rows
+            input_rows
         };
         let cost_source = if selected.notes.iter().any(|note| note == OBSERVED_COST_NOTE) {
             CostSource::Observed
@@ -806,17 +881,16 @@ impl OperationPlanner {
             self.config.graph_version,
             cost_source,
         );
-        let step = PlannedOperation {
+        PlannedOperation {
             operation,
             baseline,
             selected,
             cache_status: cache_lookup.status,
-            output_rows_estimate: output_rows as u64,
+            output_rows_estimate: output_rows,
             quality_floor_met,
             blocked,
             ledger_entry,
-        };
-        (step, output_rows, rewrite)
+        }
     }
 
     fn choose_candidate(
@@ -827,10 +901,13 @@ impl OperationPlanner {
     ) -> PhysicalCandidate {
         // Normalization supplies the only permissible route for this request
         // and cost observation can refine it before selection.
-        if executors::temporal::requested(operation) {
+        if operation.requires_local_execution() {
             return operation.candidates[0].clone();
         }
         let mut candidates = self.eligible_declared_candidates(operation);
+        if !operation.dependencies.is_empty() {
+            candidates.retain(|candidate| candidate.executor != ExecutorKind::Cache);
+        }
         candidates.extend(self.learned_candidates(operation, &candidates));
         if let Some(candidate) = cache_candidate(cache_lookup) {
             candidates.push(candidate);
@@ -887,7 +964,7 @@ impl OperationPlanner {
                 .calibrator
                 .fitness(&candidate.executor, candidate.cost.quality)
                 + f64::EPSILON
-                >= operation.quality_floor
+                >= operation.candidate_quality_floor()
     }
 
     /// Registered learned executors that accept the operation and meet the
@@ -910,7 +987,7 @@ impl OperationPlanner {
             let fitness = self.runtime.calibrator.fitness(&kind, raw);
             if raw.is_finite()
                 && fitness.is_finite()
-                && fitness + f64::EPSILON >= operation.quality_floor
+                && fitness + f64::EPSILON >= operation.candidate_quality_floor()
                 && !executors::learned::was_handed_off(operation, executor.id(), executor.version())
             {
                 learned.push(PhysicalCandidate {
@@ -934,8 +1011,9 @@ impl OperationPlanner {
         left: &PhysicalCandidate,
         right: &PhysicalCandidate,
     ) -> Ordering {
-        let left_meets = left.cost.quality + f64::EPSILON >= operation.quality_floor;
-        let right_meets = right.cost.quality + f64::EPSILON >= operation.quality_floor;
+        let floor = operation.candidate_quality_floor();
+        let left_meets = left.cost.quality + f64::EPSILON >= floor;
+        let right_meets = right.cost.quality + f64::EPSILON >= floor;
         match (left_meets, right_meets) {
             (true, false) => Ordering::Less,
             (false, true) => Ordering::Greater,
@@ -1149,6 +1227,12 @@ pub struct CalibrationSample {
     pub weight: f64,
 }
 
+impl CalibrationSample {
+    fn is_usable(&self) -> bool {
+        self.raw_score.is_finite() && self.weight.is_finite() && self.weight > 0.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct CalibrationPoint {
     pub min_score: f64,
@@ -1163,31 +1247,44 @@ pub struct IsotonicCalibrator {
 
 impl IsotonicCalibrator {
     pub fn fit(samples: &[CalibrationSample]) -> Self {
-        let mut sorted = samples
-            .iter()
-            .filter(|sample| sample.weight > 0.0)
-            .map(|sample| {
-                let y = if sample.observed_success { 1.0 } else { 0.0 };
-                IsotonicBlock {
-                    min_score: sample.raw_score,
-                    max_score: sample.raw_score,
-                    weight: sample.weight,
-                    weighted_success: sample.weight * y,
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut sorted: Vec<_> = samples.iter().filter(|sample| sample.is_usable()).collect();
         sorted.sort_by(|a, b| {
-            a.min_score
-                .partial_cmp(&b.min_score)
-                .unwrap_or(Ordering::Equal)
+            a.raw_score
+                .total_cmp(&b.raw_score)
+                .then_with(|| a.weight.total_cmp(&b.weight))
+                .then_with(|| a.observed_success.cmp(&b.observed_success))
         });
 
+        // A common positive scale leaves the fit unchanged while preventing a
+        // block's weight or weighted successes from overflowing on addition.
+        let count = sorted.len() as f64;
+        let weight_scale = if sorted
+            .iter()
+            .any(|sample| sample.weight > 0.5 * (f64::MAX / count))
+        {
+            0.5 / count
+        } else {
+            1.0
+        };
         let mut blocks: Vec<IsotonicBlock> = Vec::new();
-        for block in sorted {
+        for ties in sorted.chunk_by(|left, right| left.raw_score == right.raw_score) {
+            let mut block = IsotonicBlock {
+                min_score: ties[0].raw_score,
+                max_score: ties[0].raw_score,
+                weight: 0.0,
+                weighted_success: 0.0,
+            };
+            for sample in ties {
+                let weight = (sample.weight * weight_scale).max(f64::from_bits(1));
+                block.weight += weight;
+                if sample.observed_success {
+                    block.weighted_success += weight;
+                }
+            }
             blocks.push(block);
             while blocks.len() >= 2 {
                 let last = blocks.len() - 1;
-                if blocks[last - 1].mean() <= blocks[last].mean() + f64::EPSILON {
+                if blocks[last - 1].mean() <= blocks[last].mean() {
                     break;
                 }
                 let right = blocks.pop().expect("right block");
@@ -1209,6 +1306,9 @@ impl IsotonicCalibrator {
     }
 
     pub fn predict(&self, raw_score: f64) -> f64 {
+        if !raw_score.is_finite() {
+            return 0.0;
+        }
         if self.points.is_empty() {
             return raw_score.clamp(0.0, 1.0);
         }
@@ -1291,7 +1391,11 @@ impl CascadeRouter {
         candidates: &[ModelCandidate],
         quality_floor: f64,
     ) -> Option<CascadeDecision> {
-        let mut ordered = candidates.to_vec();
+        let mut ordered: Vec<_> = candidates
+            .iter()
+            .filter(|candidate| candidate.raw_confidence.is_finite())
+            .cloned()
+            .collect();
         ordered.sort_by(|left, right| {
             self.weights
                 .weighted_cost(left.cost)
@@ -1369,21 +1473,82 @@ pub fn verify_claims_against_graph(
     snapshot: &GraphSnapshot,
     checks: &[ClaimCheck],
 ) -> VerificationReceipt {
+    let (checked_claims, issues) = match validate_claim_obligations(checks) {
+        Ok(()) => (checks.len(), graph_verification_issues(snapshot, checks)),
+        Err(issue) => (0, vec![issue]),
+    };
+    let passed = issues.is_empty();
+    let receipt_hash = stable_hash(json!({
+        "snapshot": snapshot,
+        "checks": checks,
+        "passed": passed,
+        "checked_claims": checked_claims,
+        "issues": issues
+    }));
+    VerificationReceipt {
+        receipt_hash,
+        graph_version: snapshot.version,
+        passed,
+        checked_claims,
+        issues,
+    }
+}
+
+fn validate_claim_obligations(checks: &[ClaimCheck]) -> Result<(), VerificationIssue> {
+    if checks.is_empty() {
+        return Err(VerificationIssue {
+            claim_id: String::new(),
+            reason: "at least one structural obligation is required".into(),
+        });
+    }
+    let mut ids = BTreeSet::new();
+    for check in checks {
+        let blank = |value: &str| value.trim().is_empty();
+        let reason = if blank(&check.claim_id) || !ids.insert(check.claim_id.as_str()) {
+            "claim IDs must be nonempty and unique"
+        } else if check.required_node_ids.is_empty() && check.required_edges.is_empty() {
+            "claim has no structural obligation"
+        } else if check.required_node_ids.iter().any(|id| blank(id))
+            || check
+                .required_edges
+                .iter()
+                .any(|edge| blank(&edge.from_id) || blank(&edge.edge_type) || blank(&edge.to_id))
+        {
+            "required node and edge identities must be nonempty"
+        } else {
+            continue;
+        };
+        return Err(VerificationIssue {
+            claim_id: check.claim_id.clone(),
+            reason: reason.into(),
+        });
+    }
+    Ok(())
+}
+
+fn graph_verification_issues(
+    snapshot: &GraphSnapshot,
+    checks: &[ClaimCheck],
+) -> Vec<VerificationIssue> {
     let node_ids = snapshot
         .nodes
         .iter()
         .filter(|node| !node.tombstone)
-        .map(|node| node.id.clone())
+        .map(|node| node.id.as_str())
         .collect::<BTreeSet<_>>();
     let edge_keys = snapshot
         .edges
         .iter()
-        .filter(|edge| !edge.tombstone)
+        .filter(|edge| {
+            !edge.tombstone
+                && node_ids.contains(edge.from_id.as_str())
+                && node_ids.contains(edge.to_id.as_str())
+        })
         .map(|edge| {
             (
-                edge.from_id.clone(),
-                edge.edge_type.clone(),
-                edge.to_id.clone(),
+                edge.from_id.as_str(),
+                edge.edge_type.as_str(),
+                edge.to_id.as_str(),
             )
         })
         .collect::<BTreeSet<_>>();
@@ -1391,7 +1556,7 @@ pub fn verify_claims_against_graph(
     let mut issues = Vec::new();
     for check in checks {
         for required in &check.required_node_ids {
-            if !node_ids.contains(required) {
+            if !node_ids.contains(required.as_str()) {
                 issues.push(VerificationIssue {
                     claim_id: check.claim_id.clone(),
                     reason: format!("missing required node {required}"),
@@ -1400,9 +1565,9 @@ pub fn verify_claims_against_graph(
         }
         for required in &check.required_edges {
             let key = (
-                required.from_id.clone(),
-                required.edge_type.clone(),
-                required.to_id.clone(),
+                required.from_id.as_str(),
+                required.edge_type.as_str(),
+                required.to_id.as_str(),
             );
             if !edge_keys.contains(&key) {
                 issues.push(VerificationIssue {
@@ -1416,21 +1581,7 @@ pub fn verify_claims_against_graph(
         }
     }
 
-    let passed = issues.is_empty();
-    let mut receipt = VerificationReceipt {
-        receipt_hash: String::new(),
-        graph_version: snapshot.version,
-        passed,
-        checked_claims: checks.len(),
-        issues,
-    };
-    receipt.receipt_hash = stable_hash(json!({
-        "graph_version": receipt.graph_version,
-        "passed": receipt.passed,
-        "checked_claims": receipt.checked_claims,
-        "issues": receipt.issues
-    }));
-    receipt
+    issues
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1570,6 +1721,7 @@ fn apply_observed_costs(operation: &mut Operation, store: &costs::ObservedCostSt
     if temporal && !executors::temporal::ARIES_AVAILABLE {
         return;
     }
+    let timing_only = operation.requires_local_execution();
     for candidate in &mut operation.candidates {
         if let Some(observed) = store.estimate_with_fallback(
             &operation.kind,
@@ -1577,9 +1729,8 @@ fn apply_observed_costs(operation: &mut Operation, store: &costs::ObservedCostSt
             candidate.model_id.as_deref(),
             candidate.cost,
         ) {
-            if temporal {
-                // The cost bucket can contain other constraint backends.
-                // Timing observations do not establish scheduling quality.
+            if timing_only {
+                // Timing observations do not establish solver-backed assurance.
                 candidate.cost.cpu_ms = observed.cpu_ms;
                 candidate.cost.latency_ms = observed.latency_ms;
             } else {
@@ -1773,16 +1924,36 @@ fn cpu_affordance_id(operation: &Operation) -> Option<&'static str> {
         OperationKind::CodeSynthesisSurrogate => None,
         OperationKind::NeuralSynthesis => None,
         OperationKind::CodeExec => None,
+        OperationKind::EqualityRewrite => Some(executors::equality::AFFORDANCE_ID),
+        OperationKind::UnarySynthesis => Some(executors::sygus::AFFORDANCE_ID),
     }
 }
 
-fn initial_row_estimate(operations: &[Operation]) -> f64 {
-    operations
-        .iter()
-        .find(|op| op.kind.is_filter() || op.kind.is_model_heavy())
-        .or_else(|| operations.iter().find(|op| op.estimated_rows > 0))
-        .map(|op| op.estimated_rows.max(1) as f64)
-        .unwrap_or(1.0)
+fn fusion_proposal(
+    previous: Option<&PlannedOperation>,
+    current: &PlannedOperation,
+    ratio: f64,
+) -> Option<PlannerRewrite> {
+    let previous = previous?;
+    let key = current.operation.fusion_key.as_ref()?;
+    let model = current.selected.model_id.as_ref()?;
+    let independent = !current
+        .operation
+        .dependencies
+        .contains(&previous.operation.operation_id);
+    let same_route = previous.operation.fusion_key.as_ref() == Some(key)
+        && previous.selected.model_id.as_ref() == Some(model)
+        && previous.selected.executor == current.selected.executor;
+    (independent && same_route && current.selected.executor.is_model()).then(|| PlannerRewrite {
+        axis: OffloadAxis::OperatorFusion,
+        description: format!(
+            "fusion proposal only: hypothetical follow-on cost ratio {ratio:.2}; no combined invocation"
+        ),
+        operation_ids: vec![
+            previous.operation.operation_id.clone(),
+            current.operation.operation_id.clone(),
+        ],
+    })
 }
 
 fn reorder_for_pushdown(operations: Vec<Operation>) -> Vec<Operation> {
@@ -1827,7 +1998,7 @@ fn ordered_ids(operations: &[Operation]) -> Vec<String> {
 
 fn row_factor_for_operation(operation: &Operation, current_rows: f64) -> f64 {
     if operation.kind.is_model_heavy() {
-        (current_rows / operation.estimated_rows.max(1) as f64).clamp(0.0, 1.0)
+        current_rows / operation.estimated_rows.max(1) as f64
     } else {
         1.0
     }
@@ -1983,6 +2154,7 @@ mod tests {
     fn predicate_pushdown_prunes_model_cost() {
         let synth = Operation {
             operation_id: "synth".to_string(),
+            input_key: json!({"rows": {"$from": "filter", "path": "/kept"}}),
             kind: OperationKind::NeuralSynthesis,
             estimated_rows: 100,
             quality_floor: 0.7,
@@ -1998,10 +2170,6 @@ mod tests {
         };
         let plan = OperationPlanner::new(PlannerConfig::default()).plan(vec![synth, filter]);
         assert_eq!(plan.steps[0].operation.operation_id, "filter");
-        assert!(plan
-            .rewrites
-            .iter()
-            .any(|rewrite| rewrite.axis == OffloadAxis::PredicatePushdown));
         let synth_step = plan
             .steps
             .iter()
@@ -2011,6 +2179,24 @@ mod tests {
             synth_step.selected.cost.prompt_tokens < 100.0,
             "model prompt tokens should scale down after pushdown"
         );
+    }
+
+    #[test]
+    fn unrelated_filter_never_reduces_model_admission_cost() {
+        let filter = Operation {
+            operation_id: "unrelated".into(),
+            estimated_rows: 10,
+            selectivity: 0.1,
+            ..Operation::new("", OperationKind::PredicateFilter)
+        };
+        let synth = Operation {
+            estimated_rows: 100,
+            candidates: vec![cheap_model(0.8)],
+            ..Operation::new("synth", OperationKind::NeuralSynthesis)
+        };
+        let plan = OperationPlanner::new(PlannerConfig::default()).plan(vec![filter, synth]);
+        assert_eq!(plan.steps[1].selected.cost.prompt_tokens, 100.0);
+        assert_eq!(plan.steps[1].output_rows_estimate, 100);
     }
 
     #[test]
@@ -2061,7 +2247,7 @@ mod tests {
     }
 
     #[test]
-    fn model_fusion_discounts_follow_on_operation() {
+    fn a_fusion_proposal_does_not_discount_independent_invocations() {
         let first = Operation {
             operation_id: "classify-a".to_string(),
             kind: OperationKind::NeuralSynthesis,
@@ -2077,11 +2263,14 @@ mod tests {
             ..Operation::new("", OperationKind::NeuralSynthesis)
         };
         let plan = OperationPlanner::new(PlannerConfig::default()).plan(vec![first, second]);
-        assert!(plan
+        let proposal = plan
             .rewrites
             .iter()
-            .any(|rewrite| rewrite.axis == OffloadAxis::OperatorFusion));
-        assert!(plan.steps[1].selected.cost.gpu_seconds < plan.steps[0].selected.cost.gpu_seconds);
+            .find(|rewrite| rewrite.axis == OffloadAxis::OperatorFusion)
+            .expect("proposal");
+        assert!(proposal.description.contains("proposal only"));
+        assert_eq!(proposal.operation_ids, ["classify-a", "classify-b"]);
+        assert_eq!(plan.steps[1].selected.cost, plan.steps[0].selected.cost);
     }
 
     #[test]
@@ -2172,6 +2361,44 @@ mod tests {
         );
         assert!(!bad.passed);
         assert_eq!(bad.issues.len(), 1);
+    }
+
+    #[test]
+    fn verification_binds_the_declared_obligation_and_live_edge() {
+        let mut snapshot = GraphSnapshot {
+            version: 3,
+            nodes: vec![
+                NodeRecord::new("a", ["Thing"], json!({})),
+                NodeRecord::new("b", ["Thing"], json!({})),
+            ],
+            edges: vec![EdgeRecord::new("ab", "a", "LINKS", "b", json!({}))],
+        };
+        let edge = ClaimCheck {
+            claim_id: "claim".into(),
+            required_node_ids: Vec::new(),
+            required_edges: vec![RequiredEdge {
+                from_id: "a".into(),
+                edge_type: "LINKS".into(),
+                to_id: "b".into(),
+            }],
+        };
+        let presence = ClaimCheck {
+            required_node_ids: vec!["a".into()],
+            required_edges: Vec::new(),
+            ..edge.clone()
+        };
+        let original = verify_claims_against_graph(&snapshot, std::slice::from_ref(&edge));
+        let node = verify_claims_against_graph(&snapshot, std::slice::from_ref(&presence));
+        assert!(original.passed && node.passed);
+        assert_ne!(original.receipt_hash, node.receipt_hash);
+        snapshot.nodes[1].tombstone = true;
+        let after = verify_claims_against_graph(&snapshot, &[edge]);
+        assert!(
+            !after.passed,
+            "an edge with a retired endpoint is not active"
+        );
+        assert_eq!(after.checked_claims, 1);
+        assert_eq!(after.issues.len(), 1);
     }
 
     #[test]

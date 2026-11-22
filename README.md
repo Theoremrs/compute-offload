@@ -163,6 +163,31 @@ returned schedule. Feasible incumbents require explicit host admission. Builds
 without `aries` return a typed `unavailable` result for this template.
 See the [temporal request and result contract](spec/decompose-contract.md#kinds).
 
+`equality_rewrite` is available through `execute_operations` and MCP
+`execute_plan`, including in the exact-only build. Its first profile uses the
+pinned RustyRedDB equality engine to remove `+ 0` from pure signed-integer
+expressions. See the [request, limits and receipt contract](spec/decompose-contract.md#equality-rewrite).
+
+`unary_synthesis` synthesizes one closed term from a declared grammar that must
+equal an affine reference at every integer of a declared interval, by searching a
+host-attested cvc5 deployment. It uses the same `execute_operations` and MCP
+`execute_plan` route. The host opts in once, outside the operation:
+`SynthesisExecutor::connect` with an absolute executable plus real deployment and
+interpretation digests, or for the MCP server `OFFLOAD_CVC5_BINARY`,
+`OFFLOAD_CVC5_DEPLOYMENT_REVISION` and `OFFLOAD_CVC5_SOURCE_REVISION`. An
+operation can never name a binary, arguments, or either revision, and there is no
+automatic fallthrough: without an attested capability the receipt status is
+`unavailable` rather than a model or cached answer. A `solution` names the term,
+the independent affine-endpoint validator, and a reuse scope limited to that
+process's in-memory report; `no_solution` is cvc5's result for the posed grammar
+and interval, not an independent unsatisfiability proof. `unknown`, `timeout`,
+`protocol_failure`, `transport_failure`, `invalid_candidate`, `invalid_input` and
+`stale_backend` carry no assurance about the problem. Separately, a Rust host
+can use `Cvc5Synthesis::readmit` to check a saved typed report and evaluate its
+term without rerunning search. See the [canonical request
+schema](spec/schemas/unary_synthesis_request.json) and the [canonical result
+schema](spec/schemas/unary_synthesis_run.json).
+
 ## How it fits together
 
 The expanded architecture starts with a separate [version 1 planner contract](spec/SPEC-PLANNER-CONTRACT-v1.md).
@@ -220,7 +245,10 @@ filters through pinned LOTUS LazyFrame or Palimpzest with Abacus. The host
 supplies an authorized row materialization, an installed worker profile,
 and the inference transport. Each model call is admitted and recorded in the
 parent budget ledger, and retained rows carry their original source lineage.
-Abacus reports measured candidate comparisons and the selected route.
+Abacus reports measured candidate comparisons and the selected route. Pinned
+LOTUS also supports `workers::execute_semantic_map` for one-to-one text
+transformation over a fully covered materialization, retaining one parent per
+mapped row.
 
 Install the worker you want in its own locked Python environment. The
 [worker protocol](spec/SPEC-SEMANTIC-WORKER-v1.md) documents setup, the input
@@ -232,9 +260,13 @@ contract, and the installed-engine checks.
   application keeps its own client, credentials, and retry policy.
 - **Resolved results reach the model as labeled facts.** A `$from` binding pulls a
   value out of an earlier receipt, exact or model-produced. The prompt keeps your
-  instruction and adds the resolved facts up to an 800-token budget, each labeled
-  with its evidence class; omitted facts keep producer handles and the residual
-  instruction describes what was actually supplied.
+  instruction and adds the resolved facts up to an 800-token estimate over the
+  raw fact lines (chars/4, not the annotated prompt that is actually rendered),
+  each labeled with its evidence class; omitted facts keep producer handles and
+  the residual instruction describes what was actually supplied. To hold a real
+  limit, pack with `context::StrictPacket`: it measures the rendered request with
+  your tokenizer or carries an explicit conservative bound, and charges your
+  stable prefix, tool overhead and reserved output against it.
 - **Quality policy is explicit.** Set `Operation.quality_policy` to `require` or
   `permit_degraded` (reusing the v1 `QualityPolicy`) to block before dispatch or to
   record an authorized degraded result. Absent keeps the v0 advisory floor. Raw
@@ -258,8 +290,8 @@ contract, and the installed-engine checks.
 - Predicate filters compare numbers only.
 - `offload-mcp` is a small JSON-RPC loop that implements tools only, not the full
   MCP surface.
-- `CodeExec` has no executor here. A host must supply one, or the step falls back to
-  a model.
+- `CodeExec` requires a host executor. Without an admitted host route, the
+  runtime records `unavailable` instead of substituting a model response.
 - Proof artifacts for Pumpkin receipts use the OS temporary store unless you set
   `COMPUTE_OFFLOAD_PROOF_ARTIFACT_DIR`, so replay depends on that store's retention.
 

@@ -131,11 +131,12 @@ fn resolve_one(
 
 /// A receipt is a failed producer when it carries a typed error, an executor
 /// error payload, or a pre-dispatch refusal, regardless of numeric quality.
-fn producer_failed(receipt: &ExecutionReceipt) -> bool {
+pub(crate) fn producer_failed(receipt: &ExecutionReceipt) -> bool {
     receipt.error.is_some()
         || receipt.output.get("error").is_some()
         || receipt.output.get("blocked").is_some()
         || receipt.output.get("budget_refused").is_some()
+        || receipt.output.get("prompt_refused").is_some()
 }
 
 #[cfg(test)]

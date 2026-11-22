@@ -169,7 +169,8 @@ fn stdio_session_covers_all_tools() {
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("datalog_derivation")));
-    assert!(entries[0]["cpu_ms"].is_number());
+    assert_eq!(entries[0]["cpu_ms"], 0.0);
+    assert_eq!(entries[0]["cpu_measurement"], "unobserved");
 }
 
 #[test]
@@ -640,6 +641,67 @@ fn durable_mcp_frontier_reopens_and_rejects_wrong_scope_invalid_replies_and_repl
 }
 
 #[test]
+fn durable_mcp_budget_caps_dispatches_and_cannot_be_widened_on_resume() {
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let operations = json!([
+        {"operation_id": "write", "kind": "neural_synthesis"},
+        {"operation_id": "review", "kind": "neural_synthesis", "dependencies": ["write"]}
+    ]);
+    for budget in [
+        json!({"max_call": 1}),
+        json!({"max_calls": -1}),
+        json!(null),
+    ] {
+        let invalid = checkpoint_call(
+            root,
+            "execute_plan",
+            json!({"operations": operations, "budget": budget}),
+        );
+        assert_eq!(invalid["isError"], true, "{invalid}");
+        assert!(invalid["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("budget"));
+    }
+
+    let pending = checkpoint_call(
+        root,
+        "execute_plan",
+        json!({
+            "session_id": "limited", "operations": operations,
+            "budget": {"max_calls": 1, "max_concurrent": 1}
+        }),
+    );
+    let pending = &pending["structuredContent"];
+    assert_eq!(pending["requests"][0]["operation_id"], "write");
+    let result = checkpoint_call(
+        root,
+        "resume_plan",
+        json!({
+            "session_id": "limited",
+            "request_state": pending["request_state"],
+            "results": [{"operation_id": "write", "output": "first reply"}],
+            "budget": {"max_calls": 2}
+        }),
+    );
+    assert_eq!(result["isError"], true, "{result}");
+    let failure = &result["structuredContent"];
+    assert_eq!(failure["error"]["error"], "budget");
+    assert_eq!(failure["error"]["detail"]["operation_id"], "review");
+    assert_eq!(failure["run"]["budget"]["limits"]["max_calls"], 1);
+    assert_eq!(
+        failure["run"]["budget"]["reservations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn native_mrtr_validates_the_json_value_after_reopening_the_frontier() {
     use serde_json::json;
 
@@ -737,6 +799,53 @@ fn temporal_schedule_has_the_same_status_through_stdio_and_the_library() {
     } else {
         assert_eq!(receipt["output"]["status"], "unavailable");
     }
+}
+
+#[test]
+fn equality_rewrite_executes_the_same_profile_through_stdio_and_the_library() {
+    use compute_offload::executors::{execute_operations, ExecutionReceipt};
+    use compute_offload::{Operation, PlannerConfig};
+    use serde_json::json;
+
+    let operation = json!({
+        "operation_id": "rewrite",
+        "kind": "equality_rewrite",
+        "input_key": {
+            "profile": "i64_add_zero_v1",
+            "expression": {"add": [{"integer": "9007199254740993"}, {"integer": "0"}]},
+            "max_iterations": 4
+        }
+    });
+    let run = execute_operations(
+        vec![serde_json::from_value::<Operation>(operation.clone()).unwrap()],
+        None,
+        PlannerConfig::default(),
+    );
+    let result = stdio_call(
+        None,
+        json!({
+            "name": "execute_plan",
+            "arguments": {"operations": [operation]}
+        }),
+    );
+    assert_eq!(result["isError"], false, "{result}");
+    let wire: ExecutionReceipt =
+        serde_json::from_value(result["structuredContent"]["receipts"][0].clone()).unwrap();
+    assert!(wire.verify_hash());
+    assert_eq!(wire.output["status"], "candidate");
+    assert_eq!(
+        wire.output["candidate"],
+        json!({"integer": "9007199254740993"})
+    );
+    for field in ["profile", "candidate", "assurance"] {
+        assert_eq!(wire.output[field], run.receipts[0].output[field]);
+    }
+    assert_eq!(
+        wire.output["extraction"]["term_hash"],
+        run.receipts[0].output["extraction"]["term_hash"]
+    );
+    assert_eq!(wire.evidence, run.receipts[0].evidence);
+    assert_eq!(wire.executor_version, run.receipts[0].executor_version);
 }
 
 fn checkpoint_call(root: &std::path::Path, name: &str, arguments: Value) -> Value {

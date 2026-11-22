@@ -1,0 +1,18 @@
+{
+  "profile": "cvc5_unary_integer_v1",
+  "specification": {
+    "scale": "1",
+    "offset": "1"
+  },
+  "lower": "-10",
+  "upper": "10",
+  "grammar": [
+    "input",
+    "negate",
+    "increment",
+    "decrement",
+    "zero",
+    "one"
+  ],
+  "search_timeout_ms": 5000
+}

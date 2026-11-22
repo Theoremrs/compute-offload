@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::executors::ExecutionReceipt;
-use crate::{OffloadAxis, OffloadPlan, Operation, OperationKind, OperationPlanner, PlannerRewrite};
+use crate::{
+    CostSummary, OffloadAxis, OffloadLedger, OffloadPlan, Operation, OperationKind,
+    OperationPlanner, PlannedOperation, PlannerRewrite,
+};
 
 /// The realized result of one completed operation.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -23,9 +26,9 @@ pub struct OperationResult {
     pub receipt: ExecutionReceipt,
 }
 
-/// How the replan reacts to observed data sizes. A larger-than-estimated input
-/// raises a synthesis quality floor, because grounding over more evidence than
-/// planned needs a higher bar. Zero pressure re-estimates rows only.
+/// How a larger observed input affects the legacy advisory synthesis floor.
+/// An explicit quality policy is never changed by cardinality observations.
+/// Zero pressure re-estimates rows only.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ReplanPolicy {
     pub quality_pressure: f64,
@@ -55,78 +58,168 @@ pub fn replan_with_policy(
     completed: &[OperationResult],
     policy: ReplanPolicy,
 ) -> OffloadPlan {
-    let completed_rows: BTreeMap<&str, u64> = completed
-        .iter()
-        .map(|result| (result.operation_id.as_str(), result.output_rows))
-        .collect();
-    let latest_rows = completed.iter().map(|result| result.output_rows).max();
+    let completed_rows: BTreeMap<String, u64> =
+        completed.iter().filter_map(filter_observation).collect();
 
     let mut changes = Vec::new();
+    let mut revised = Vec::new();
     for op in &mut remaining {
-        for result in completed {
-            if matches!(result.receipt.executor, crate::ExecutorKind::Learned { .. })
-                && !crate::executors::learned::was_receipt_handed_off(
-                    op,
-                    &result.receipt.receipt_hash,
-                )
-                && result.receipt.verify_hash()
-                && result
-                    .receipt
-                    .fitness
-                    .is_some_and(|fitness| fitness + f64::EPSILON < op.quality_floor)
-                && (result.operation_id == op.operation_id
-                    || op.dependencies.contains(&result.operation_id))
-            {
-                crate::executors::learned::handoff_input(op, &result.receipt);
-                changes.push(format!(
-                    "{}: learned value handed to the next candidate",
-                    op.operation_id
-                ));
-            }
+        let before = changes.len();
+        if let Some(change) = revise_cardinality(op, &completed_rows, policy) {
+            changes.push(change);
         }
-        // The real input size is the largest completed dependency, or, if this
-        // op declared no completed dependency, the pipeline's current row count.
-        let dependency_rows = op
-            .dependencies
-            .iter()
-            .filter_map(|dep| completed_rows.get(dep.as_str()).copied())
-            .max();
-        let Some(actual) = dependency_rows.or(latest_rows) else {
-            continue;
-        };
-        let estimated = op.estimated_rows.max(1);
-        if actual == op.estimated_rows {
-            continue;
+        hand_off_learned_values(op, completed, &mut changes);
+        if changes.len() != before {
+            revised.push(op.operation_id.clone());
         }
-
-        let old_rows = op.estimated_rows;
-        op.estimated_rows = actual;
-        let mut floor_note = String::new();
-        if op.kind == OperationKind::NeuralSynthesis && actual > estimated {
-            let old_floor = op.quality_floor;
-            let pressure =
-                policy.quality_pressure * (1.0 - estimated as f64 / actual as f64).max(0.0);
-            op.quality_floor = (op.quality_floor + pressure).clamp(0.0, 0.99);
-            floor_note = format!(", quality_floor {old_floor:.3} -> {:.3}", op.quality_floor);
-        }
-        changes.push(format!(
-            "{}: rows {old_rows} -> {actual}{floor_note}",
-            op.operation_id
-        ));
     }
 
-    let mut plan = planner.plan(remaining);
+    let mut plan = planner.plan_with_filter_rows(remaining, completed_rows);
     if !changes.is_empty() {
         plan.rewrites.push(PlannerRewrite {
             axis: OffloadAxis::OnlineReplan,
             description: format!("replanned from completed results: {}", changes.join("; ")),
-            operation_ids: completed
-                .iter()
-                .map(|result| result.operation_id.clone())
-                .collect(),
+            operation_ids: revised,
         });
     }
     plan
+}
+
+fn filter_observation(result: &OperationResult) -> Option<(String, u64)> {
+    let receipt = &result.receipt;
+    let rows = kept_rows(receipt)?;
+    (receipt.operation_id == result.operation_id
+        && rows == result.output_rows
+        && receipt.verify_hash())
+    .then(|| (receipt.operation_id.clone(), rows))
+}
+
+pub(crate) fn kept_rows(receipt: &ExecutionReceipt) -> Option<u64> {
+    if receipt.kind != OperationKind::PredicateFilter || crate::binding::producer_failed(receipt) {
+        return None;
+    }
+    Some(receipt.output.get("kept")?.as_array()?.len() as u64)
+}
+
+/// Revise only ready synthesis steps before reserving their execution budget.
+/// The original declared inputs, completed receipts and acceptance policies
+/// stay unchanged. A checkpoint retains the revised plan once work is pending.
+pub(crate) fn revise_ready_steps(
+    plan: &mut OffloadPlan,
+    ledger: &mut OffloadLedger,
+    ready: &[usize],
+    receipts_by_id: &BTreeMap<String, ExecutionReceipt>,
+    planner: &OperationPlanner,
+) {
+    let mut revisions = Vec::new();
+    for &index in ready {
+        let step = &plan.steps[index];
+        if let Some((revision, updated)) = revise_ready_step(step, receipts_by_id, planner) {
+            if let Some(entry) = ledger
+                .entries
+                .iter_mut()
+                .find(|entry| entry.operation_id == updated.operation.operation_id)
+            {
+                *entry = updated.ledger_entry.clone();
+            }
+            plan.steps[index] = updated;
+            revisions.push(revision);
+        }
+    }
+    if !revisions.is_empty() {
+        plan.rewrites.extend(revisions);
+        plan.totals = plan
+            .steps
+            .iter()
+            .fold(CostSummary::default(), |mut totals, step| {
+                totals.add(step.baseline.cost, step.selected.cost);
+                totals
+            });
+    }
+}
+
+fn revise_ready_step(
+    step: &PlannedOperation,
+    receipts: &BTreeMap<String, ExecutionReceipt>,
+    planner: &OperationPlanner,
+) -> Option<(PlannerRewrite, PlannedOperation)> {
+    if step.operation.kind != OperationKind::NeuralSynthesis {
+        return None;
+    }
+    let source = step.operation.filter_row_source()?;
+    let receipt = receipts.get(source)?;
+    let actual = kept_rows(receipt)?;
+    if actual == step.output_rows_estimate {
+        return None;
+    }
+    let updated = planner.plan_step(step.operation.clone(), actual);
+    let revision = PlannerRewrite {
+        axis: OffloadAxis::OnlineReplan,
+        description: format!(
+            "input rows {} -> {actual} from {source}/kept ({}); selected {:?} -> {:?}",
+            step.output_rows_estimate,
+            receipt.receipt_hash,
+            step.selected.executor,
+            updated.selected.executor
+        ),
+        operation_ids: vec![step.operation.operation_id.clone()],
+    };
+    Some((revision, updated))
+}
+
+fn revise_cardinality(
+    op: &mut Operation,
+    completed_rows: &BTreeMap<String, u64>,
+    policy: ReplanPolicy,
+) -> Option<String> {
+    let source = op.filter_row_source()?;
+    let actual = *completed_rows.get(source)?;
+    let old = op.estimated_rows.max(1);
+    let change = format!(
+        "{}: rows {old} -> {actual} from {source}/kept",
+        op.operation_id
+    );
+    if actual == old {
+        return None;
+    }
+    if op.kind == OperationKind::NeuralSynthesis && op.quality_policy.is_none() && actual > old {
+        let old_floor = op.quality_floor;
+        let pressure = policy.quality_pressure * (1.0 - old as f64 / actual as f64);
+        op.quality_floor = (old_floor + pressure).clamp(0.0, 0.99).max(old_floor);
+        return Some(format!(
+            "{change}, advisory floor {old_floor:.3} -> {:.3}",
+            op.quality_floor
+        ));
+    }
+    Some(change)
+}
+
+fn hand_off_learned_values(
+    op: &mut Operation,
+    completed: &[OperationResult],
+    changes: &mut Vec<String>,
+) {
+    for result in completed {
+        if matching_learned_result(op, result) {
+            crate::executors::learned::handoff_input(op, &result.receipt);
+            changes.push(format!(
+                "{}: learned value from {} handed to the next candidate",
+                op.operation_id, result.operation_id
+            ));
+        }
+    }
+}
+
+fn matching_learned_result(op: &Operation, result: &OperationResult) -> bool {
+    let receipt = &result.receipt;
+    matches!(receipt.executor, crate::ExecutorKind::Learned { .. })
+        && !crate::executors::learned::was_receipt_handed_off(op, &receipt.receipt_hash)
+        && receipt.verify_hash()
+        && receipt
+            .fitness
+            .is_some_and(|fitness| fitness + f64::EPSILON < op.quality_floor)
+        && (result.operation_id == op.operation_id
+            || op.dependencies.contains(&result.operation_id))
 }
 
 #[cfg(test)]
@@ -143,6 +236,7 @@ mod tests {
             estimated_rows: 100,
             quality_floor: 0.7,
             dependencies: vec!["flt".to_string()],
+            input_key: json!({"rows": {"$from": "flt", "path": "/kept"}}),
             candidates: vec![
                 PhysicalCandidate::model(
                     ExecutorKind::CheapModel,
@@ -182,7 +276,7 @@ mod tests {
                     quality: 1.0,
                     ..CostEstimate::default()
                 },
-                json!({ "output_count": output_rows }),
+                json!({ "kept": vec![0; output_rows as usize] }),
             ),
         }
     }
@@ -206,10 +300,23 @@ mod tests {
             replanned.steps[0].selected.executor,
             ExecutorKind::ExpensiveModel
         );
-        assert!(replanned
+        let revision = replanned
             .rewrites
             .iter()
-            .any(|rewrite| rewrite.axis == OffloadAxis::OnlineReplan));
+            .find(|rewrite| rewrite.axis == OffloadAxis::OnlineReplan)
+            .expect("revised operation");
+        assert_eq!(revision.operation_ids, ["synth"]);
+    }
+
+    #[test]
+    fn an_unrelated_observation_cannot_change_a_model_route() {
+        let planner = OperationPlanner::new(PlannerConfig::default());
+        let mut unrelated = synth_op();
+        unrelated.dependencies = vec!["different-producer".into()];
+        unrelated.input_key["rows"]["$from"] = json!("different-producer");
+        let original = planner.plan(vec![unrelated.clone()]);
+        let replanned = replan(&planner, vec![unrelated], &[filter_result(900)]);
+        assert_eq!(replanned, original);
     }
 
     #[test]

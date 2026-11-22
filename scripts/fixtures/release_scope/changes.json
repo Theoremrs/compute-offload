@@ -1,0 +1,9 @@
+{
+  "changes": {
+    "EXT-02": {
+      "reason": "Joint implementation and placement selection folds into the Aries model work; a separate extension decision no longer applies.",
+      "replacement": "CO-PLAN-01",
+      "recorded_in": "docs/plans/w6-release-scope/RECORD.md"
+    }
+  }
+}

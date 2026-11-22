@@ -1,0 +1,147 @@
+{
+  "pack_id": "session_context",
+  "title": "Engineering-session context (synthetic fixture, Pack B)",
+  "summary": "Recover pending requirements from a session export, price a contradicting record, compare records against the decision graph so the unratified amendment is named, and carry one unusable export row as a typed unknown. The same operations are then routed twice: once against an attested token limit, where the overflow becomes reopenable omissions, and once at full detail. All names, ids and numbers are fabricated fixture data.",
+  "definitions": {
+    "session_ops": [
+      {
+        "operation_id": "a_pending_requirements",
+        "kind": "predicate_filter",
+        "description": "Exact narrowing: keep requirements whose status_code is 0 (pending; 1 satisfied, 2 deferred).",
+        "input_key": {
+          "rows": [
+            { "requirement": "REQ-14", "status_code": 0, "owner": "team_sable", "record": "session_log_1" },
+            { "requirement": "REQ-15", "status_code": 1, "owner": "team_sable", "record": "session_log_1" },
+            { "requirement": "REQ-16", "status_code": 0, "owner": "team_northwind", "record": "session_log_2" },
+            { "requirement": "REQ-17", "status_code": 2, "owner": "team_northwind", "record": "session_log_2" }
+          ],
+          "predicate": { "op": "==", "field": "/status_code", "value": 0 }
+        }
+      },
+      {
+        "operation_id": "b_record_conflict",
+        "kind": "probabilistic_reliability",
+        "description": "Reliability posterior for the amending record: 1 corroboration against 4 contradictions.",
+        "input_key": {
+          "corroborations": 1,
+          "contradictions": 4,
+          "prior_alpha": 1,
+          "prior_beta": 1
+        }
+      },
+      {
+        "operation_id": "c_canonical_record",
+        "kind": "verification_check",
+        "description": "Baseline record must attest the decision (holds); the contradicting amendment must ratify it (no such edge exists, so the gap is explicit).",
+        "input_key": {
+          "checks": [
+            {
+              "claim_id": "claim_baseline_attested",
+              "required_edges": [
+                { "from_id": "rec_baseline", "edge_type": "attests", "to_id": "decision_417" }
+              ]
+            },
+            {
+              "claim_id": "claim_amendment_ratified",
+              "required_edges": [
+                { "from_id": "rec_amended", "edge_type": "ratifies", "to_id": "decision_417" }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "operation_id": "d_stale_export",
+        "kind": "datalog_derivation",
+        "description": "Session export contains a row with no counterpart endpoint; the derivation is refused and the fact stays typed as unresolved instead of vanishing.",
+        "input_key": {
+          "edges": [["svc_northwind"]]
+        }
+      }
+    ],
+    "records": {
+      "version": 3,
+      "nodes": [
+        { "id": "rec_baseline", "labels": ["record"], "properties": {}, "version": 1, "tombstone": false },
+        { "id": "rec_amended", "labels": ["record"], "properties": {}, "version": 1, "tombstone": false },
+        { "id": "decision_417", "labels": ["decision"], "properties": {}, "version": 1, "tombstone": false }
+      ],
+      "edges": [
+        {
+          "id": "e_baseline_attests",
+          "from_id": "rec_baseline",
+          "to_id": "decision_417",
+          "type": "attests",
+          "properties": {},
+          "version": 1,
+          "tombstone": false,
+          "confidence": 0.95,
+          "epistemic_type": "supports",
+          "provenance": { "source_id": "session_log_1", "timestamp": "2026-05-01T10:00:00Z" }
+        },
+        {
+          "id": "e_amended_contradicts",
+          "from_id": "rec_amended",
+          "to_id": "decision_417",
+          "type": "attests",
+          "properties": {},
+          "version": 1,
+          "tombstone": false,
+          "confidence": 0.3,
+          "epistemic_type": "contradicts",
+          "provenance": { "source_id": "session_log_2", "timestamp": "2026-05-06T16:30:00Z" }
+        }
+      ]
+    }
+  },
+  "calls": [
+    {
+      "call_id": "route_limited",
+      "reopen_of": "route_full",
+      "expect": { "truncated": true, "min_facts": 1, "min_omissions": 1, "fit": "verified",
+                  "rendered_prompt": true },
+      "params": {
+        "name": "route_operation",
+        "arguments": {
+          "operations_from": "session_ops",
+          "snapshot_from": "records",
+          "token_limit": 900,
+          "tokenizer_attestation": "one_token_per_original_byte_with_framing_included",
+          "reserved_output_tokens": 32,
+          "caller_surface": "domain_pack:session_context"
+        }
+      }
+    },
+    {
+      "call_id": "route_full",
+      "expect": { "truncated": false, "omissions": 0, "fit": null, "rendered_prompt": false },
+      "params": {
+        "name": "route_operation",
+        "arguments": {
+          "operations_from": "session_ops",
+          "snapshot_from": "records",
+          "detail": "full",
+          "caller_surface": "domain_pack:session_context"
+        }
+      }
+    }
+  ],
+  "expected_evidence_classes": ["exact_computation", "structural_validation", "unresolved"],
+  "fact_payload_probes": [
+    "REQ-14",
+    "REQ-16",
+    "decision_417",
+    "rec_amended",
+    "session_log_2",
+    "team_northwind"
+  ],
+  "core_neutral_probes": [
+    "req-14",
+    "sable",
+    "northwind",
+    "amend",
+    "ratifi",
+    "decision_417",
+    "session_log"
+  ]
+}

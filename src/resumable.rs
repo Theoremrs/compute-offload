@@ -1,5 +1,6 @@
 //! Protocol-agnostic resumable execution at synthesis boundaries.
 
+pub mod adaptive;
 pub mod checkpoint;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,6 +51,13 @@ pub enum ExecutionError {
     Budget {
         operation_id: String,
         error: BudgetError,
+    },
+    /// A strict prompt policy refused the synthesis prompt before any budget
+    /// hold or dispatch: no valid counting basis, or insufficient room. The
+    /// partial run is retained so the refusal can be replayed and audited.
+    PromptRefused {
+        operation_id: String,
+        refusal: crate::context::AdmissionRefusal,
     },
     InvalidSynthesisSchema {
         operation_id: String,
@@ -373,6 +381,8 @@ fn continue_execution(
     let planner = OperationPlanner {
         config: state.config.clone(),
         cache: planner.cache.clone(),
+        // The counters a strict policy names are deliberately not serialized in
+        // the checkpoint: the host re-injects them here, on every resume.
         runtime: planner.runtime.clone(),
     };
     advance(state, registry, budget, &planner)
@@ -407,7 +417,12 @@ fn accept_replies(
             .pending_reservations
             .iter()
             .find(|reservation| reservation.operation_id == operation_id);
-        reconcile(budget, reservation, &receipt);
+        reconcile(budget, reservation, &receipt).map_err(|error| {
+            ResumeError::InvalidTelemetry {
+                operation_id: operation_id.clone(),
+                reason: error.to_string(),
+            }
+        })?;
         state.ledger.record_measured(&receipt);
         state.receipts.push(receipt);
         if let (Some(raw_score), Some(observed_success)) = telemetry {
@@ -541,6 +556,13 @@ fn advance(
             return ExecutionOutcome::Complete(state.into_run(budget));
         }
         let ready = ready_steps(&state, &complete);
+        crate::replan::revise_ready_steps(
+            &mut state.plan,
+            &mut state.ledger,
+            &ready,
+            &receipts_by_id,
+            planner,
+        );
         // A quality-blocked step is never dispatched. Run every step that can
         // still progress; when none can, report the refusals, then deadlock.
         let runnable = ready
@@ -590,7 +612,13 @@ fn dispatch_ready(
     planner: &OperationPlanner,
     budget: Option<&BudgetLedger>,
 ) -> ReadyOutcome {
-    if let Some(outcome) = try_pend_synthesis(state, &ready, receipts_by_id, budget) {
+    if let Some(outcome) = try_pend_synthesis(
+        state,
+        &ready,
+        receipts_by_id,
+        budget,
+        &planner.runtime.counters,
+    ) {
         return match outcome {
             Ok(Some(pending)) => ReadyOutcome::Pending(pending),
             Ok(None) => ReadyOutcome::Continue,
@@ -637,13 +665,16 @@ fn try_pend_synthesis(
     ready: &[usize],
     receipts_by_id: &BTreeMap<String, ExecutionReceipt>,
     budget: Option<&BudgetLedger>,
+    counters: &crate::context::TokenCounters,
 ) -> Option<Result<Option<PendingSynthesis>, Box<ExecutionFailure>>> {
     let synthesis_ready: Vec<usize> = ready
         .iter()
         .copied()
         .filter(|index| {
             let step = &state.plan.steps[*index];
-            step.operation.kind == OperationKind::NeuralSynthesis && step.blocked.is_none()
+            step.operation.kind == OperationKind::NeuralSynthesis
+                && step.selected.executor != ExecutorKind::Cache
+                && step.blocked.is_none()
         })
         .collect();
     if synthesis_ready.is_empty() {
@@ -654,6 +685,7 @@ fn try_pend_synthesis(
         &synthesis_ready,
         receipts_by_id,
         budget,
+        counters,
     ))
 }
 
@@ -785,6 +817,28 @@ fn budget_failure(
     }
 }
 
+/// Record a prompt-admission refusal and stop the run: the resumable frontier's
+/// counterpart to [`budget_failure`]. Nothing was held and no prompt left this
+/// process, and the refusal receipt is retained in the partial run.
+fn prompt_refusal_failure(
+    state: &mut ResumeState,
+    operation: &Operation,
+    executor: ExecutorKind,
+    refusal: crate::context::AdmissionRefusal,
+    budget: Option<&BudgetLedger>,
+) -> ExecutionFailure {
+    let receipt = ExecutionReceipt::prompt_refused(operation, executor, &refusal);
+    state.ledger.record_measured(&receipt);
+    state.receipts.push(receipt);
+    ExecutionFailure {
+        error: ExecutionError::PromptRefused {
+            operation_id: operation.operation_id.clone(),
+            refusal,
+        },
+        run: state.take_run(budget),
+    }
+}
+
 impl ResumeState {
     /// Move the accumulated run out, leaving an inert state behind.
     fn take_run(&mut self, budget: Option<&BudgetLedger>) -> ExecutionRun {
@@ -815,30 +869,48 @@ fn pend_synthesis(
     synthesis_ready: &[usize],
     receipts_by_id: &BTreeMap<String, ExecutionReceipt>,
     budget: Option<&BudgetLedger>,
+    counters: &crate::context::TokenCounters,
 ) -> Result<Option<PendingSynthesis>, Box<ExecutionFailure>> {
     let mut requests = Vec::new();
     let mut reservations = Vec::new();
+    let mut ledger = state.ledger.clone();
+    let mut inputs = BTreeMap::new();
     for index in synthesis_ready {
         let step = state.plan.steps[*index].clone();
         if step.blocked.is_some() {
             continue;
         }
-        let operation = match prepare_operation_input(
+        let operation =
+            match prepare_operation_input(&step, receipts_by_id, &state.config, &mut ledger) {
+                Ok(operation) => operation,
+                Err(error) => {
+                    record_binding_failure(state, &step, error);
+                    ledger
+                        .record_measured(state.receipts.last().expect("binding failure recorded"));
+                    continue;
+                }
+            };
+        if let Some(refusal) = crate::executors::admit_synthesis_prompt(
+            &operation,
             &step,
-            receipts_by_id,
-            &state.config,
-            &mut state.ledger,
+            &state.config.prompt_policy,
+            counters,
         ) {
-            Ok(operation) => operation,
-            Err(error) => {
-                record_binding_failure(state, &step, error);
-                continue;
-            }
-        };
+            // Refused before this operation's hold, so release every reservation
+            // this frontier already took, exactly as a budget refusal does.
+            release_undispatched(budget, &reservations);
+            return Err(Box::new(prompt_refusal_failure(
+                state,
+                &operation,
+                step.selected.executor.clone(),
+                refusal,
+                budget,
+            )));
+        }
         let reservation = match reserve_for(budget, &operation, &step) {
             Ok(reservation) => reservation,
             Err(error) => {
-                cancel_all(budget, &reservations);
+                release_undispatched(budget, &reservations);
                 return Err(Box::new(budget_failure(
                     state,
                     &operation,
@@ -851,11 +923,15 @@ fn pend_synthesis(
         if let Some(reservation) = reservation {
             reservations.push(reservation);
         }
-        requests.push(synthesis_request(state, operation, &step));
+        let request = synthesis_request(&operation, &step);
+        inputs.insert(operation.operation_id, operation.input_key);
+        requests.push(request);
     }
     if requests.is_empty() {
         return Ok(None);
     }
+    state.ledger = ledger;
+    state.resolved_inputs.extend(inputs);
     state.pending_operation_ids = requests
         .iter()
         .map(|request| request.operation_id.clone())
@@ -869,31 +945,21 @@ fn pend_synthesis(
     }))
 }
 
-fn cancel_all(budget: Option<&BudgetLedger>, reservations: &[Reservation]) {
+fn release_undispatched(budget: Option<&BudgetLedger>, reservations: &[Reservation]) {
     if let Some(budget) = budget {
         for reservation in reservations {
-            budget
-                .cancel(reservation)
-                .expect("reservation belongs to this ledger");
+            assert!(budget.release_undispatched(reservation));
         }
     }
 }
 
-fn synthesis_request(
-    state: &mut ResumeState,
-    operation: Operation,
-    step: &crate::PlannedOperation,
-) -> SynthesisRequest {
-    state
-        .resolved_inputs
-        .insert(operation.operation_id.clone(), operation.input_key.clone());
-    let prompt = match &operation.input_key {
-        Value::String(text) => text.clone(),
-        value => value.to_string(),
-    };
+fn synthesis_request(operation: &Operation, step: &crate::PlannedOperation) -> SynthesisRequest {
+    // The same rendering strict admission counted, so the prompt the host is
+    // handed is the prompt that was admitted.
+    let prompt = crate::executors::synthesis_prompt(operation);
     SynthesisRequest {
-        output_schema: synthesis_schema(&operation).cloned(),
-        operation_id: operation.operation_id,
+        output_schema: synthesis_schema(operation).cloned(),
+        operation_id: operation.operation_id.clone(),
         prompt,
         quality_floor: operation.quality_floor,
         quality_policy: operation.quality_policy.clone(),
@@ -925,7 +991,12 @@ fn run_ready_step(
     state
         .resolved_inputs
         .insert(operation.operation_id.clone(), operation.input_key.clone());
-    if let Some(receipt) = crate::executors::temporal_admission(&operation) {
+    if let Some(receipt) = crate::executors::pre_dispatch_refusal(&operation, &step, registry) {
+        state.ledger.record_measured(&receipt);
+        state.receipts.push(receipt);
+        return Ok(());
+    }
+    if let Some(receipt) = crate::executors::replay_selected_cache(&operation, &step, planner) {
         state.ledger.record_measured(&receipt);
         state.receipts.push(receipt);
         return Ok(());
@@ -943,16 +1014,16 @@ fn run_ready_step(
         }
     };
     let receipt = execute_ready_step(&operation, &step, registry, context, planner);
-    let receipt = admit_quality(&operation, receipt);
-    reconcile(budget, reservation.as_ref(), &receipt);
+    let receipt =
+        crate::executors::account_dispatch(&operation, receipt, budget, reservation.as_ref());
     state.ledger.record_measured(&receipt);
     state.receipts.push(receipt);
     Ok(())
 }
 
-/// Dispatch one ready non-synthesis step through the same arms the one-shot
-/// executor uses: cache hits reuse stored evidence, learned arms run through
-/// the injected runtime, local affordances may use an operation override.
+/// Dispatch one ready non-synthesis step after cache replay has been handled.
+/// Learned arms run through the injected runtime; local affordances may use an
+/// operation override.
 fn execute_ready_step(
     operation: &Operation,
     step: &crate::PlannedOperation,
@@ -960,18 +1031,9 @@ fn execute_ready_step(
     context: &ExecutionContext,
     planner: &OperationPlanner,
 ) -> ExecutionReceipt {
-    if crate::executors::temporal::requested(operation) {
+    if operation.requires_local_execution() {
         return crate::executors::dispatch_registered(operation, step, registry, context)
-            .expect("temporal dispatch produces a receipt");
-    }
-    if matches!(step.selected.executor, ExecutorKind::Cache) {
-        if let Some(entry) = planner
-            .cache
-            .lookup(&step.operation, planner.config.graph_version)
-            .entry
-        {
-            return ExecutionReceipt::from_cache(operation, &entry);
-        }
+            .expect("required local dispatch produces a receipt");
     }
     if let ExecutorKind::Learned { .. } = step.selected.executor {
         if let Some((receipt, _)) = planner.runtime.registry.execute(
@@ -1021,7 +1083,7 @@ mod tests {
     }
 
     #[test]
-    fn independent_synthesis_frontier_is_fused() {
+    fn independent_synthesis_frontier_requests_are_separate() {
         let outcome = execute_until_synthesis(
             vec![synthesis("left"), synthesis("right")],
             None,

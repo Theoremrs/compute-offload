@@ -214,6 +214,7 @@ impl<B: ConstraintSolverBackend> OperationExecutor for ConstraintOptimizeExecuto
                         "limits": { "time_limit_ms": outcome.time_limit_ms },
                     }),
                 )
+                .with_unobserved_cpu()
             }
             Err(error) => ExecutionReceipt::finalize(
                 op,
@@ -233,7 +234,8 @@ impl<B: ConstraintSolverBackend> OperationExecutor for ConstraintOptimizeExecuto
                     "limits": { "time_limit_ms": self.backend.time_limit_ms() },
                     "error": error,
                 }),
-            ),
+            )
+            .with_unobserved_cpu(),
         }
     }
 }

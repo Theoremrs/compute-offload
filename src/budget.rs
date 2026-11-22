@@ -155,9 +155,13 @@ pub struct BudgetTotals {
     pub reserved_prompt_tokens: f64,
     pub reserved_completion_tokens: f64,
     pub reserved_gpu_seconds: f64,
+    /// Known estimated monetary exposure of active reservations.
+    pub reserved_dollars: f64,
     pub in_flight: u64,
     pub unresolved_in_flight: u64,
     pub cancelled_exposure_prompt_tokens: f64,
+    pub cancelled_exposure_completion_tokens: f64,
+    pub cancelled_exposure_gpu_seconds: f64,
     pub cancelled_exposure_dollars: f64,
     pub reconciled_events: u64,
     pub calls: u64,
@@ -222,16 +226,32 @@ impl BudgetLedger {
         model_id: Option<&str>,
     ) -> Result<Reservation, BudgetError> {
         validate_estimate(estimated)?;
-        let estimated_dollars = self.price_cost(model_id, &estimated);
+        let estimated_dollars = if kind == SpendKind::ExactWork
+            && model_id.is_none()
+            && estimated.tokens() == 0.0
+            && estimated.gpu_seconds == 0.0
+        {
+            Some(0.0)
+        } else {
+            model_id.and_then(|id| self.price_cost(Some(id), &estimated))
+        };
         let mut inner = self.inner.lock().expect("budget ledger lock poisoned");
         self.check_allowances(&inner, estimated, estimated_dollars)?;
-        inner.sequence += 1;
-        let reservation = Reservation {
-            reservation_id: stable_hash(json!({
+        // Restored or adopted accounts can have come from ledgers with gaps
+        // in their sequence. Never replace one when minting a new hold.
+        let reservation_id = loop {
+            inner.sequence += 1;
+            let id = stable_hash(json!({
                 "operation_id": operation_id,
                 "invocation_id": invocation_id,
                 "sequence": inner.sequence,
-            })),
+            }));
+            if !inner.entries.contains_key(&id) {
+                break id;
+            }
+        };
+        let reservation = Reservation {
+            reservation_id,
             operation_id: operation_id.to_string(),
             invocation_id: invocation_id.to_string(),
             kind,
@@ -277,7 +297,10 @@ impl BudgetLedger {
             held.gpu,
             estimated.gpu_seconds,
         )?;
-        if let (Some(limit), Some(dollars)) = (self.limits.max_dollars, estimated_dollars) {
+        if let Some(limit) = self.limits.max_dollars {
+            let dollars = estimated_dollars.ok_or_else(|| BudgetError::InvalidEstimate {
+                reason: "dollar-limited invocation has no admitted price".into(),
+            })?;
             check_axis("dollars", Some(limit), held.dollars, dollars)?;
         }
         self.check_counts(inner.entries.len() as u64, held.in_flight)
@@ -310,12 +333,8 @@ impl BudgetLedger {
         receipt: &ExecutionReceipt,
     ) -> Result<(), BudgetError> {
         let mut inner = self.inner.lock().expect("budget ledger lock poisoned");
-        let entry = inner
-            .entries
-            .get_mut(&reservation.reservation_id)
-            .ok_or_else(|| BudgetError::UnknownReservation {
-                reservation_id: reservation.reservation_id.clone(),
-            })?;
+        let entry = reservation_entry(&mut inner, reservation)?;
+        validate_receipt(reservation, receipt)?;
         match entry.state {
             ReservationState::Reconciled => {
                 if entry.receipt_hash.as_deref() == Some(receipt.receipt_hash.as_str()) {
@@ -356,12 +375,7 @@ impl BudgetLedger {
     /// stays on the books until reconciled or explicitly written off.
     pub fn cancel(&self, reservation: &Reservation) -> Result<(), BudgetError> {
         let mut inner = self.inner.lock().expect("budget ledger lock poisoned");
-        let entry = inner
-            .entries
-            .get_mut(&reservation.reservation_id)
-            .ok_or_else(|| BudgetError::UnknownReservation {
-                reservation_id: reservation.reservation_id.clone(),
-            })?;
+        let entry = reservation_entry(&mut inner, reservation)?;
         if entry.state == ReservationState::InFlight {
             entry.state = ReservationState::CancelledUnresolved;
         }
@@ -371,12 +385,7 @@ impl BudgetLedger {
     /// Confirm a cancelled reservation produced no charge.
     pub fn write_off(&self, reservation: &Reservation) -> Result<(), BudgetError> {
         let mut inner = self.inner.lock().expect("budget ledger lock poisoned");
-        let entry = inner
-            .entries
-            .get_mut(&reservation.reservation_id)
-            .ok_or_else(|| BudgetError::UnknownReservation {
-                reservation_id: reservation.reservation_id.clone(),
-            })?;
+        let entry = reservation_entry(&mut inner, reservation)?;
         if entry.state == ReservationState::CancelledUnresolved {
             entry.reservation.estimated = CostEstimate::default();
             entry.reservation.estimated_dollars = entry.reservation.estimated_dollars.map(|_| 0.0);
@@ -384,11 +393,27 @@ impl BudgetLedger {
         Ok(())
     }
 
+    /// A coordinator may release a hold only when it knows the request never
+    /// left its admission boundary. A possibly sent request must use `cancel`.
+    pub(crate) fn release_undispatched(&self, reservation: &Reservation) -> bool {
+        let mut inner = self.inner.lock().expect("budget ledger lock poisoned");
+        let id = &reservation.reservation_id;
+        if inner.entries.get(id).is_some_and(|entry| {
+            entry.state == ReservationState::InFlight && entry.reservation == *reservation
+        }) {
+            inner.entries.remove(id);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn state(&self, reservation: &Reservation) -> Option<ReservationState> {
         let inner = self.inner.lock().expect("budget ledger lock poisoned");
         inner
             .entries
             .get(&reservation.reservation_id)
+            .filter(|entry| same_invocation(entry, reservation))
             .map(|entry| entry.state)
     }
 
@@ -410,10 +435,13 @@ impl BudgetLedger {
                     totals.reserved_prompt_tokens += estimated.prompt_tokens;
                     totals.reserved_completion_tokens += estimated.completion_tokens;
                     totals.reserved_gpu_seconds += estimated.gpu_seconds;
+                    totals.reserved_dollars += entry.reservation.estimated_dollars.unwrap_or(0.0);
                 }
                 ReservationState::CancelledUnresolved => {
                     totals.unresolved_in_flight += 1;
                     totals.cancelled_exposure_prompt_tokens += estimated.prompt_tokens;
+                    totals.cancelled_exposure_completion_tokens += estimated.completion_tokens;
+                    totals.cancelled_exposure_gpu_seconds += estimated.gpu_seconds;
                     totals.cancelled_exposure_dollars +=
                         entry.reservation.estimated_dollars.unwrap_or(0.0);
                 }
@@ -509,6 +537,38 @@ pub struct BudgetSnapshot {
     pub reservations: Vec<ReservationRecord>,
 }
 
+fn reservation_entry<'a>(
+    inner: &'a mut Inner,
+    reservation: &Reservation,
+) -> Result<&'a mut Entry, BudgetError> {
+    inner
+        .entries
+        .get_mut(&reservation.reservation_id)
+        .filter(|entry| same_invocation(entry, reservation))
+        .ok_or_else(|| BudgetError::UnknownReservation {
+            reservation_id: reservation.reservation_id.clone(),
+        })
+}
+
+fn same_invocation(entry: &Entry, reservation: &Reservation) -> bool {
+    // A write-off can clear the estimate without changing the invocation.
+    entry.reservation.operation_id == reservation.operation_id
+        && entry.reservation.invocation_id == reservation.invocation_id
+        && entry.reservation.kind == reservation.kind
+}
+
+pub(crate) fn validate_receipt(
+    reservation: &Reservation,
+    receipt: &ExecutionReceipt,
+) -> Result<(), BudgetError> {
+    if receipt.operation_id != reservation.operation_id || !receipt.verify_hash() {
+        return Err(BudgetError::InvalidEstimate {
+            reason: "receipt must be sealed and name the reserved operation".into(),
+        });
+    }
+    validate_estimate(receipt.cost)
+}
+
 #[derive(Default)]
 struct Held {
     prompt: f64,
@@ -549,6 +609,11 @@ fn check_axis(
     requested: f64,
 ) -> Result<(), BudgetError> {
     if let Some(limit) = limit {
+        if !limit.is_finite() || limit < 0.0 {
+            return Err(BudgetError::InvalidEstimate {
+                reason: format!("{axis} limit must be finite and nonnegative; use no limit to leave it unbounded"),
+            });
+        }
         if held + requested > limit {
             return Err(BudgetError::AllowanceExceeded {
                 axis: axis.to_string(),
@@ -577,4 +642,277 @@ pub(crate) fn validate_estimate(cost: CostEstimate) -> Result<(), BudgetError> {
         });
     }
     Ok(())
+}
+
+/// What the ledger did with a presented batch of recovered accounts.
+///
+/// Adoption is the second way an account enters this ledger. The first is
+/// [`reserve_invocation`](BudgetLedger::reserve_invocation), where the ledger
+/// admits work before dispatch. Adoption takes accounts a durable record already
+/// describes — a checkpoint this ledger restored, or a worker attempt whose
+/// coordinator died between dispatch and settlement — and books them without
+/// renegotiating anything a provider already measured.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct AdoptionReport {
+    /// Accounts newly booked: the ledger held no record under that identity.
+    pub adopted: u64,
+    /// Accounts moved forward. A hold this ledger admitted became unsettled
+    /// exposure or a settlement; its estimate is preserved as admitted.
+    pub advanced: u64,
+    /// Accounts the ledger already carried exactly as presented. No money moved,
+    /// which is what makes repeated recovery idempotent instead of doubled.
+    pub identical: u64,
+    /// Accounts refused, each naming the account and why. A refusal changes
+    /// nothing, so a partially refused batch still converges: presenting it
+    /// again books the sound accounts once and refuses the unsound ones again.
+    pub refusals: Vec<AdoptionRefusal>,
+}
+
+impl AdoptionReport {
+    /// True when every presented account was accepted.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.refusals.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AdoptionRefusal {
+    pub reservation_id: String,
+    pub reason: AdoptionReason,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "code", content = "detail", rename_all = "snake_case")]
+pub enum AdoptionReason {
+    /// The ledger holds a different account under this identity, or the
+    /// presentation would move it backwards. Adoption only advances: held, then
+    /// unsettled, then settled.
+    ConflictingAccount(String),
+    /// The account contradicts itself, or meters a cost the ledger cannot hold.
+    InvalidAccount(String),
+    /// One provider receipt pays one dispatched call. This hash already settles
+    /// the named account, so it cannot also settle this one.
+    ReceiptAlreadySettled { reservation_id: String },
+}
+
+/// How far an account has progressed. A lower rank never undoes a higher one's
+/// money, so accounts can be presented in any order and any number of times.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Rank {
+    Held,
+    Unsettled,
+    Settled,
+}
+
+impl Rank {
+    fn of(state: ReservationState) -> Self {
+        match state {
+            ReservationState::InFlight => Self::Held,
+            ReservationState::CancelledUnresolved => Self::Unsettled,
+            ReservationState::Reconciled => Self::Settled,
+        }
+    }
+}
+
+impl BudgetLedger {
+    /// Book accounts recovered from durable storage outside this ledger.
+    ///
+    /// Limits are deliberately not enforced here. Recorded money is a fact about
+    /// work a provider already saw; refusing to store it because it exceeds a
+    /// ceiling would hide real exposure, the opposite of what this ledger is
+    /// for. The ledger's held totals see adopted accounts on the next
+    /// reservation, so recovery constrains future dispatch instead of erasing
+    /// past spend.
+    /// [`restore`](BudgetLedger::restore) likewise reopens records without
+    /// renegotiating them.
+    ///
+    /// Money moves forward only, and is never repriced:
+    ///
+    /// - an account the ledger does not hold is booked exactly as presented;
+    /// - an account the ledger holds must be presented under exactly the
+    ///   reservation it was admitted with, so recovery can supply state and
+    ///   evidence for a hold but can never rewrite the identity or estimate that
+    ///   hold carries;
+    /// - a presentation identical to the ledger's own is a no-op;
+    /// - a receipt hash already settling another account is refused, so one
+    ///   provider payment is never booked against two dispatched calls.
+    ///
+    /// Clearing an unsettled account stays with
+    /// [`write_off`](BudgetLedger::write_off): adoption is a durable attestation,
+    /// not a host confirmation that nothing was charged. A written-off account
+    /// therefore keeps its cleared estimate, and a later record for it is refused
+    /// and reported rather than resurrecting money the host attested was never
+    /// charged. Adjudicating that conflict is the host's decision.
+    pub fn adopt(&self, records: &[ReservationRecord]) -> AdoptionReport {
+        let mut inner = self.inner.lock().expect("budget ledger lock poisoned");
+        let mut settled: BTreeMap<String, String> = inner
+            .entries
+            .iter()
+            .filter_map(|(id, entry)| {
+                entry
+                    .receipt_hash
+                    .as_ref()
+                    .map(|hash| (hash.clone(), id.clone()))
+            })
+            .collect();
+        let mut report = AdoptionReport::default();
+        let mut newcomers = 0u64;
+        for record in records {
+            let entry = Entry::from(record.clone());
+            let id = entry.reservation.reservation_id.clone();
+            let outcome = validate_record(&entry)
+                .and_then(|()| match inner.entries.get(&id) {
+                    Some(existing) => advance(existing, &entry, &settled, &mut report),
+                    None => match entry
+                        .receipt_hash
+                        .as_ref()
+                        .and_then(|hash| settled.get(hash))
+                    {
+                        Some(holder) => Err(AdoptionReason::ReceiptAlreadySettled {
+                            reservation_id: holder.clone(),
+                        }),
+                        None => {
+                            report.adopted += 1;
+                            newcomers += 1;
+                            Ok(())
+                        }
+                    },
+                })
+                .map(|()| entry);
+            match outcome {
+                Ok(entry) => {
+                    if let Some(hash) = &entry.receipt_hash {
+                        settled.insert(hash.clone(), id.clone());
+                    }
+                    inner.entries.insert(id, entry);
+                }
+                Err(reason) => report.refusals.push(AdoptionRefusal {
+                    reservation_id: id,
+                    reason,
+                }),
+            }
+        }
+        // Keep the same sequence starting point as restore; admission still
+        // checks for collisions because the original sequence may have gaps.
+        inner.sequence += newcomers;
+        report
+    }
+
+    /// Price an observed cost the way [`reconcile`](BudgetLedger::reconcile)
+    /// prices a live one, so a recovered settlement and a dispatched one cannot
+    /// diverge. Not public: dollars belong to the ledger that admitted the work,
+    /// and a host recovering an account must not re-price money it only observed
+    /// somewhere else.
+    pub(crate) fn price_observed(
+        &self,
+        model_id: Option<&str>,
+        observed: &CostEstimate,
+    ) -> Option<f64> {
+        self.price_cost(model_id, observed)
+    }
+}
+
+/// Decide what the ledger does with an account it already holds. An identical
+/// presentation is counted and accepted, which rewrites the same entry and so
+/// moves no money.
+fn advance(
+    existing: &Entry,
+    entry: &Entry,
+    settled: &BTreeMap<String, String>,
+    report: &mut AdoptionReport,
+) -> Result<(), AdoptionReason> {
+    if existing == entry {
+        report.identical += 1;
+        return Ok(());
+    }
+    if Rank::of(entry.state) <= Rank::of(existing.state) {
+        return Err(AdoptionReason::ConflictingAccount(format!(
+            "a {:?} account cannot replace the {:?} one on the books",
+            entry.state, existing.state
+        )));
+    }
+    if entry.reservation != existing.reservation {
+        return Err(AdoptionReason::ConflictingAccount(
+            "recovery supplies state and evidence for an account, never a different identity or estimate"
+                .into(),
+        ));
+    }
+    if let Some(holder) = entry
+        .receipt_hash
+        .as_ref()
+        .and_then(|hash| settled.get(hash))
+    {
+        return Err(AdoptionReason::ReceiptAlreadySettled {
+            reservation_id: holder.clone(),
+        });
+    }
+    report.advanced += 1;
+    Ok(())
+}
+
+/// A recovered account must describe one coherent point on the ledger's own
+/// track: real identities, meters the ledger can hold, and money or evidence
+/// only where the state says they exist. Shape is judged before rank, so an
+/// account that contradicts itself is refused even when it would otherwise
+/// advance.
+fn validate_record(entry: &Entry) -> Result<(), AdoptionReason> {
+    let reservation = &entry.reservation;
+    if reservation.reservation_id.is_empty()
+        || reservation.operation_id.is_empty()
+        || reservation.invocation_id.is_empty()
+    {
+        return Err(AdoptionReason::InvalidAccount(
+            "an account needs a reservation, operation and invocation identity".into(),
+        ));
+    }
+    validate_estimate(reservation.estimated)
+        .and(validate_estimate(entry.observed))
+        .map_err(|error| AdoptionReason::InvalidAccount(error.to_string()))?;
+    if [reservation.estimated_dollars, entry.observed_dollars]
+        .into_iter()
+        .flatten()
+        .any(|dollars| !dollars.is_finite() || dollars < 0.0)
+    {
+        return Err(AdoptionReason::InvalidAccount(
+            "recorded dollars must be finite and nonnegative".into(),
+        ));
+    }
+    match (entry.state, &entry.receipt_hash) {
+        (ReservationState::Reconciled, hash) if hash.as_ref().is_none_or(String::is_empty) => Err(
+            AdoptionReason::InvalidAccount("a settled account names no receipt".into()),
+        ),
+        (ReservationState::InFlight | ReservationState::CancelledUnresolved, Some(_)) => {
+            Err(AdoptionReason::InvalidAccount(
+                "an unsettled account carries settlement evidence".into(),
+            ))
+        }
+        _ => Ok(()),
+    }?;
+    // Only a settlement measures anything. A hold carries its estimate and no
+    // observed money, which is what keeps `totals()` honest about unobserved
+    // work instead of reading an absent measurement as zero spend.
+    if entry.state != ReservationState::Reconciled
+        && (entry.observed != CostEstimate::default()
+            || entry.observed_dollars.is_some()
+            || entry.cpu_observed)
+    {
+        return Err(AdoptionReason::InvalidAccount(
+            "an unsettled account reports money it has not received".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl From<ReservationRecord> for Entry {
+    fn from(record: ReservationRecord) -> Self {
+        Self {
+            reservation: record.reservation,
+            state: record.state,
+            receipt_hash: record.receipt_hash,
+            observed: record.observed,
+            observed_dollars: record.observed_dollars,
+            cpu_observed: record.cpu_observed,
+        }
+    }
 }

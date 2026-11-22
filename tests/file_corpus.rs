@@ -168,6 +168,101 @@ fn filtered_metadata_and_chunked_reads_preserve_exact_revisions() {
 }
 
 #[test]
+fn literal_search_returns_revision_bound_matches_with_only_range_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let corpus = FileCorpus::open(dir.path()).unwrap();
+    let mut body = vec![b'.'; 64 * 1024 - 3];
+    let first = body.len() as u64;
+    let phrase = "café";
+    body.extend_from_slice(format!("{phrase} / {phrase} / {phrase}").as_bytes());
+    let text = corpus
+        .publish_source(
+            source("transcript", Representation::Text, vec![]),
+            body.as_slice(),
+        )
+        .unwrap();
+    let graph = corpus
+        .publish_source(
+            source(
+                "projection",
+                Representation::GraphProjection,
+                vec![text.clone()],
+            ),
+            b"{}".as_slice(),
+        )
+        .unwrap();
+    let snapshot = corpus.publish_snapshot(&[text.clone(), graph]).unwrap();
+    let run = RunId::new("run").unwrap();
+    let access = corpus
+        .grant(
+            run.clone(),
+            ScopeId::new("scope").unwrap(),
+            snapshot,
+            corpus_limits(40, 2),
+        )
+        .unwrap();
+    let handle = access.handle();
+    let bounded = range(&text, first - 1, body.len() as u64);
+    let result = corpus
+        .find_literal(
+            &access,
+            &run,
+            handle,
+            std::slice::from_ref(&bounded),
+            phrase,
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(result.ranges, [bounded]);
+    assert!(result.truncated);
+    let second = first + phrase.len() as u64 + 3;
+    assert_eq!(
+        result.matches,
+        [
+            range(&text, first, first + phrase.len() as u64),
+            range(&text, second, second + phrase.len() as u64),
+        ]
+    );
+    assert_eq!(
+        corpus
+            .read(&access, &run, handle, &result.matches[0])
+            .unwrap()
+            .bytes,
+        phrase.as_bytes()
+    );
+
+    let outside = range(&text, 0, 10);
+    let negative = corpus
+        .find_literal(
+            &access,
+            &run,
+            handle,
+            std::slice::from_ref(&outside),
+            phrase,
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+    assert_eq!(negative.ranges, std::slice::from_ref(&outside));
+    assert!(negative.matches.is_empty());
+    assert!(!negative.truncated);
+    assert_eq!(
+        corpus.find_literal(
+            &access,
+            &RunId::new("other-run").unwrap(),
+            handle,
+            &[outside],
+            phrase,
+            NonZeroUsize::MIN
+        ),
+        Err(CorpusError::ScopeDenied)
+    );
+    assert!(matches!(
+        corpus.find_literal(&access, &run, handle, &[text], phrase, NonZeroUsize::MIN),
+        Err(CorpusError::LimitExceeded { .. })
+    ));
+}
+
+#[test]
 fn grant_binds_scope_run_expiry_and_snapshot() {
     let temp = tempfile::tempdir().unwrap();
     let corpus = FileCorpus::open(temp.path()).unwrap();

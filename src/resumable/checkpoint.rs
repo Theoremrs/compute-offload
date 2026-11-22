@@ -7,12 +7,14 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tempfile::{Builder, NamedTempFile};
 
 use crate::executors::{ExecutionRun, ExecutorRegistry};
-use crate::storage::{create_private_directory, sync_directory};
+use crate::storage::{create_private_directory, sync_directory, FileLock};
 use crate::OperationPlanner;
 
+use super::adaptive::{append_fragment, AppendCheckpointError};
 use super::{
     continue_execution, decode_state, prepare_resume, ExecutionOutcome, PendingSynthesis,
     ResumeError, SynthesisResult,
@@ -183,6 +185,47 @@ impl FileCheckpointStore {
         }
     }
 
+    /// Append one bounded fragment of pure operations to a current durable
+    /// synthesis checkpoint (CO-RUN-03). The host authorizes the extension and
+    /// supplies the live services it already granted to the run; a client that
+    /// only holds a handle cannot widen the run's work list.
+    ///
+    /// Nothing is dispatched and no budget is reserved. The outstanding
+    /// frontier, its replies, the recorded receipts and the run's budget and
+    /// scope are carried into the next revision unchanged, so the appended
+    /// unstarted work runs only after the correlated replies arrive via
+    /// [`Self::resume`]. A stale or duplicate revision, a finished run and an
+    /// interrupted dispatch are all refused before the fragment is examined.
+    ///
+    /// The wrapper keeps the store's own refusals (`InvalidHandle`, `Stale`,
+    /// `ScopeMismatch`, `Busy`, `Interrupted`, record and storage) exactly as
+    /// they are reported elsewhere, separate from the fragment diagnostic.
+    pub fn append(
+        &self,
+        scope: &str,
+        handle: &str,
+        fragment: &Value,
+        registry: &ExecutorRegistry,
+        planner: &OperationPlanner,
+    ) -> Result<PendingSynthesis, AppendCheckpointError> {
+        let token = Token::parse(handle)?;
+        let directory = self.run_directory(token.run);
+        let _lock = directory.lock()?;
+        let mut record = directory.read(scope)?;
+        let pending = record.pending(token.revision)?.clone();
+        let request_state = append_fragment(&pending.request_state, fragment, registry, planner)?;
+        record.revision += 1;
+        record.status = CheckpointStatus::Pending(Box::new(PendingSynthesis {
+            requests: pending.requests,
+            request_state,
+        }));
+        directory.write(&record)?;
+        match record.into_status(token.run) {
+            CheckpointStatus::Pending(pending) => Ok(*pending),
+            _ => unreachable!("the appended record is pending"),
+        }
+    }
+
     fn run_directory(&self, run: &str) -> RunDirectory {
         RunDirectory {
             path: self.root.join(run),
@@ -242,15 +285,15 @@ struct RunDirectory {
 }
 
 impl RunDirectory {
-    fn lock(&self) -> Result<File, CheckpointError> {
+    fn lock(&self) -> Result<FileLock, CheckpointError> {
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(self.path.join("lock"))
             .map_err(not_found)?;
-        match lock.try_lock() {
-            Ok(()) => Ok(lock),
+        match FileLock::try_exclusive(lock) {
+            Ok(lock) => Ok(lock),
             Err(TryLockError::WouldBlock) => Err(CheckpointError::Busy),
             Err(TryLockError::Error(error)) => Err(error.into()),
         }

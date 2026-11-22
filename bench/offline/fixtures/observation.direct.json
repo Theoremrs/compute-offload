@@ -1,0 +1,15 @@
+{
+  "profile_id": "co-t17-synthetic-fixture-1",
+  "route_id": "direct",
+  "model_ids": ["synth-completion-a"],
+  "corpus_ids": ["synth-corpus-a@r1"],
+  "notes": "Fixture replay, not a live run. A strong route: full candidate recall where candidates were needed, one citation short on ins-0002, one gold candidate missed on ins-0005, and a declared unsupported outcome on ins-0006.",
+  "instances": [
+    {"instance_id": "ins-0001", "status": "observed", "candidates": ["cand-alpha", "cand-beta"], "answers": [{"answer_id": "ans-fit", "citations": ["src-report@r3"]}]},
+    {"instance_id": "ins-0002", "status": "observed", "candidates": ["cand-gamma"], "answers": [{"answer_id": "ans-pair", "citations": ["src-letter@r1"]}]},
+    {"instance_id": "ins-0003", "status": "observed", "candidates": ["cand-delta"], "answers": []},
+    {"instance_id": "ins-0004", "status": "observed", "candidates": [], "answers": [{"answer_id": "ans-date", "citations": ["src-export@r9"]}]},
+    {"instance_id": "ins-0005", "status": "observed", "candidates": ["cand-epsilon", "cand-zeta"], "answers": []},
+    {"instance_id": "ins-0006", "status": "unavailable", "reason": "declined before expenditure: predicate outside the declared feature profile"}
+  ]
+}

@@ -1,0 +1,133 @@
+{
+  "architecture_version": "2.0",
+  "requirements": {
+    "CO-CTX-01": {
+      "title": "Resolved context inputs",
+      "requirement_version": "1.0",
+      "text": "Context construction MUST consume the resolved typed envelope. Acceptance: mixed parents survive a persisted resume.",
+      "owner": "core maintainer",
+      "work_package": "W1",
+      "dependencies": [],
+      "status": "implemented",
+      "implementation": ["src/context.rs"],
+      "acceptance_tests": ["tests/w1_execution.rs::t02_mixed_parents_survive_injection_truncation_and_persisted_resume"],
+      "evidence": [
+        { "class": "filesystem_restart_integration", "path": "docs/plans/w1-execution/RECORD.md" }
+      ],
+      "remaining": "",
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": ["T02"]
+    },
+    "CO-DATA-01": {
+      "title": "Bounded corpus access",
+      "requirement_version": "1.0",
+      "text": "Corpus adapters MUST read a declared row window. Acceptance: an over-large source is never packed whole.",
+      "owner": "corpus adapter maintainers",
+      "work_package": "W2",
+      "dependencies": ["CO-CTX-01"],
+      "status": "implemented",
+      "implementation": ["src/corpus.rs", "src/corpus/files.rs"],
+      "acceptance_tests": [
+        "tests/file_corpus.rs::reads_a_declared_window",
+        "tests/durable_runtime.rs::a_partial_window_resumes_without_repayment"
+      ],
+      "evidence": [
+        { "class": "local_runtime_tests", "path": "docs/plans/w1-execution/RECORD.md" },
+        { "class": "filesystem_restart_integration", "path": "docs/plans/offload-v2-runtime/RECORD.md" }
+      ],
+      "remaining": "",
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": ["T04"]
+    },
+    "CO-PLAN-01": {
+      "title": "Quality-gated plan selection",
+      "requirement_version": "1.0",
+      "text": "A plan MUST refuse a route that cannot meet the declared quality floor. Acceptance: no qualifying candidate produces a typed block.",
+      "owner": "planner maintainer",
+      "work_package": "W1",
+      "dependencies": [],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "The quality floor is declared but not enforced before dispatch.",
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": ["T05"]
+    },
+    "CO-VAL-04": {
+      "title": "Operational conformance",
+      "requirement_version": "2.0",
+      "text": "Release qualification MUST cover supported feature combinations and target platforms. Acceptance: absent backends, worker crashes and malformed results produce declared outcomes.",
+      "owner": "core maintainer",
+      "work_package": "W2",
+      "dependencies": [],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "No feature-combination matrix or platform list exists yet.",
+      "next_gate": "W6 acceptance in docs/architecture.md",
+      "revision": {
+        "previous_version": "1.0",
+        "previous_text": "Release qualification MUST cover the supported feature combinations. Acceptance: every combination is exercised.",
+        "reason": "Name the failure semantics and the platform dimension the acceptance actually covers."
+      },
+      "acceptance_cases": ["T04"]
+    }
+  },
+  "acceptance_cases": {
+    "T02": {
+      "title": "Mixed bindings",
+      "required_evidence": "Exact and neural parents, nested values and persisted resume.",
+      "principal_requirements": ["CO-CTX-01"]
+    },
+    "T04": {
+      "title": "Cache correctness",
+      "required_evidence": "Changed source, scope and model produce no stale hit.",
+      "principal_requirements": ["CO-DATA-01", "CO-VAL-04"]
+    },
+    "T05": {
+      "title": "Quality enforcement",
+      "required_evidence": "No qualifying candidate; explicit degraded policy.",
+      "principal_requirements": ["CO-PLAN-01"]
+    }
+  },
+  "work_packages": {
+    "W1": {
+      "title": "Contracts and correctness",
+      "dependencies": [],
+      "exit_gate": "Establish canonical schemas and close the evidence-label blockers."
+    },
+    "W2": {
+      "title": "Corpus and durable runtime",
+      "dependencies": ["W1"],
+      "exit_gate": "Prove bounded source access and persistence across restart."
+    }
+  },
+  "capability_catalog": {
+    "relational_queries": {
+      "title": "Relational queries over corpus relations",
+      "implementation_options": "DataFusion at a pinned version",
+      "disposition": "selected",
+      "boundary": "Selected for one qualified fragment; no other relational backend is implied.",
+      "owner": "adapter maintainer",
+      "work_package": "W2",
+      "acceptance_cases": ["T04"],
+      "next_gate": "Qualify the fragment against a real corpus before advertising it.",
+      "evidence": [
+        { "class": "fixture_contract", "path": "docs/plans/offload-v2-runtime/RECORD.md#relational-fragment" }
+      ]
+    }
+  },
+  "retained_extensions": {
+    "EXT-01": {
+      "disposition": "retained",
+      "boundary": "is Abacus selection across LOTUS physical implementations.",
+      "owners": ["semantic adapter maintainers"],
+      "work_packages": ["W2"],
+      "acceptance_cases": ["T04"],
+      "next_gate": "Compare independent worker routes once both pass their own gates.",
+      "evidence": []
+    }
+  }
+}

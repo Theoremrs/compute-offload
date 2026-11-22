@@ -6,8 +6,33 @@
 //! handle so a host can reopen it. Construction never re-reads unresolved
 //! binding objects; it pairs the declared input with the resolved input and
 //! the producer receipts.
+//!
+//! Two packing paths exist, and they differ in what they claim:
+//!
+//! - [`ContextPacket::pack`] is the legacy path. It budgets the raw
+//!   materialized fact lines at a chars/4 heuristic, which excludes the
+//!   instruction, evidence labels, omission summary and residual instruction
+//!   that `render` emits, so it undercounts the prompt actually sent. Such a
+//!   packet reports [`PackBasis::Heuristic`] and `verified == false`; its
+//!   token figure is an estimate and is never a limit check.
+//! - [`StrictPacket::pack`] accounts for the full rendered request against an
+//!   exact target-tokenizer measurement or an explicit conservative bound,
+//!   including the host's stable prefix, tool overhead and reserved output. A
+//!   limit it can neither measure nor bound leaves fit [`Fit::Unverified`] and
+//!   never reports success; a bound whose condition nobody attested stays
+//!   unverified too, which is the correct basis for a tokenizer owned by someone
+//!   else. Mandatory material that cannot fit yields [`Fit::NeedsMoreBudget`]
+//!   with the shortfall; no fact is dropped silently, and support/qualification
+//!   groups ship whole or not at all. [`Material::evidence`] takes the caller's
+//!   typed support/qualification/disconfirmation declarations, resolves them
+//!   against the context being packed, and folds them into those groups
+//!   transitively, so budget pressure cannot select a claim stripped of the
+//!   evidence declared for it — including evidence that contradicts it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -157,9 +182,10 @@ pub fn evidence_of(receipt: &ExecutionReceipt) -> EvidenceClass {
     }
     match receipt.kind {
         OperationKind::VerificationCheck => EvidenceClass::StructuralValidation,
-        OperationKind::ConstraintCheck | OperationKind::ConstraintOptimize => {
-            EvidenceClass::SolverResult
-        }
+        OperationKind::ConstraintCheck
+        | OperationKind::ConstraintOptimize
+        | OperationKind::EqualityRewrite
+        | OperationKind::UnarySynthesis => EvidenceClass::SolverResult,
         OperationKind::NeuralSynthesis => EvidenceClass::ModelHypothesis,
         _ => EvidenceClass::ExactComputation,
     }
@@ -184,15 +210,44 @@ pub struct ContextPacket {
     pub instruction: Option<String>,
     pub facts: Vec<ContextFact>,
     pub omissions: Vec<Omission>,
+    /// Legacy heuristic charge: chars/4 of each materialized fact line plus one
+    /// token per line join. It excludes the instruction, evidence labels, the
+    /// omission summary and the residual instruction that `render` emits, so it
+    /// undercounts the prompt that is actually sent.
     pub injected_tokens: u64,
     pub total_available: usize,
     pub truncated: bool,
+    /// True when the accounting on this packet satisfies the limit it was
+    /// packed against: an attested basis whose request fits. The heuristic legacy
+    /// path is never verified, and neither is a strict pack whose limit went
+    /// unmet or whose bound went unattested. [`Self::fit_basis`] says how the
+    /// figures were obtained.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub verified: bool,
+    /// How this packet's token figures were obtained. The legacy heuristic path
+    /// is [`PackBasis::Heuristic`]; a strict pack records the exact tokenizer or
+    /// the bound it carried, whatever the limit verdict turned out to be.
+    #[serde(default, skip_serializing_if = "PackBasis::is_heuristic")]
+    pub fit_basis: PackBasis,
+    /// Tokens of `render()` under [`Self::fit_basis`]. Zero unless a strict path
+    /// produced this packet, because the legacy path never measures the render.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub render_tokens: u64,
+    /// The host framing a strict path charged against; default for legacy
+    /// packets, which charge no framing.
+    #[serde(default, skip_serializing_if = "PromptEnvelope::is_empty")]
+    pub envelope: PromptEnvelope,
 }
 
 impl ContextPacket {
-    /// Pack facts under a token budget. Facts keep their declared order so a
-    /// mandatory first fact is never dropped in favor of a later one; every
-    /// dropped fact becomes an omission with its producer handle.
+    /// Pack facts heuristically under a token budget over raw fact lines.
+    ///
+    /// Facts keep their declared order so a mandatory first fact is never
+    /// dropped in favor of a later one; every dropped fact becomes an omission
+    /// with its producer handle. The budget is not applied to the rendered
+    /// prompt, so the result is explicitly unverified
+    /// ([`PackBasis::Heuristic`], `verified == false`). Use [`StrictPacket::pack`]
+    /// where the limit has to hold.
     #[must_use]
     pub fn pack(context: &ResolvedContext, token_budget: u64) -> Self {
         let mut packet = Self {
@@ -215,27 +270,17 @@ impl ContextPacket {
         packet
     }
 
-    /// The prompt text. Each fact line names its evidence class and, for
-    /// non-exact evidence, its recorded quality and coverage.
+    /// The prompt text: instruction, annotated fact lines, omission summary and
+    /// residual instruction. This is exactly the string [`StrictPacket`] measures.
     #[must_use]
     pub fn render(&self) -> String {
-        let mut lines: Vec<String> = self.facts.iter().map(rendered_line).collect();
-        if self.truncated {
-            lines.push(format!(
-                "({} of {} facts shown; {} omitted, reopenable by handle)",
-                self.facts.len(),
-                self.total_available,
-                self.omissions.len()
-            ));
-        }
-        let facts = lines.join("\n");
-        let instruction = self.instruction.as_deref().unwrap_or("");
-        let residual = residual_instruction(&self.facts, &self.omissions);
-        if instruction.is_empty() {
-            format!("Facts:\n{facts}\n\n{residual}")
-        } else {
-            format!("{instruction}\n\nFacts:\n{facts}\n\n{residual}")
-        }
+        render_prompt(
+            self.instruction.as_deref(),
+            &self.facts,
+            &self.omissions,
+            self.total_available,
+            self.truncated,
+        )
     }
 
     /// The v0 string block for hosts that only consume `FactBlock`.
@@ -247,6 +292,33 @@ impl ContextPacket {
             truncated: self.truncated,
             total_available: self.total_available,
         }
+    }
+}
+
+/// The dispatchable prompt for a chosen fact set and its omissions.
+fn render_prompt(
+    instruction: Option<&str>,
+    facts: &[ContextFact],
+    omissions: &[Omission],
+    total_available: usize,
+    truncated: bool,
+) -> String {
+    let mut lines: Vec<String> = facts.iter().map(rendered_line).collect();
+    if truncated {
+        lines.push(format!(
+            "({} of {} facts shown; {} omitted, reopenable by handle)",
+            facts.len(),
+            total_available,
+            omissions.len()
+        ));
+    }
+    let body = lines.join("\n");
+    let instruction = instruction.unwrap_or("");
+    let residual = residual_instruction(facts, omissions);
+    if instruction.is_empty() {
+        format!("Facts:\n{body}\n\n{residual}")
+    } else {
+        format!("{instruction}\n\nFacts:\n{body}\n\n{residual}")
     }
 }
 
@@ -349,4 +421,1122 @@ fn pair_lines(output: &Value) -> Option<Vec<String>> {
             })
             .collect()
     })
+}
+
+/// The strict accounting fields are additive on purpose: a legacy packet holds
+/// every one of them at its default, so it serializes exactly as before.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// How a packet's token figures were obtained.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "basis")]
+pub enum PackBasis {
+    /// Counted with the named target tokenizer over the exact dispatched text.
+    Exact { tokenizer: String },
+    /// Counted by a declared rule with a positive multiplier, so the real count
+    /// cannot exceed it. The rule is only a limit check when the caller has
+    /// attested its condition for the target tokenizer; see [`Limits`].
+    Conservative { bytes_per_token: NonZeroU32 },
+    /// Estimated with the chars/4 heuristic over raw fact lines. This is the
+    /// legacy basis: it never verifies a limit and never satisfies a strict one.
+    #[default]
+    Heuristic,
+}
+
+impl PackBasis {
+    /// The legacy basis is a packet's default, so it is the one encoding a v0
+    /// packet never carries: a heuristic packet serializes exactly as before.
+    fn is_heuristic(&self) -> bool {
+        matches!(self, Self::Heuristic)
+    }
+}
+
+/// A rule whose [`ConservativeBound::tokens`] is never below the real token
+/// count of a text, so a limit checked against it holds only if the rule's
+/// condition actually holds for the target tokenizer.
+///
+/// The condition is the caller's to attest: the tokenizer emits at most
+/// `bytes_per_token` tokens per *original* byte (no byte expanding into many
+/// tokens, no tokenizer that counts sub-byte pieces), and every normalization,
+/// chat-template marker and framing token the provider bills lands inside the
+/// counted bytes plus the [`PromptEnvelope`] charge. A BPE-style tokenizer that
+/// emits one token for several bytes satisfies the first half; a tokenizer or
+/// template that inserts tokens outside the counted text does not satisfy the
+/// second, and no bound can be inferred for it. A zero multiplier would
+/// undercount every text, so the type cannot represent one.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ConservativeBound {
+    bytes_per_token: NonZeroU32,
+}
+
+impl ConservativeBound {
+    /// One token per UTF-8 byte, plus one for a split boundary: the coarsest
+    /// rule that cannot undercount the text it is given, since a tokenizer
+    /// never spends more than one token per byte of *its own* output. It says
+    /// nothing about tokens a provider bills outside that text — see the type's
+    /// condition — so pairing it with a tokenizer still needs the caller's
+    /// attestation. Reserve accordingly; it over-charges rather than under-
+    /// charges.
+    pub const fn one_token_per_byte() -> Self {
+        Self {
+            bytes_per_token: NonZeroU32::MIN,
+        }
+    }
+
+    pub const fn bytes_per_token(&self) -> NonZeroU32 {
+        self.bytes_per_token
+    }
+
+    #[must_use]
+    pub fn tokens(&self, text: &str) -> u64 {
+        u64::from(self.bytes_per_token.get())
+            .saturating_mul(text.len() as u64)
+            .saturating_add(1)
+    }
+}
+
+/// Upper bound on `text`'s token count when no target tokenizer is available:
+/// one token per UTF-8 byte plus one, which no tokenizer can spend fewer than.
+/// Prefer a [`Limits::exact`] measurement. It only bounds the text it is handed;
+/// whether that covers what a provider *bills* is the condition a caller has to
+/// attest, so use [`Limits::unattested_bound`] unless you own the tokenizer.
+#[must_use]
+pub fn byte_bound(text: &str) -> u64 {
+    ConservativeBound::one_token_per_byte().tokens(text)
+}
+
+/// A host's token counter for the model the request will actually reach. The
+/// host owns tokenizer choice, version and chat-template semantics; Compute
+/// Offload only applies it to the rendered request.
+pub type TokenCounter = Arc<dyn Fn(&str) -> u64 + Send + Sync>;
+
+/// The limit basis for strict packing: what the packed request is checked
+/// against, how it is counted, and who asserted that the counting is sound.
+#[derive(Clone)]
+pub enum Limits {
+    /// `limit` is checked against exact counts from `counter` over the rendered
+    /// request, attributed to `tokenizer`. The counter is the host's own
+    /// tokenizer, so its scope needs no separate attestation.
+    Exact {
+        limit: u64,
+        tokenizer: String,
+        counter: TokenCounter,
+    },
+    /// `limit` is checked against `bound`, which never undercounts *provided the
+    /// bound's condition holds for the target tokenizer*. Constructing this is
+    /// the caller's attestation of that condition; a wire caller cannot attest
+    /// through this variant, and must use [`Limits::unattested_bound`].
+    Conservative {
+        limit: u64,
+        bound: ConservativeBound,
+    },
+    /// The request is counted by `bound` for information, but nobody has attested
+    /// that the bound's condition holds for the tokenizer behind `limit`, so the
+    /// limit stays unverified and is never reported as satisfied.
+    Unattested {
+        limit: u64,
+        bound: ConservativeBound,
+    },
+    /// No measurement and no bound is available, so fit stays unverified and
+    /// cannot satisfy a strict limit.
+    Unverified,
+}
+
+impl Limits {
+    /// An exact target-tokenizer limit. `counter` must count the same tokenizer
+    /// the dispatched request will be billed against.
+    pub fn exact(limit: u64, tokenizer: impl Into<String>, counter: TokenCounter) -> Self {
+        Self::Exact {
+            limit,
+            tokenizer: tokenizer.into(),
+            counter,
+        }
+    }
+
+    /// A strict limit carried by the one-token-per-byte bound, attesting that
+    /// the bound's condition holds for the target tokenizer: at most one token
+    /// per original byte, with all normalization, markers and framing tokens
+    /// inside the counted bytes and the envelope charge. Only a caller that owns
+    /// the tokenizer choice can assert this.
+    pub fn conservative(limit: u64) -> Self {
+        Self::conservative_with(limit, ConservativeBound::one_token_per_byte())
+    }
+
+    /// As [`Self::conservative`], with a declared bound. Choosing the bound *is*
+    /// the attestation, so it is recorded on the packet and never inferred by a
+    /// downstream reader for another provider.
+    pub const fn conservative_with(limit: u64, bound: ConservativeBound) -> Self {
+        Self::Conservative { limit, bound }
+    }
+
+    /// A limit counted by the bound but *without* attestation that the bound's
+    /// condition holds. The accounting is still reported — bound figure, envelope
+    /// and the requested `limit` — but fit is [`Fit::Unverified`] with
+    /// [`UnverifiedReason::UnattestedBound`], so nothing claims the limit.
+    /// This is the correct basis for a request whose tokenizer is someone else's.
+    pub fn unattested_bound(limit: u64) -> Self {
+        Self::unattested_bound_with(limit, ConservativeBound::one_token_per_byte())
+    }
+
+    /// [`Self::unattested_bound`] with a declared bound.
+    pub const fn unattested_bound_with(limit: u64, bound: ConservativeBound) -> Self {
+        Self::Unattested { limit, bound }
+    }
+
+    /// No counting available: packing still discloses omissions, but fit is
+    /// reported as unverified and never as satisfied.
+    pub const fn unverified() -> Self {
+        Self::Unverified
+    }
+
+    fn basis(&self) -> PackBasis {
+        match self {
+            Self::Exact { tokenizer, .. } => PackBasis::Exact {
+                tokenizer: tokenizer.clone(),
+            },
+            Self::Conservative { bound, .. } | Self::Unattested { bound, .. } => {
+                PackBasis::Conservative {
+                    bytes_per_token: bound.bytes_per_token(),
+                }
+            }
+            Self::Unverified => PackBasis::Heuristic,
+        }
+    }
+
+    /// The limit this basis can actually verify. An unattested bound verifies
+    /// nothing, so no verdict is drawn against it and no material is trimmed to
+    /// chase it.
+    fn verifiable_limit(&self) -> Option<u64> {
+        match self {
+            Self::Exact { limit, .. } | Self::Conservative { limit, .. } => Some(*limit),
+            Self::Unattested { .. } | Self::Unverified => None,
+        }
+    }
+
+    fn count(&self, text: &str) -> u64 {
+        match self {
+            Self::Exact { counter, .. } => counter(text),
+            Self::Conservative { bound, .. } | Self::Unattested { bound, .. } => bound.tokens(text),
+            // Basis-consistent estimate of the render. Reported for pricing,
+            // never treated as a limit check.
+            Self::Unverified => crate::estimate_fact_tokens(text),
+        }
+    }
+
+    /// The verdict for a request whose whole rendered size is `total`, summed
+    /// wider than `u64` so an overflowing envelope cannot read as fitting.
+    fn verdict(&self, total: u128) -> Fit {
+        match self {
+            Self::Exact { limit, .. } | Self::Conservative { limit, .. } => {
+                if total <= u128::from(*limit) {
+                    Fit::Verified { limit: *limit }
+                } else {
+                    Fit::NeedsMoreBudget {
+                        limit: *limit,
+                        shortfall: saturating_sub_u64(total, *limit),
+                    }
+                }
+            }
+            Self::Unattested { limit, bound } => Fit::Unverified {
+                limit: Some(*limit),
+                reason: UnverifiedReason::UnattestedBound {
+                    bytes_per_token: bound.bytes_per_token(),
+                },
+            },
+            Self::Unverified => Fit::Unverified {
+                limit: None,
+                reason: UnverifiedReason::NoBasis,
+            },
+        }
+    }
+}
+
+/// The shortfall of a request that exceeds its limit, saturating at
+/// `u64::MAX`: the true shortfall is *at least* the reported figure.
+fn saturating_sub_u64(total: u128, limit: u64) -> u64 {
+    u64::try_from(total - u128::from(limit)).unwrap_or(u64::MAX)
+}
+
+impl fmt::Debug for Limits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exact {
+                limit, tokenizer, ..
+            } => f
+                .debug_struct("Exact")
+                .field("limit", limit)
+                .field("tokenizer", tokenizer)
+                .finish_non_exhaustive(),
+            Self::Conservative { limit, bound } => f
+                .debug_struct("Conservative")
+                .field("limit", limit)
+                .field("bound", bound)
+                .finish(),
+            Self::Unattested { limit, bound } => f
+                .debug_struct("Unattested")
+                .field("limit", limit)
+                .field("bound", bound)
+                .finish(),
+            Self::Unverified => f.write_str("Unverified"),
+        }
+    }
+}
+
+/// The host-side space a rendered request must share: the stable prompt prefix
+/// that stays in every request, per-request tool and schema overhead, and the
+/// output space the host reserves. All three are charged against the limit.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PromptEnvelope {
+    pub stable_prefix_tokens: u64,
+    pub tool_overhead_tokens: u64,
+    pub reserved_output_tokens: u64,
+}
+
+impl PromptEnvelope {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Everything except the rendered content: stable prefix, tool overhead and
+    /// reserved output. `None` when it exceeds what a `u64` can express.
+    pub fn framing(&self) -> Option<u64> {
+        self.overhead()?.checked_add(self.reserved_output_tokens)
+    }
+
+    /// Space already spoken for before any fact is rendered, or `None` when it
+    /// exceeds what a `u64` can express.
+    pub fn overhead(&self) -> Option<u64> {
+        self.stable_prefix_tokens
+            .checked_add(self.tool_overhead_tokens)
+    }
+
+    /// What the whole request costs against a limit: header, reserved output and
+    /// rendered content. `None` means the total exceeds `u64::MAX`, which is
+    /// larger than every expressible limit — never a saturated stand-in for one.
+    fn charge(&self, content: u64) -> Option<u64> {
+        u64::try_from(self.total(content)).ok()
+    }
+
+    /// The same sum where it cannot overflow. Every verdict is drawn on this, so
+    /// a saturated envelope cannot read as fitting under any limit.
+    fn total(&self, content: u64) -> u128 {
+        u128::from(self.stable_prefix_tokens)
+            + u128::from(self.tool_overhead_tokens)
+            + u128::from(self.reserved_output_tokens)
+            + u128::from(content)
+    }
+}
+
+/// Why a strict pack could not be attempted.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "error")]
+pub enum PackError {
+    /// A material index is outside the resolved context.
+    IndexOutOfRange { index: usize, len: usize },
+    /// An index is repeated within one declaration, or a relation points at
+    /// itself. Separate declarations sharing a fact are not a conflict: they
+    /// compose into one group.
+    DuplicateIndex { index: usize },
+    /// A declared label is carried by no resolved fact, so the relation it was
+    /// meant to protect cannot be enforced.
+    DanglingReference { label: String },
+    /// A declared label is carried by more than one resolved fact, so the
+    /// relation has no single target to enforce.
+    AmbiguousReference { label: String, matches: usize },
+}
+
+impl fmt::Display for PackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IndexOutOfRange { index, len } => {
+                write!(f, "material index {index} is outside {len} resolved facts")
+            }
+            Self::DuplicateIndex { index } => {
+                write!(f, "material index {index} is declared more than once")
+            }
+            Self::DanglingReference { label } => {
+                write!(f, "declared label '{label}' matches no resolved fact")
+            }
+            Self::AmbiguousReference { label, matches } => write!(
+                f,
+                "declared label '{label}' matches {matches} resolved facts, so it names no single fact"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PackError {}
+
+/// Which kind of relation a caller declares between a claim and its evidence.
+///
+/// Compute Offload never infers these. They are the caller's own statement
+/// about which resolved facts belong with which claim, and packing enforces
+/// exactly the declared set: every relation is carried through the same
+/// evidence roles. A role adds no weight of its own — support, qualification
+/// and disconfirmation are all kept atomically with their claim — and claims
+/// nothing about textual entailment, graph edges or truth.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceRole {
+    /// Backs the claim.
+    Support,
+    /// Bounds the claim's scope or coverage.
+    Qualification,
+    /// Disconfirms the claim, and so must not be dropped while the claim stands.
+    Disconfirmation,
+}
+
+/// A reference to one fact in the resolved context a pack is given.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactRef {
+    /// Position in `ResolvedContext::facts`, checked against its length before
+    /// anything is packed.
+    Index(usize),
+    /// A fact label, which must be carried by exactly one resolved fact. Labels
+    /// that repeat are refused as ambiguous rather than resolved to the first.
+    Label(String),
+}
+
+/// One declared relation: `evidence` belongs with `claim`, whatever the role.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EvidenceLink {
+    claim: FactRef,
+    evidence: FactRef,
+    role: EvidenceRole,
+}
+
+impl EvidenceLink {
+    #[must_use]
+    pub fn new(claim: FactRef, evidence: FactRef, role: EvidenceRole) -> Self {
+        Self {
+            claim,
+            evidence,
+            role,
+        }
+    }
+}
+
+/// Which facts a strict pack must protect, and which must travel together.
+/// Indices refer to `ResolvedContext::facts` order.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Material {
+    mandatory: BTreeSet<usize>,
+    groups: Vec<Vec<usize>>,
+    evidence: Vec<EvidenceLink>,
+}
+
+impl Material {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Facts that must reach the model together with everything they depend on.
+    /// If they cannot fit, the outcome is [`Fit::NeedsMoreBudget`], not omission.
+    #[must_use]
+    pub fn mandatory(mut self, indices: impl IntoIterator<Item = usize>) -> Self {
+        self.mandatory.extend(indices);
+        self
+    }
+
+    /// Treat these facts atomically: the group is included whole or omitted
+    /// whole, so budget pressure cannot strand a claim of its support or
+    /// qualification. Ungrouped facts form groups of one.
+    #[must_use]
+    pub fn bundle(mut self, indices: impl IntoIterator<Item = usize>) -> Self {
+        self.groups.push(indices.into_iter().collect());
+        self
+    }
+
+    /// Declare which evidence belongs with which claim. Each declaration is
+    /// resolved against the context being packed, and every fact it joins
+    /// travels atomically with the others it joins, transitively: a claim's
+    /// support's qualification is one unit with the claim. A mandatory claim
+    /// therefore makes its declared evidence mandatory. Declarations that do not
+    /// resolve to exactly one resolved fact are refused, so a claim never
+    /// silently loses the evidence its caller said it needed.
+    #[must_use]
+    pub fn evidence(mut self, links: impl IntoIterator<Item = EvidenceLink>) -> Self {
+        self.evidence.extend(links);
+        self
+    }
+
+    /// Every declaration as an undirected edge between resolved fact indices.
+    /// Bundles contribute a chain and evidence links contribute one pair each;
+    /// both feed the same equivalence relation, so overlapping declarations
+    /// merge rather than conflict.
+    fn edges(&self, context: &ResolvedContext) -> Result<Vec<Edge>, PackError> {
+        let len = context.facts.len();
+        let mut edges = Vec::new();
+        for declared in &self.groups {
+            edges.extend(chain(declared, len)?);
+        }
+        for index in &self.mandatory {
+            if *index >= len {
+                return Err(PackError::IndexOutOfRange { index: *index, len });
+            }
+        }
+        for link in &self.evidence {
+            let claim = resolve(&link.claim, context)?;
+            let evidence = resolve(&link.evidence, context)?;
+            if claim == evidence {
+                return Err(PackError::DuplicateIndex { index: claim });
+            }
+            edges.push(Edge {
+                claim,
+                evidence,
+                role: Some(link.role),
+            });
+        }
+        Ok(edges)
+    }
+
+    fn plan(&self, context: &ResolvedContext) -> Result<Plan, PackError> {
+        let len = context.facts.len();
+        let edges = self.edges(context)?;
+        let mut groups = components(len, &edges);
+        let slot = owner_of(&groups, len);
+        for edge in &edges {
+            if let Some(role) = edge.role {
+                groups[slot[edge.claim]].roles.insert(role);
+            }
+        }
+        for group in &mut groups {
+            group.mandatory = group
+                .members
+                .iter()
+                .any(|index| self.mandatory.contains(index));
+        }
+        // Mandatory groups are decided first; ties keep declared order.
+        groups.sort_by_key(|group| (!group.mandatory, group.first()));
+        Ok(Plan {
+            owner: owner_of(&groups, len),
+            groups,
+        })
+    }
+}
+
+/// One declaration's contribution to the grouping relation: a pair of fact
+/// indices, and the evidence role when it was an evidence link.
+struct Edge {
+    claim: usize,
+    evidence: usize,
+    role: Option<EvidenceRole>,
+}
+
+/// A bundle as a chain of pairs, which connects exactly its members.
+fn chain(declared: &[usize], len: usize) -> Result<Vec<Edge>, PackError> {
+    let mut sorted = declared.to_vec();
+    sorted.sort_unstable();
+    for index in &sorted {
+        if *index >= len {
+            return Err(PackError::IndexOutOfRange { index: *index, len });
+        }
+    }
+    let mut edges = Vec::new();
+    for pair in sorted.windows(2) {
+        if pair[0] == pair[1] {
+            return Err(PackError::DuplicateIndex { index: pair[0] });
+        }
+        edges.push(Edge {
+            claim: pair[0],
+            evidence: pair[1],
+            role: None,
+        });
+    }
+    Ok(edges)
+}
+
+/// Resolve one declared reference against the context actually being packed.
+fn resolve(reference: &FactRef, context: &ResolvedContext) -> Result<usize, PackError> {
+    let len = context.facts.len();
+    match reference {
+        FactRef::Index(index) if *index < len => Ok(*index),
+        FactRef::Index(index) => Err(PackError::IndexOutOfRange { index: *index, len }),
+        FactRef::Label(label) => {
+            let found: Vec<usize> = context
+                .facts
+                .iter()
+                .enumerate()
+                .filter(|(_, fact)| &fact.label == label)
+                .map(|(index, _)| index)
+                .collect();
+            match found.as_slice() {
+                [] => Err(PackError::DanglingReference {
+                    label: label.clone(),
+                }),
+                [one] => Ok(*one),
+                many => Err(PackError::AmbiguousReference {
+                    label: label.clone(),
+                    matches: many.len(),
+                }),
+            }
+        }
+    }
+}
+
+struct Group {
+    members: Vec<usize>,
+    mandatory: bool,
+    /// The declared evidence roles this unit carries, so an omission can say
+    /// which relations it took away rather than only that a group moved.
+    roles: BTreeSet<EvidenceRole>,
+}
+
+impl Group {
+    fn new(members: Vec<usize>) -> Self {
+        Self {
+            members,
+            mandatory: false,
+            roles: BTreeSet::new(),
+        }
+    }
+
+    fn first(&self) -> usize {
+        self.members[0]
+    }
+}
+
+/// Components of the relation the declarations generate, ordered by smallest
+/// member. A fact nobody declared is a component of one.
+fn components(len: usize, edges: &[Edge]) -> Vec<Group> {
+    let mut adjacency: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); len];
+    for edge in edges {
+        adjacency[edge.claim].insert(edge.evidence);
+        adjacency[edge.evidence].insert(edge.claim);
+    }
+    let mut seen = vec![false; len];
+    let mut groups = Vec::with_capacity(len);
+    for start in 0..len {
+        if seen[start] {
+            continue;
+        }
+        let mut members = Vec::new();
+        let mut queue = VecDeque::from([start]);
+        seen[start] = true;
+        while let Some(index) = queue.pop_front() {
+            members.push(index);
+            for next in &adjacency[index] {
+                if !seen[*next] {
+                    seen[*next] = true;
+                    queue.push_back(*next);
+                }
+            }
+        }
+        members.sort_unstable();
+        groups.push(Group::new(members));
+    }
+    groups
+}
+
+fn owner_of(groups: &[Group], len: usize) -> Vec<usize> {
+    let mut owner = vec![0usize; len];
+    for (position, group) in groups.iter().enumerate() {
+        for index in &group.members {
+            owner[*index] = position;
+        }
+    }
+    owner
+}
+
+struct Plan {
+    groups: Vec<Group>,
+    owner: Vec<usize>,
+}
+
+impl Plan {
+    /// Highest-priority optional group still included, so the last choice to
+    /// give up is the least important one.
+    fn last_optional_kept(&self, kept: &[bool]) -> Option<usize> {
+        (0..self.groups.len())
+            .rev()
+            .find(|position| kept[*position] && !self.groups[*position].mandatory)
+    }
+
+    fn selection(
+        &self,
+        context: &ResolvedContext,
+        kept: &[bool],
+    ) -> (Vec<ContextFact>, Vec<Omission>) {
+        let reasons: Vec<String> = (0..self.groups.len())
+            .map(|position| self.omission_reason(position))
+            .collect();
+        let mut facts = Vec::new();
+        let mut omissions = Vec::new();
+        for (index, fact) in context.facts.iter().enumerate() {
+            let position = self.owner[index];
+            if kept[position] {
+                facts.push(fact.clone());
+            } else {
+                omissions.push(omission_of(fact, &reasons[position]));
+            }
+        }
+        (facts, omissions)
+    }
+
+    /// Say what moving this unit took away. A group carrying declared evidence
+    /// names the roles, so a withheld disconfirmation is visible rather than
+    /// merely implied by an omitted line.
+    fn omission_reason(&self, position: usize) -> String {
+        let group = &self.groups[position];
+        if group.roles.is_empty() {
+            return if group.members.len() > 1 {
+                "did not fit the token budget, and was omitted with its group".to_string()
+            } else {
+                "did not fit the token budget".to_string()
+            };
+        }
+        let roles: Vec<String> = group
+            .roles
+            .iter()
+            .map(|role| wire_name(role, "evidence"))
+            .collect();
+        format!(
+            "did not fit the token budget, and was omitted with its declared evidence group ({})",
+            roles.join(", ")
+        )
+    }
+}
+
+/// Whether the packed request satisfies its limit.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "fit")]
+pub enum Fit {
+    /// The full rendered request, including envelope and reserved output, is at
+    /// or under `limit` on an attested basis.
+    Verified { limit: u64 },
+    /// Mandatory material cannot fit: the request needs `shortfall` more tokens
+    /// than `limit` allows. Nothing was dropped to hide this. `shortfall`
+    /// saturates at `u64::MAX`, so it is a floor on the true gap.
+    NeedsMoreBudget { limit: u64, shortfall: u64 },
+    /// The limit was not verified. `limit` is the one the caller asked to be
+    /// checked against, when one was asked, so an unverified request never reads
+    /// as an unbounded one; `reason` says why it cannot be trusted.
+    Unverified {
+        limit: Option<u64>,
+        reason: UnverifiedReason,
+    },
+}
+
+/// Why a strict pack could not verify its limit.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "reason")]
+pub enum UnverifiedReason {
+    /// No target-tokenizer count and no conservative bound was supplied.
+    NoBasis,
+    /// A bound was supplied and used for the accounting, but nobody attested its
+    /// condition for the tokenizer behind `limit`: at most one token per original
+    /// byte, with all normalization, markers and framing tokens inside the
+    /// counted bytes and the envelope charge. Wire callers report this rather
+    /// than assuming every provider fits the bound.
+    UnattestedBound { bytes_per_token: NonZeroU32 },
+}
+
+/// Why a prompt was refused admission. Every variant names what the host must
+/// change; none of them silently downgrades to an unchecked dispatch.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "reason")]
+pub enum AdmissionRefusal {
+    /// The named counter was not injected into this process. On a durable
+    /// restart this is the expected signal that the host has not yet
+    /// re-injected the tokenizer, not a reason to guess a count.
+    MissingCounter { tokenizer: String },
+    /// The bound's condition was never attested for the target tokenizer, so it
+    /// cannot carry a strict limit. Same rule as CO-CTX-02 packing.
+    UnattestedBound { bytes_per_token: NonZeroU32 },
+    /// The full request exceeds `limit` by `shortfall` tokens. The host must
+    /// make room or raise the limit; the prompt is not trimmed to fit.
+    NeedsMoreBudget { limit: u64, shortfall: u64 },
+}
+
+impl fmt::Display for AdmissionRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingCounter { tokenizer } => {
+                write!(f, "no counter injected for tokenizer '{tokenizer}'")
+            }
+            Self::UnattestedBound { bytes_per_token } => write!(
+                f,
+                "a {bytes_per_token}-byte-per-token bound was not attested for the target tokenizer"
+            ),
+            Self::NeedsMoreBudget { limit, shortfall } => write!(
+                f,
+                "the request needs {shortfall} more tokens than the limit {limit} allows"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AdmissionRefusal {}
+
+/// The outcome of admitting one rendered prompt against a policy.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "admission")]
+pub enum Admission {
+    /// The counted prompt fits `limit` on an attested `basis`.
+    Fitted {
+        tokens: u64,
+        limit: u64,
+        basis: PackBasis,
+    },
+    /// The policy is legacy: nothing was checked, so the prompt is handed over
+    /// exactly as before. This is not a fit claim.
+    Unchecked,
+    /// The prompt may not reach a host: `reason` says what to change.
+    Refused(AdmissionRefusal),
+}
+
+/// Which counter, or which bound, a strict policy counts with. This is data:
+/// the tokenizer itself is injected at run time through [`TokenCounters`], so a
+/// checkpoint carries the policy without serializing a closure.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "basis")]
+pub enum StrictBasis {
+    /// Count with the host counter registered under `tokenizer`. A restart must
+    /// re-inject it; without it admission refuses rather than guessing.
+    Exact { tokenizer: String },
+    /// Bound the token count by `bytes_per_token` times the UTF-8 byte length.
+    /// `attested` records the caller's assertion that the bound's condition
+    /// holds for the target tokenizer; false leaves the limit unverifiable.
+    Bound {
+        bytes_per_token: NonZeroU32,
+        attested: bool,
+    },
+}
+
+impl StrictBasis {
+    #[must_use]
+    pub fn exact(tokenizer: impl Into<String>) -> Self {
+        Self::Exact {
+            tokenizer: tokenizer.into(),
+        }
+    }
+
+    /// Declare a bound and whether its condition has been attested. Attesting is
+    /// asserting: at most `bytes_per_token` tokens per original byte, with every
+    /// normalization, marker and framing token inside the counted prompt and the
+    /// policy's envelope.
+    #[must_use]
+    pub const fn bound(bytes_per_token: NonZeroU32, attested: bool) -> Self {
+        Self::Bound {
+            bytes_per_token,
+            attested,
+        }
+    }
+
+    fn pack_basis(&self) -> PackBasis {
+        match self {
+            Self::Exact { tokenizer } => PackBasis::Exact {
+                tokenizer: tokenizer.clone(),
+            },
+            Self::Bound {
+                bytes_per_token, ..
+            } => PackBasis::Conservative {
+                bytes_per_token: *bytes_per_token,
+            },
+        }
+    }
+}
+
+/// How a synthesis prompt is admitted before dispatch. Data, so it rides the
+/// plan and its checkpoint; the [`TokenCounters`] it may name are re-injected by
+/// the host on restart, exactly as the executor registry is.
+///
+/// [`PromptPolicy::Legacy`] is the v0 behavior and the default: the prompt is
+/// handed over unchecked, priced only by the chars/4 estimate over raw fact
+/// lines, which is not a limit check. A host that needs the limit to hold opts
+/// in with [`PromptPolicy::strict`]; nothing about the default wire changes.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "policy")]
+pub enum PromptPolicy {
+    /// Hand the prompt over without checking it, as v0 does.
+    #[default]
+    Legacy,
+    /// Require the rendered prompt plus the host envelope to fit `limit`,
+    /// counted on `basis`, before any budget hold or dispatch.
+    Strict {
+        limit: u64,
+        basis: StrictBasis,
+        #[serde(default)]
+        envelope: PromptEnvelope,
+    },
+}
+
+impl PromptPolicy {
+    /// A strict policy with no host framing declared. A host that bills a stable
+    /// prefix, tool overhead or reserved output must add them with
+    /// [`Self::with_envelope`], or the check under-states the real request.
+    #[must_use]
+    pub fn strict(limit: u64, basis: StrictBasis) -> Self {
+        Self::Strict {
+            limit,
+            basis,
+            envelope: PromptEnvelope::default(),
+        }
+    }
+
+    /// Charge the host's stable prefix, tool overhead and reserved output inside
+    /// the same limit.
+    #[must_use]
+    pub fn with_envelope(self, envelope: PromptEnvelope) -> Self {
+        match self {
+            // Legacy checks nothing, so there is no framing to charge.
+            Self::Legacy => Self::Legacy,
+            Self::Strict { limit, basis, .. } => Self::Strict {
+                limit,
+                basis,
+                envelope,
+            },
+        }
+    }
+
+    /// True when this policy imposes no check, which is also the encoding a v0
+    /// request omits.
+    #[must_use]
+    pub const fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+
+    /// Admit one rendered prompt. The verdict applies only to these bytes plus
+    /// the declared envelope. A custom host executor must not add undeclared
+    /// framing or replace the prompt after admission.
+    #[must_use]
+    pub fn admit(&self, counters: &TokenCounters, prompt: &str) -> Admission {
+        let Self::Strict {
+            limit,
+            basis,
+            envelope,
+        } = self
+        else {
+            return Admission::Unchecked;
+        };
+        let tokens = match basis {
+            StrictBasis::Exact { tokenizer } => match counters.resolve(tokenizer) {
+                Some(counter) => counter(prompt),
+                None => {
+                    return Admission::Refused(AdmissionRefusal::MissingCounter {
+                        tokenizer: tokenizer.clone(),
+                    })
+                }
+            },
+            StrictBasis::Bound {
+                bytes_per_token,
+                attested,
+            } => {
+                if !attested {
+                    return Admission::Refused(AdmissionRefusal::UnattestedBound {
+                        bytes_per_token: *bytes_per_token,
+                    });
+                }
+                ConservativeBound {
+                    bytes_per_token: *bytes_per_token,
+                }
+                .tokens(prompt)
+            }
+        };
+        // Summed wider than u64, so an envelope that overflows is larger than
+        // every expressible limit and cannot be mistaken for a fit.
+        let total = envelope.total(tokens);
+        if total <= u128::from(*limit) {
+            return Admission::Fitted {
+                tokens,
+                limit: *limit,
+                basis: basis.pack_basis(),
+            };
+        }
+        Admission::Refused(AdmissionRefusal::NeedsMoreBudget {
+            limit: *limit,
+            shortfall: saturating_sub_u64(total, *limit),
+        })
+    }
+}
+
+/// A host's token counters, keyed by tokenizer id, injected at run time rather
+/// than serialized. A strict policy names the id it needs; a restart that does
+/// not re-inject it is refused, not guessed.
+#[derive(Clone, Default)]
+pub struct TokenCounters {
+    counters: BTreeMap<String, TokenCounter>,
+}
+
+impl TokenCounters {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register the counter for a tokenizer identity. Use a new identity when
+    /// the tokenizer changes, so pending policies continue to name the same
+    /// counting basis after restart.
+    #[must_use]
+    pub fn insert(mut self, tokenizer: impl Into<String>, counter: TokenCounter) -> Self {
+        self.counters.insert(tokenizer.into(), counter);
+        self
+    }
+
+    /// The counter registered for `tokenizer`, or `None` when this process has
+    /// not been given one. `None` is a refusal, never a fallback.
+    #[must_use]
+    pub fn resolve(&self, tokenizer: &str) -> Option<&TokenCounter> {
+        self.counters.get(tokenizer)
+    }
+}
+
+impl fmt::Debug for TokenCounters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenCounters")
+            .field("tokenizers", &self.counters.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// A strict pack: the packet to dispatch, the limit verdict, and the host
+/// framing it was checked against. Every token figure is derived from those
+/// three, so the accounting cannot disagree with the verdict.
+///
+/// The three are held privately and read through accessors: the counted text, its
+/// basis and its verdict are one snapshot, and no caller can edit the material
+/// out from under a verdict that was drawn on it. Edit a clone if you need a
+/// different packet; the clone carries no verdict.
+#[derive(Clone, Debug)]
+pub struct StrictPacket {
+    packet: ContextPacket,
+    fit: Fit,
+    envelope: PromptEnvelope,
+}
+
+impl StrictPacket {
+    /// Pack `context` against a full-request limit.
+    ///
+    /// The check covers the rendered annotated prompt, the host's stable prefix
+    /// and tool overhead, and reserved output. Optional groups are dropped
+    /// lowest priority first, whole, with reopenable handles. If mandatory
+    /// material still cannot fit, every fact is kept and the outcome is
+    /// [`Fit::NeedsMoreBudget`] with the shortfall, so the caller makes room
+    /// rather than receiving a silently shortened mandatory set. A basis that
+    /// cannot verify the limit — no counting, or a bound nobody attested — gives
+    /// [`Fit::Unverified`] and keeps every fact: nothing is trimmed to chase a
+    /// limit that was never in play.
+    pub fn pack(
+        context: &ResolvedContext,
+        envelope: &PromptEnvelope,
+        limits: &Limits,
+        material: &Material,
+    ) -> Result<Self, PackError> {
+        let plan = material.plan(context)?;
+        let mut kept = vec![true; plan.groups.len()];
+        let mut packet = Self::packet_for(context, &plan, &kept, limits, envelope);
+        while let Some(ceiling) = limits.verifiable_limit() {
+            let Some(total) = envelope.charge(packet.render_tokens) else {
+                break;
+            };
+            if total <= ceiling {
+                break;
+            }
+            let Some(position) = plan.last_optional_kept(&kept) else {
+                break;
+            };
+            kept[position] = false;
+            packet = Self::packet_for(context, &plan, &kept, limits, envelope);
+        }
+        // One rule, one place: the packet is verified exactly when its
+        // accounting, summed wider than u64, satisfies an attested limit.
+        let fit = limits.verdict(envelope.total(packet.render_tokens));
+        packet.verified = matches!(fit, Fit::Verified { .. });
+        Ok(Self {
+            packet,
+            fit,
+            envelope: *envelope,
+        })
+    }
+
+    /// Whether the request satisfies a strict limit. Unverified fit never does.
+    pub fn fits(&self) -> bool {
+        matches!(self.fit, Fit::Verified { .. })
+    }
+
+    /// The dispatched material. `render()` is the exact text the verdict was
+    /// drawn on, and it cannot be edited through this handle.
+    pub fn packet(&self) -> &ContextPacket {
+        &self.packet
+    }
+
+    /// The limit verdict.
+    pub fn fit(&self) -> Fit {
+        self.fit
+    }
+
+    /// The envelope charged against.
+    pub fn envelope(&self) -> PromptEnvelope {
+        self.envelope
+    }
+
+    /// How the token figures were obtained.
+    pub fn basis(&self) -> &PackBasis {
+        &self.packet.fit_basis
+    }
+
+    /// The limit the request was checked against, whether or not the basis could
+    /// verify it. `None` only when no limit was asked for, so an unverified
+    /// request never reads as an unbounded one.
+    pub fn limit(&self) -> Option<u64> {
+        match self.fit {
+            Fit::Verified { limit } | Fit::NeedsMoreBudget { limit, .. } => Some(limit),
+            Fit::Unverified { limit, .. } => limit,
+        }
+    }
+
+    /// Tokens of the rendered request: instruction, evidence labels, omission
+    /// summary and residual instruction.
+    pub fn content_tokens(&self) -> u64 {
+        self.packet.render_tokens
+    }
+
+    /// Host stable prefix plus per-request tool and schema overhead, or `None`
+    /// when it exceeds a `u64`.
+    pub fn header_tokens(&self) -> Option<u64> {
+        self.envelope.overhead()
+    }
+
+    /// Output space the host reserves ahead of dispatch.
+    pub fn reserved_output_tokens(&self) -> u64 {
+        self.envelope.reserved_output_tokens
+    }
+
+    /// The whole request: header, reserved output and rendered content. `None`
+    /// when the total exceeds `u64::MAX`, which no limit can accommodate.
+    pub fn total_tokens(&self) -> Option<u64> {
+        self.envelope.charge(self.packet.render_tokens)
+    }
+
+    fn packet_for(
+        context: &ResolvedContext,
+        plan: &Plan,
+        kept: &[bool],
+        limits: &Limits,
+        envelope: &PromptEnvelope,
+    ) -> ContextPacket {
+        let (facts, omissions) = plan.selection(context, kept);
+        let truncated = !omissions.is_empty();
+        let mut packet = ContextPacket {
+            instruction: context.instruction.clone(),
+            injected_tokens: facts.iter().map(ContextFact::tokens).sum(),
+            total_available: context.facts.len(),
+            truncated,
+            fit_basis: limits.basis(),
+            envelope: *envelope,
+            facts,
+            omissions,
+            ..ContextPacket::default()
+        };
+        packet.render_tokens = limits.count(&packet.render());
+        packet
+    }
 }

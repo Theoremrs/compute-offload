@@ -23,6 +23,8 @@ const ADAPTER: &str = "compute-offload.file-corpus";
 const SNAPSHOT_SCHEMA: &str = "compute-offload.corpus-snapshot.v1";
 const CHUNK_BYTES: usize = 64 * 1024;
 const MAX_CHUNKS: usize = MAX_CONTROL_BYTES / 80;
+pub const MAX_LITERAL_BYTES: usize = 256;
+pub const MAX_LITERAL_MATCHES: usize = 128;
 
 #[derive(Copy, Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,6 +65,17 @@ pub struct SourceMetadata {
 pub struct SourceRead {
     pub source: SourceRef,
     pub bytes: Vec<u8>,
+}
+
+/// Literal byte matches and their requested scope. An untruncated result
+/// covers exactly `ranges`, not the rest of a source or snapshot.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiteralMatches {
+    pub ranges: Vec<SourceRef>,
+    pub matches: Vec<SourceRef>,
+    /// An additional hit was found and the search stopped at the match limit.
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -133,6 +146,7 @@ pub enum CorpusError {
     UnsupportedLocator,
     SnapshotRequiresWholeSource,
     InvalidRange,
+    EmptySearch,
     MissingLineage,
     LimitExceeded { axis: String, maximum: u64 },
     Corrupt { reason: String },
@@ -154,6 +168,7 @@ impl fmt::Display for CorpusError {
                 write!(f, "snapshot members must name whole source revisions")
             }
             Self::InvalidRange => write!(f, "source byte range is outside the revision"),
+            Self::EmptySearch => write!(f, "literal search requires a phrase and source ranges"),
             Self::MissingLineage => write!(f, "derived source lacks resolvable source lineage"),
             Self::LimitExceeded { axis, maximum } => {
                 write!(f, "corpus {axis} exceeds {maximum}")
@@ -430,6 +445,67 @@ impl FileCorpus {
             .zip(ranges)
             .map(|(source, range)| self.read_range(source, range))
             .collect()
+    }
+
+    /// Find exact UTF-8 byte sequences within explicitly selected sources or
+    /// ranges. This does not normalize text, search across separate ranges, or
+    /// infer any semantic conclusion. The grant's aggregate read limits apply
+    /// before any bodies are loaded; hits cite exact offsets in each revision.
+    pub fn find_literal(
+        &self,
+        access: &CorpusAccess,
+        run: &RunId,
+        handle: &RelationHandle,
+        sources: &[SourceRef],
+        phrase: &str,
+        limit: NonZeroUsize,
+    ) -> Result<LiteralMatches, CorpusError> {
+        if sources.is_empty() || phrase.is_empty() {
+            return Err(CorpusError::EmptySearch);
+        }
+        check_limit(
+            "literal_bytes",
+            phrase.len() as u64,
+            MAX_LITERAL_BYTES as u64,
+        )?;
+        check_limit(
+            "literal_matches",
+            limit.get() as u64,
+            MAX_LITERAL_MATCHES as u64,
+        )?;
+        let mut matches = Vec::new();
+        let mut truncated = false;
+        for read in self.read_batch(access, run, handle, sources)? {
+            let origin = match read.source.locator {
+                SourceLocator::Bytes { start, .. } => start,
+                _ => 0, // read_batch only admitted byte ranges and whole sources.
+            };
+            for (offset, window) in read.bytes.windows(phrase.len()).enumerate() {
+                if window != phrase.as_bytes() {
+                    continue;
+                }
+                if matches.len() == limit.get() {
+                    truncated = true;
+                    break;
+                }
+                let start = origin + offset as u64;
+                matches.push(SourceRef {
+                    locator: SourceLocator::Bytes {
+                        start,
+                        end: start + phrase.len() as u64,
+                    },
+                    ..read.source.clone()
+                });
+            }
+            if truncated {
+                break;
+            }
+        }
+        Ok(LiteralMatches {
+            ranges: sources.to_vec(),
+            matches,
+            truncated,
+        })
     }
 
     fn check_access(

@@ -39,6 +39,8 @@ defaults (`description: ""`, `input_key: null`, `estimated_rows: 1`,
 | `probabilistic_reliability` | symbolic offload | ReliabilityExecutor (Beta-Bernoulli) |
 | `constraint_check` | symbolic offload | SMT executor (Z3 or cvc5 subprocess) |
 | `constraint_optimize` | symbolic offload | Pumpkin (`cp`) or Aries temporal scheduling (`aries`) |
+| `equality_rewrite` | symbolic offload | RustyRedDB equality engine (versioned pure expression profile) |
+| `unary_synthesis` | symbolic offload | host-attested cvc5 SyGuS deployment (fixed unary integer grammar) |
 | `graph_page_rank` | symbolic offload | GraphExecutor |
 | `graph_community` | symbolic offload | GraphExecutor |
 | `graph_shortest_path` | symbolic offload | GraphExecutor |
@@ -81,6 +83,48 @@ solver work units, and input/output identity separately from mathematical proof
 and semantic quality. All disabled-`aries` builds return `unavailable` for
 `temporal`.
 
+### Equality rewrite
+
+Submit this operation through Rust `execute_operations` or MCP `execute_plan`:
+
+```json
+{
+  "operation_id": "simplify",
+  "kind": "equality_rewrite",
+  "input_key": {
+    "profile": "i64_add_zero_v1",
+    "expression": {"add": [{"integer": "9007199254740993"}, {"integer": "0"}]},
+    "max_iterations": 4
+  }
+}
+```
+
+The expression is a tree of `{"integer":"<decimal>"}` and
+`{"add":[left,right]}`. Integers are canonical signed 64-bit decimal strings
+so they survive JSON readers that use IEEE-754 numbers. The profile preserves
+checked signed addition (an overflowing expression is not made defined), but
+does not evaluate sums. Its only rule is `x + 0 → x`. It accepts up to 127
+expression nodes within the shared 64-level JSON limit and `max_iterations`
+from 1 through 16. The rule merges existing terms rather than creating new ones.
+There are no caller-supplied programs, effects, cost functions or query plans;
+no model, cache or alternate engine is selected as a fallback.
+
+An optional `expected_rule_pack` SHA-256 digest pins the installed rule pack
+before dispatch. A `candidate` result records the typed input and selected
+expression, engine revision, rule-pack and additive cost-model identities,
+observed counters, and `FixedPoint` or `IterationLimit`. A candidate found at the
+iteration limit is not a fixed point. The engine checks that input and candidate
+are in the same e-class. This is neither a derivation trace nor an independent
+proof; the extracted cost is not measured runtime savings. The receipt measures
+wall latency, not CPU time. This in-process profile does not enforce a separate
+wall-time or memory limit.
+
+`invalid_input`, `stale_rule_pack`, `unavailable` (for a custom registry without
+the adapter), and `engine_failure` return an error without a candidate.
+Rejections by the installed adapter name its revision; a stale-pack rejection
+also returns `installed_rule_pack`. Rust hosts using a selective registry can
+register `compute_offload::executors::EqualityExecutor`.
+
 ## JSON Schema (draft 2020-12)
 
 ```json
@@ -104,7 +148,7 @@ and semantic quality. All disabled-`aries` builds return `unavailable` for
               "predicate_filter", "datalog_derivation", "probabilistic_reliability",
               "constraint_check", "constraint_optimize", "graph_page_rank", "graph_community",
               "graph_shortest_path", "verification_check", "code_synthesis_surrogate",
-              "code_exec", "neural_synthesis"
+              "code_exec", "neural_synthesis", "equality_rewrite"
             ]
           },
           "description": { "type": "string" },
@@ -237,7 +281,8 @@ fixed-point integers scaled by 1000; the other accepted templates are
   "quality_floor": 0.8, "estimated_rows": 1 } ] }
 ```
 
-9. `b2_control_fused_synthesis` two synthesis ops that batch on a fusion key:
+9. `b2_control_fused_synthesis` two separate synthesis operations with a shared
+fusion proposal key. The runtime does not combine or discount the invocations:
 ```json
 { "operations": [
   { "operation_id": "classify_a", "kind": "neural_synthesis", "quality_floor": 0.7, "fusion_key": "classify" },
