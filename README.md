@@ -235,8 +235,35 @@ contain plans, prompts, and result data and inherit the host's retention policy.
 
 Set `interpretation.synthesis_output_schema` on a synthesis operation to validate
 its reply with an offline JSON Schema Draft 2020-12 validator. The legacy MCP
-tool validates `results[].output`. Native MCP retry validates the corresponding
+tool validates `results[].output`. Native retry validates the corresponding
 sampling response object.
+
+## Hold a synthesis prompt limit over MCP
+
+By default `execute_plan` hands each synthesis prompt to the client unchecked, as
+in v0. To make a limit hold, opt in on the call: pass `token_limit` together with
+`tokenizer_attestation = "one_token_per_original_byte_with_framing_included"`. No
+target tokenizer can cross JSON, so the limit rides the same attested
+one-token-per-original-byte bound and the same envelope keys
+(`stable_prefix_tokens`, `tool_overhead_tokens`, `reserved_output_tokens`)
+`route_operation` already uses, and the shared [`context::PromptPolicy`](src/context.rs)
+counts the prompt plus that framing inside the limit — before any budget is held
+and before the prompt is dispatched. A prompt that does not fit returns a typed
+`prompt_refused` failure with `needs_more_budget` rather than a value, and any hold
+its siblings in the same frontier already took is released instead of recorded as
+exposure.
+
+Your provider framing has to match the declaration: every normalization,
+chat-template marker and framing token you are billed for must sit inside the
+counted prompt or inside the envelope you charged. A schema-constrained request
+appends the schema instruction to its sampling message, so charge that overhead in
+`tool_overhead_tokens`. A `token_limit` without the attestation, or any present but
+unusable token option, is a typed tool error raised before the operations run —
+reverting to unchecked dispatch would be the silent downgrade the limit exists to
+prevent. The policy is data rather than a host closure, so it persists with the
+checkpoint: `resume_plan` and native retries admit every later frontier under the
+same declaration, and token options on a resume call are refused instead of being
+silently widened or downgraded.
 
 ## Semantic workers
 
