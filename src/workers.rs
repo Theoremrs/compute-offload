@@ -7,6 +7,7 @@
 mod attempt;
 mod inference;
 mod process;
+pub mod structured_problem;
 
 use std::collections::BTreeSet;
 use std::fmt;

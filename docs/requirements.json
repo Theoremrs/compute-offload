@@ -1689,11 +1689,21 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "two hosts can submit the same typed problem without embedding a backend SDK object; library-specific code remains behind the adapter.",
+      "status": "partial",
+      "implementation": [
+        "src/workers/structured_problem.rs",
+        "workers/cue/"
+      ],
+      "acceptance_tests": [
+        "tests/mcp_stdio.rs::installed_cue_profile_has_library_and_mcp_parity"
+      ],
+      "evidence": [
+        {
+          "class": "locked_worker_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"
+        }
+      ],
+      "remaining": "The scalar profile accepts equivalent typed requests via Rust and MCP and delegates checks to Go/CUE. Other operation families and the complete task-level capability gate remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T21",
@@ -1710,11 +1720,21 @@
         "CO-CAP-01",
         "CO-DATA-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "the model can inspect how a source statement became a constraint; revising that mapping creates a new problem revision rather than silently changing a running solve.",
+      "status": "partial",
+      "implementation": [
+        "src/workers/structured_problem.rs",
+        "workers/cue/"
+      ],
+      "acceptance_tests": [
+        "tests/structured_problem.rs::real_cue_preserves_exact_values_and_evidence_in_partial_interpretations"
+      ],
+      "evidence": [
+        {
+          "class": "locked_worker_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"
+        }
+      ],
+      "remaining": "Scalar interpretation revisions bind objectives, assumptions, domains, units and source mappings. Coupled constraints, entity interpretation and solver handoff remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T22",
@@ -1731,11 +1751,21 @@
       "dependencies": [
         "CO-CAP-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "incomplete CUE data, absent fields and competing entity interpretations remain actionable states; normalization cannot invent a fact to make a problem executable.",
+      "status": "partial",
+      "implementation": [
+        "src/workers/structured_problem.rs",
+        "workers/cue/"
+      ],
+      "acceptance_tests": [
+        "tests/structured_problem.rs::real_cue_preserves_exact_values_and_evidence_in_partial_interpretations"
+      ],
+      "evidence": [
+        {
+          "class": "locked_worker_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"
+        }
+      ],
+      "remaining": "The scalar profile distinguishes observed, defaulted, missing, uncertain and contradictory input. Nested and coupled interpretations remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T22",
@@ -1752,11 +1782,21 @@
         "CO-CAP-01",
         "CO-OWN-03"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "an absent solver or unsupported theory is detected before dispatch; requesting a mathematical capability does not require users to know the adapter language.",
+      "status": "partial",
+      "implementation": [
+        "src/workers/structured_problem.rs",
+        "workers/cue/"
+      ],
+      "acceptance_tests": [
+        "tests/mcp_stdio.rs::installed_cue_profile_has_library_and_mcp_parity"
+      ],
+      "evidence": [
+        {
+          "class": "locked_worker_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"
+        }
+      ],
+      "remaining": "The optional scalar profile advertises its manifest and size limits. Discovery of the remaining solver and worker profiles remains open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T21",
@@ -1774,11 +1814,21 @@
         "CO-CAP-02",
         "CO-POLY-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "incompatible units and unsupported coercions are rejected; changing representation changes the problem identity.",
+      "status": "partial",
+      "implementation": [
+        "src/workers/structured_problem.rs",
+        "workers/cue/"
+      ],
+      "acceptance_tests": [
+        "tests/structured_problem.rs::real_cue_preserves_exact_values_and_evidence_in_partial_interpretations"
+      ],
+      "evidence": [
+        {
+          "class": "locked_worker_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"
+        }
+      ],
+      "remaining": "The scalar profile preserves integer and fixed-point spellings and declared unit metadata. Unit conversion, model domains and mathematical evaluation remain open.",
       "next_gate": "W12 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T22",
@@ -2373,18 +2423,25 @@
       "status": "partial",
       "implementation": [
         "src/workers.rs",
-        "spec/SPEC-SEMANTIC-WORKER-v1.md"
+        "spec/SPEC-SEMANTIC-WORKER-v1.md",
+        "src/workers/structured_problem.rs",
+        "workers/cue/"
       ],
       "acceptance_tests": [
-        "tests/semantic_workers.rs::qualifies_the_manifest_and_prices_host_mapped_tokens"
+        "tests/semantic_workers.rs::qualifies_the_manifest_and_prices_host_mapped_tokens",
+        "tests/structured_problem.rs::manifest_negotiation_and_reply_identity_are_mandatory"
       ],
       "evidence": [
         {
           "class": "local_runtime_tests",
           "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        },
+        {
+          "class": "locked_worker_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"
         }
       ],
-      "remaining": "The filter profile negotiates the protocol, installed backend revision, supported operator and allowed model count before inference. Wider engine contracts, types and platform qualification remain open.",
+      "remaining": "Semantic filter and CUE profiles negotiate supported operation versions and limits. Wider engine contracts, types and platform qualification remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T21",
@@ -2401,11 +2458,21 @@
         "CO-CAP-01",
         "CO-IR-01"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "conformance covers integers beyond JavaScript's exact-number range, decimal scale, non-finite values, null/missing/false/zero, empty sequences, Unicode, time zones, ordering and ties.",
+      "status": "partial",
+      "implementation": [
+        "src/workers/structured_problem.rs",
+        "workers/cue/"
+      ],
+      "acceptance_tests": [
+        "tests/structured_problem.rs::real_cue_preserves_exact_values_and_evidence_in_partial_interpretations"
+      ],
+      "evidence": [
+        {
+          "class": "locked_worker_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"
+        }
+      ],
+      "remaining": "The Rust/Go scalar profile preserves exact integers, decimal scale, Unicode and missing/null/false/zero. Collections, temporal types and remaining conformance cases are open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T21",
@@ -3442,8 +3509,13 @@
       "acceptance_cases": [
         "T22"
       ],
-      "next_gate": "Qualify CUE against incomplete, conflicting and concrete values with traceable defaults.",
-      "evidence": []
+      "next_gate": "Extend the qualified scalar profile to supported relational or solver workloads with explicit unit and cross-field semantics.",
+      "evidence": [
+        {
+          "class": "locked_worker_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"
+        }
+      ]
     },
     "predicates_and_json": {
       "title": "Portable predicates and JSON transformation",
