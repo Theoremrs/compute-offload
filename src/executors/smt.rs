@@ -1616,7 +1616,10 @@ mod tests {
 
         let error = probe_version(&solver.config(5_000, 0)).unwrap_err();
 
-        assert!(matches!(error, SmtError::VersionProbe { .. }));
+        assert!(
+            matches!(&error, SmtError::VersionProbe { message, .. } if message.starts_with("timed out after")),
+            "{error:?}",
+        );
         assert!(started.elapsed() < Duration::from_secs(4));
     }
 
@@ -1765,7 +1768,21 @@ mod tests {
                 shell_quote(status),
                 shell_quote(payload),
             );
-            fs::write(&binary, shell).unwrap();
+            // Keep the executable's writer out of the test process. On
+            // Linux a parallel fork can inherit its descriptor until exec.
+            let mut writer = Command::new("tee")
+                .arg(&binary)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            writer
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(shell.as_bytes())
+                .unwrap();
+            assert!(writer.wait().unwrap().success());
             fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
             Self {
                 directory,

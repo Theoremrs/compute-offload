@@ -38,7 +38,7 @@ defaults (`description: ""`, `input_key: null`, `estimated_rows: 1`,
 | `datalog_derivation` | symbolic offload | DatalogExecutor (rustyred-datalog: Compiled or Runtime) |
 | `probabilistic_reliability` | symbolic offload | ReliabilityExecutor (Beta-Bernoulli) |
 | `constraint_check` | symbolic offload | SMT executor (Z3 or cvc5 subprocess) |
-| `constraint_optimize` | symbolic offload | CP executor (Pumpkin, `cp` feature) |
+| `constraint_optimize` | symbolic offload | Pumpkin (`cp`) or Aries temporal scheduling (`aries`) |
 | `graph_page_rank` | symbolic offload | GraphExecutor |
 | `graph_community` | symbolic offload | GraphExecutor |
 | `graph_shortest_path` | symbolic offload | GraphExecutor |
@@ -60,9 +60,26 @@ User `set-option` and query commands are rejected with the typed
 `DisallowedCommand` validation error; the executor owns limits and the
 dialogue.
 
-`constraint_optimize` accepts only `pack`, `schedule`, and `assign`; there is no
-free-form constraint input. Valuation fields ending in `_scaled` use fixed
-milli-units (scale factor 1000).
+`constraint_optimize` accepts the Pumpkin templates `pack`, `schedule`, and
+`assign`. Valuation fields ending in `_scaled` use fixed milli-units (scale
+factor 1000).
+
+The `temporal` template invokes the pinned Aries solver when built with
+`--features aries`. It minimizes makespan over fixed tasks and returns the
+agent, start, and end for each task. Durations, bounds, and half-open calendar
+windows use the same relative time unit. Each task names eligible agents and
+may declare a pinned agent or start, precedence constraints, resource demands,
+and an exclusive group. Each agent and shared resource has a cumulative
+capacity. The input must declare a finite horizon. The Rust `temporal::LIMITS`
+constant and receipts publish the numeric, model-size, and search limits.
+
+`optimal` carries an independently validated assignment and solver-reported
+optimality. A `feasible` receipt puts a validated incumbent in `incumbent` for
+explicit host admission. `infeasible`, `unknown`, `invalid`, and `unavailable`
+are distinct outcomes. The scheduling receipt tracks wall-clock latency,
+solver work units, and input/output identity separately from mathematical proof
+and semantic quality. All disabled-`aries` builds return `unavailable` for
+`temporal`.
 
 ## JSON Schema (draft 2020-12)
 

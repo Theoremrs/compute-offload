@@ -11,6 +11,7 @@
 //! counters; CPU time is explicitly unobserved. Other executor accounting keeps
 //! its existing contract.
 
+mod constraint;
 #[cfg(feature = "cp")]
 pub mod cp;
 mod datalog;
@@ -21,6 +22,7 @@ pub mod learned;
 pub mod sets;
 pub use sets::{AdamicAdarInput, SetExecutor, SetIntersectionInput, SetOperationOutput};
 pub mod smt;
+pub mod temporal;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1065,6 +1067,10 @@ impl RunAccumulator {
         };
         self.resolved_inputs
             .insert(op.operation_id.clone(), op.input_key.clone());
+        if let Some(receipt) = temporal_admission(&op) {
+            self.record(receipt, ledger);
+            return;
+        }
         if let Some(receipt) = self.cache_hit(&op, step, services.planner) {
             self.record(receipt, ledger);
             return;
@@ -1088,7 +1094,7 @@ impl RunAccumulator {
         step: &crate::PlannedOperation,
         planner: &crate::OperationPlanner,
     ) -> Option<ExecutionReceipt> {
-        if !matches!(step.selected.executor, ExecutorKind::Cache) {
+        if temporal::requested(op) || !matches!(step.selected.executor, ExecutorKind::Cache) {
             return None;
         }
         let entry = planner
@@ -1128,7 +1134,9 @@ impl RunAccumulator {
         services: &RunServices<'_>,
         ledger: &mut OffloadLedger,
     ) -> Option<ExecutionReceipt> {
-        if matches!(step.selected.executor, ExecutorKind::Learned { .. }) {
+        if !temporal::requested(op)
+            && matches!(step.selected.executor, ExecutorKind::Learned { .. })
+        {
             return self.dispatch_learned(op, step, services, ledger);
         }
         dispatch_registered(op, step, services.registry, services.ctx)
@@ -1194,6 +1202,20 @@ impl RunAccumulator {
     }
 }
 
+/// Admission for the resolved temporal template, including a template selected
+/// by a producer binding after the initial plan was created.
+pub(crate) fn temporal_admission(op: &Operation) -> Option<ExecutionReceipt> {
+    if !temporal::requested(op) {
+        return None;
+    }
+    if !temporal::ARIES_AVAILABLE {
+        return Some(temporal::unavailable_receipt(op));
+    }
+    let candidate = crate::temporal_candidate(op);
+    crate::quality_block(op, &candidate)
+        .map(|block| ExecutionReceipt::blocked(op, candidate.executor, &block))
+}
+
 /// Reserve the selected route's estimate before dispatch. Model-touching
 /// routes reserve tokens; exact routes reserve their CPU estimate.
 pub(crate) fn reserve_for(
@@ -1204,7 +1226,17 @@ pub(crate) fn reserve_for(
     let Some(budget) = budget else {
         return Ok(None);
     };
-    let kind = if step.selected.executor.is_model() || op.kind == OperationKind::NeuralSynthesis {
+    let resolved_candidate;
+    let selected = if temporal::requested(op) {
+        if !temporal::ARIES_AVAILABLE {
+            return Ok(None);
+        }
+        resolved_candidate = crate::temporal_candidate(op);
+        &resolved_candidate
+    } else {
+        &step.selected
+    };
+    let kind = if selected.executor.is_model() || op.kind == OperationKind::NeuralSynthesis {
         SpendKind::Synthesis
     } else {
         SpendKind::ExactWork
@@ -1214,8 +1246,8 @@ pub(crate) fn reserve_for(
             &op.operation_id,
             &op.operation_id,
             kind,
-            step.selected.cost,
-            step.selected.model_id.as_deref(),
+            selected.cost,
+            selected.model_id.as_deref(),
         )
         .map(Some)
 }
@@ -1292,6 +1324,16 @@ pub(crate) fn dispatch_registered(
     registry: &ExecutorRegistry,
     ctx: &ExecutionContext,
 ) -> Option<ExecutionReceipt> {
+    if temporal::requested(op) {
+        if !temporal::ARIES_AVAILABLE {
+            return Some(temporal::unavailable_receipt(op));
+        }
+        return Some(
+            registry
+                .execute(op, ctx)
+                .unwrap_or_else(|| temporal::unavailable_receipt(op)),
+        );
+    }
     let local_affordance = matches!(
         step.selected.executor,
         ExecutorKind::CpuAffordance | ExecutorKind::Verification

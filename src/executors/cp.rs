@@ -10,7 +10,7 @@
 //! both that exact integer and a fixed three-decimal rendering.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{self, Write as _};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write as IoWrite};
 use std::ops::ControlFlow;
@@ -37,7 +37,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{ExecutionContext, ExecutionReceipt, OperationExecutor};
+pub use super::constraint::{
+    CpError, CpErrorCode, CpOutcome, CpStatus, ProofArtifactRef, ScheduleTask,
+};
+use super::{temporal, ExecutionContext, ExecutionReceipt, OperationExecutor};
 use crate::{CostEstimate, ExecutorKind, Operation, OperationKind};
 
 /// Fixed-point scale for all valuation fields.
@@ -76,25 +79,6 @@ pub struct ScheduleProblem {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ScheduleTask {
-    pub id: String,
-    pub duration: u64,
-    #[serde(default = "default_one")]
-    pub demand: u64,
-    #[serde(default)]
-    pub earliest_start: u64,
-    #[serde(default)]
-    pub latest_start: Option<u64>,
-    #[serde(default)]
-    pub pinned_start: Option<u64>,
-    #[serde(default)]
-    pub precedences: Vec<String>,
-    /// Tasks with the same group use Pumpkin's `disjunctive_strict` global.
-    #[serde(default)]
-    pub disjunctive_group: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AssignProblem {
     pub tasks: Vec<String>,
     pub agents: Vec<Agent>,
@@ -122,87 +106,7 @@ pub enum ConstraintOptimizeInput {
     Pack(PackProblem),
     Schedule(ScheduleProblem),
     Assign(AssignProblem),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CpStatus {
-    Optimal,
-    Feasible,
-    Infeasible,
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CpErrorCode {
-    InvalidInput,
-    NumericOverflow,
-    BackendFailure,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct CpError {
-    pub code: CpErrorCode,
-    pub field: String,
-    pub message: String,
-}
-
-impl CpError {
-    fn invalid(field: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: CpErrorCode::InvalidInput,
-            field: field.into(),
-            message: message.into(),
-        }
-    }
-
-    fn overflow(field: impl Into<String>, value: u64) -> Self {
-        let field = field.into();
-        Self {
-            code: CpErrorCode::NumericOverflow,
-            message: format!("{field}={value} exceeds Pumpkin's signed 32-bit domain"),
-            field,
-        }
-    }
-
-    fn backend(field: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: CpErrorCode::BackendFailure,
-            field: field.into(),
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for CpError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}: {}", self.field, self.message)
-    }
-}
-
-impl std::error::Error for CpError {}
-
-/// Content-addressed reference to a stored DRCP proof. Proof bytes never ride
-/// the operation receipt; callers retrieve them through
-/// [`load_proof_artifact`], which verifies both the reference hash and length.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ProofArtifactRef {
-    pub content_ref: String,
-    pub media_type: String,
-    pub byte_len: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct CpOutcome {
-    pub status: CpStatus,
-    pub template: String,
-    pub objective: Option<Value>,
-    pub solution: Value,
-    pub constraint_slack: Value,
-    pub proof: Option<ProofArtifactRef>,
-    pub work_units: u64,
-    pub time_limit_ms: u64,
+    Temporal(temporal::TemporalProblem),
 }
 
 /// Executor-local seam which prevents Pumpkin's pre-1.0 API from escaping.
@@ -260,12 +164,25 @@ impl<B: ConstraintSolverBackend> OperationExecutor for ConstraintOptimizeExecuto
     }
 
     fn execute(&self, op: &Operation, _ctx: &ExecutionContext) -> ExecutionReceipt {
+        if temporal::requested(op) {
+            let limit = self
+                .backend
+                .time_limit_ms()
+                .unwrap_or(DEFAULT_CP_TIME_LIMIT_MS);
+            return temporal::execute(op, limit);
+        }
         let request = serde_json::from_value::<ConstraintOptimizeInput>(op.input_key.clone())
             .map_err(|error| CpError::invalid("input_key", error.to_string()));
         let result = request.and_then(|request| match request {
             ConstraintOptimizeInput::Pack(problem) => self.backend.optimise_pack(&problem),
             ConstraintOptimizeInput::Schedule(problem) => self.backend.optimise_schedule(&problem),
             ConstraintOptimizeInput::Assign(problem) => self.backend.optimise_assign(&problem),
+            ConstraintOptimizeInput::Temporal(problem) => temporal::solve(
+                &problem,
+                self.backend
+                    .time_limit_ms()
+                    .unwrap_or(DEFAULT_CP_TIME_LIMIT_MS),
+            ),
         });
 
         match result {

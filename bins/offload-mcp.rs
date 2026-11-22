@@ -8,7 +8,7 @@
 //! server), swap it for the official `rmcp` SDK; the tool dispatch in `call_tool`
 //! stays the same.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -17,12 +17,15 @@ use serde_json::{json, Value};
 
 use compute_offload::context::{ContextPacket, ResolvedContext};
 use compute_offload::decompose::decompose_and_plan;
-use compute_offload::executors::{execute_operations, ExecutionRun};
+use compute_offload::executors::{execute_operations, ExecutionRun, ExecutorRegistry};
 use compute_offload::feedback::recalibrate;
 use compute_offload::graph::{stable_hash, GraphSnapshot};
+use compute_offload::resumable::checkpoint::{
+    CheckpointError, CheckpointStatus, FileCheckpointStore,
+};
 use compute_offload::resumable::{
-    execute_until_synthesis, resume_plan, ExecutionFailure, ExecutionOutcome, PendingSynthesis,
-    SynthesisResult,
+    execute_until_synthesis, resume_plan, schema_constrained_synthesis_ids, ExecutionFailure,
+    ExecutionOutcome, PendingSynthesis, SynthesisResult,
 };
 use compute_offload::{
     plan_from_json, CalibrationSample, OffloadLedger, Operation, OperationPlanner, PlannerConfig,
@@ -32,7 +35,21 @@ use compute_offload::{
 const LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
 const MRTR_PROTOCOL_VERSION: &str = "2026-07-28";
 const MAX_SESSION_RECORDS: usize = 256;
+const CHECKPOINT_DIR_ENV: &str = "OFFLOAD_CHECKPOINT_DIR";
 static SESSION_TICK: AtomicU64 = AtomicU64::new(1);
+
+fn checkpoint_store() -> Result<Option<&'static FileCheckpointStore>, CheckpointError> {
+    static STORE: OnceLock<Result<Option<FileCheckpointStore>, CheckpointError>> = OnceLock::new();
+    STORE
+        .get_or_init(|| {
+            std::env::var_os(CHECKPOINT_DIR_ENV)
+                .map(FileCheckpointStore::open)
+                .transpose()
+        })
+        .as_ref()
+        .map(Option::as_ref)
+        .map_err(Clone::clone)
+}
 
 #[derive(Clone)]
 struct SessionRecord<T> {
@@ -191,7 +208,7 @@ fn context_from_receipts(run: &ExecutionRun) -> ResolvedContext {
 }
 
 fn tool_definitions() -> Value {
-    json!({
+    let mut definitions = json!({
         "tools": [
             {
                 "name": "plan",
@@ -210,7 +227,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "resume_plan",
-                "description": "Resume a pending execution. Input: { request_state: string, results: [SynthesisResult], session_id?: string }.",
+                "description": "Resume a pending execution with request_state and correlated results. Include the original session_id if one was supplied to execute_plan.",
                 "inputSchema": { "type": "object", "properties": { "request_state": { "type": "string" }, "results": { "type": "array" }, "session_id": { "type": "string" } }, "required": ["request_state", "results"] }
             },
             {
@@ -234,7 +251,15 @@ fn tool_definitions() -> Value {
                 "inputSchema": schemars::schema_for!(compute_offload::contracts::PlanRequest)
             }
         ]
-    })
+    });
+    if std::env::var_os(CHECKPOINT_DIR_ENV).is_some() {
+        definitions["tools"].as_array_mut().unwrap().push(json!({
+            "name": "checkpoint_status",
+            "description": "Read the latest durable run state using a checkpoint handle and the original session_id. Returns the current frontier, the stored final outcome, or preserved progress after interruption.",
+            "inputSchema": { "type": "object", "properties": { "request_state": { "type": "string" }, "session_id": { "type": "string" } }, "required": ["request_state"] }
+        }));
+    }
+    definitions
 }
 
 fn parse_operations(arguments: &Value) -> Result<Vec<Operation>, String> {
@@ -265,6 +290,7 @@ enum ToolDispatch {
     Complete(Value),
     Pending(PendingSynthesis),
     Failed(Box<ExecutionFailure>),
+    CheckpointRejected(CheckpointError),
 }
 
 fn complete<T: serde::Serialize>(value: T) -> Result<ToolDispatch, String> {
@@ -296,10 +322,10 @@ fn dispatch_execution(
     }
 }
 
-fn dispatch_resumed_execution(
+fn legacy_resume(
     request_state: &str,
     arguments: &Value,
-    outcome: ExecutionOutcome,
+    results: Vec<SynthesisResult>,
 ) -> Result<ToolDispatch, String> {
     let state_key = stable_hash(request_state);
     let preserved_session = session_value(pending_sessions(), &state_key);
@@ -318,6 +344,7 @@ fn dispatch_resumed_execution(
         }
         effective_arguments["session_id"] = json!(session_id);
     }
+    let outcome = resume_plan(request_state, results).map_err(|error| error.to_string())?;
     pending_sessions().lock().unwrap().remove(&state_key);
     dispatch_execution(&effective_arguments, outcome)
 }
@@ -330,6 +357,7 @@ fn call_tool(name: &str, arguments: &Value) -> Result<ToolDispatch, String> {
         "decompose_and_plan" => tool_decompose_and_plan(arguments),
         "execute_plan" => tool_execute_plan(arguments),
         "resume_plan" => tool_resume_plan(arguments),
+        "checkpoint_status" => tool_checkpoint_status(arguments),
         "ledger_totals" => tool_ledger_totals(arguments),
         _ => call_routing_tool(name, arguments),
     }
@@ -366,17 +394,43 @@ fn tool_execute_plan(arguments: &Value) -> Result<ToolDispatch, String> {
         graph_version: graph_version(arguments),
         ..PlannerConfig::default()
     };
-    dispatch_execution(
-        arguments,
-        execute_until_synthesis(operations, snapshot, config),
-    )
+    let store = match checkpoint_store() {
+        Ok(store) => store,
+        Err(error) => return Ok(ToolDispatch::CheckpointRejected(error)),
+    };
+    let outcome = execute_until_synthesis(operations, snapshot, config);
+    match (store, outcome) {
+        (Some(store), ExecutionOutcome::PendingSynthesis(pending)) => {
+            Ok(match store.save(&session_id(arguments), pending) {
+                Ok(pending) => ToolDispatch::Pending(pending),
+                Err(error) => ToolDispatch::CheckpointRejected(error),
+            })
+        }
+        (_, outcome) => dispatch_execution(arguments, outcome),
+    }
+}
+
+fn request_state(arguments: &Value) -> Result<&str, String> {
+    arguments
+        .get("request_state")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing 'request_state'".to_string())
+}
+
+fn tool_checkpoint_status(arguments: &Value) -> Result<ToolDispatch, String> {
+    let handle = request_state(arguments)?;
+    match checkpoint_store() {
+        Ok(Some(store)) => match store.status(&session_id(arguments), handle) {
+            Ok(status) => complete(status),
+            Err(error) => Ok(ToolDispatch::CheckpointRejected(error)),
+        },
+        Ok(None) => Err("durable checkpoints are disabled".into()),
+        Err(error) => Ok(ToolDispatch::CheckpointRejected(error)),
+    }
 }
 
 fn tool_resume_plan(arguments: &Value) -> Result<ToolDispatch, String> {
-    let request_state = arguments
-        .get("request_state")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing 'request_state'".to_string())?;
+    let request_state = request_state(arguments)?;
     let results: Vec<SynthesisResult> = serde_json::from_value(
         arguments
             .get("results")
@@ -384,8 +438,30 @@ fn tool_resume_plan(arguments: &Value) -> Result<ToolDispatch, String> {
             .ok_or_else(|| "missing 'results'".to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    let outcome = resume_plan(request_state, results).map_err(|error| error.to_string())?;
-    dispatch_resumed_execution(request_state, arguments, outcome)
+    resume_execution(request_state, arguments, results)
+}
+
+fn resume_execution(
+    request_state: &str,
+    arguments: &Value,
+    results: Vec<SynthesisResult>,
+) -> Result<ToolDispatch, String> {
+    let store = match checkpoint_store() {
+        Ok(Some(store)) => store,
+        Ok(None) => return legacy_resume(request_state, arguments, results),
+        Err(error) => return Ok(ToolDispatch::CheckpointRejected(error)),
+    };
+    match store.resume(
+        &session_id(arguments),
+        request_state,
+        results,
+        &ExecutorRegistry::with_default_cpu_arms(),
+        &OperationPlanner::new(PlannerConfig::default()),
+    ) {
+        Ok(ExecutionOutcome::PendingSynthesis(pending)) => Ok(ToolDispatch::Pending(pending)),
+        Ok(outcome) => dispatch_execution(arguments, outcome),
+        Err(error) => Ok(ToolDispatch::CheckpointRejected(error)),
+    }
 }
 
 fn tool_ledger_totals(arguments: &Value) -> Result<ToolDispatch, String> {
@@ -483,6 +559,15 @@ fn request_protocol(params: &Value) -> String {
 fn input_required_result(pending: PendingSynthesis) -> Value {
     let mut input_requests = serde_json::Map::new();
     for request in pending.requests {
+        let mut meta =
+            json!({"qualityFloor": request.quality_floor, "qualityPolicy": request.quality_policy});
+        let mut prompt = request.prompt;
+        if let Some(schema) = request.output_schema {
+            prompt = format!(
+                "{prompt}\n\nReturn one JSON value matching this schema in a single text block without Markdown fences.\n{schema}"
+            );
+            meta["outputSchema"] = schema;
+        }
         input_requests.insert(
             request.operation_id,
             json!({
@@ -490,11 +575,11 @@ fn input_required_result(pending: PendingSynthesis) -> Value {
                 "params": {
                     "messages": [{
                         "role": "user",
-                        "content": {"type": "text", "text": request.prompt}
+                        "content": {"type": "text", "text": prompt}
                     }],
                     "modelPreferences": request.model_preferences,
                     "maxTokens": 2048,
-                    "_meta": {"qualityFloor": request.quality_floor, "qualityPolicy": request.quality_policy}
+                    "_meta": meta,
                 }
             }),
         );
@@ -511,11 +596,42 @@ fn pending_fallback(pending: PendingSynthesis) -> Value {
         "status": "pending_synthesis",
         "requests": pending.requests,
         "request_state": pending.request_state,
-        "instructions": "Complete every synthesis request, then call resume_plan with request_state and correlated results.",
+        "instructions": "Complete every synthesis request, then call resume_plan with request_state and correlated results. Include the original session_id if one was supplied to execute_plan.",
     })
 }
 
-fn results_from_input_responses(input_responses: &Value) -> Result<Vec<SynthesisResult>, String> {
+fn resume_native_sampling(
+    request_state: &str,
+    arguments: &Value,
+    input_responses: &Value,
+) -> Result<ToolDispatch, String> {
+    let constrained = match checkpoint_store() {
+        Ok(Some(store)) => match store.status(&session_id(arguments), request_state) {
+            Ok(CheckpointStatus::Pending(pending)) if pending.request_state == request_state => {
+                pending
+                    .requests
+                    .into_iter()
+                    .filter(|request| request.output_schema.is_some())
+                    .map(|request| request.operation_id)
+                    .collect()
+            }
+            // Resume returns its normal stale or interrupted error.
+            Ok(_) => BTreeSet::new(),
+            Err(error) => return Ok(ToolDispatch::CheckpointRejected(error)),
+        },
+        Ok(None) => {
+            schema_constrained_synthesis_ids(request_state).map_err(|error| error.to_string())?
+        }
+        Err(error) => return Ok(ToolDispatch::CheckpointRejected(error)),
+    };
+    let results = results_from_input_responses(input_responses, &constrained)?;
+    resume_execution(request_state, arguments, results)
+}
+
+fn results_from_input_responses(
+    input_responses: &Value,
+    constrained: &BTreeSet<String>,
+) -> Result<Vec<SynthesisResult>, String> {
     let responses = input_responses
         .as_object()
         .ok_or_else(|| "inputResponses must be an object keyed by operation_id".to_string())?;
@@ -532,7 +648,11 @@ fn results_from_input_responses(input_responses: &Value) -> Result<Vec<Synthesis
                 .unwrap_or_default();
             Ok(SynthesisResult {
                 operation_id: operation_id.clone(),
-                output: response.clone(),
+                output: if constrained.contains(operation_id) {
+                    native_json_output(operation_id, response)?
+                } else {
+                    response.clone()
+                },
                 cost,
                 raw_confidence: response
                     .get("_meta")
@@ -549,6 +669,21 @@ fn results_from_input_responses(input_responses: &Value) -> Result<Vec<Synthesis
             })
         })
         .collect()
+}
+
+fn native_json_output(operation_id: &str, response: &Value) -> Result<Value, String> {
+    let block = match &response["content"] {
+        Value::Array(blocks) if blocks.len() == 1 => &blocks[0],
+        content => content,
+    };
+    let text = block["text"]
+        .as_str()
+        .filter(|_| block["type"] == "text")
+        .ok_or_else(|| {
+            format!("invalid synthesis output for '{operation_id}': expected one text block")
+        })?;
+    serde_json::from_str(text)
+        .map_err(|error| format!("invalid synthesis output for '{operation_id}': {error}"))
 }
 
 fn wrap_complete_tool_result(structured: Value) -> Value {
@@ -598,10 +733,7 @@ pub fn handle_request(request: &Value) -> Option<Value> {
                     let input_responses = params
                         .get("inputResponses")
                         .ok_or_else(|| "missing inputResponses".to_string())?;
-                    let results = results_from_input_responses(input_responses)?;
-                    let outcome =
-                        resume_plan(request_state, results).map_err(|error| error.to_string())?;
-                    dispatch_resumed_execution(request_state, &arguments, outcome)
+                    resume_native_sampling(request_state, &arguments, input_responses)
                 })()
             } else {
                 call_tool(name, &arguments)
@@ -625,6 +757,11 @@ pub fn handle_request(request: &Value) -> Option<Value> {
                         "isError": true
                     }))
                 }
+                Ok(ToolDispatch::CheckpointRejected(error)) => Ok(json!({
+                    "content": [{ "type": "text", "text": error.to_string() }],
+                    "structuredContent": { "error": error },
+                    "isError": true
+                })),
                 // A tool-level failure is a successful call with isError set.
                 Err(message) => Ok(json!({
                     "content": [{ "type": "text", "text": message }],

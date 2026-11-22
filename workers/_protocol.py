@@ -1,0 +1,125 @@
+"""Shared worker-side JSON lines transport for trusted, isolated engine installs."""
+
+import json
+import sys
+from contextlib import redirect_stdout
+from threading import Lock
+
+_PROTOCOL = 1
+_FRAME_BYTES = 1024 * 1024
+
+
+def _send(stream, frame):
+    data = json.dumps(frame, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    if len(data.encode("utf-8")) > _FRAME_BYTES:
+        raise ValueError("worker frame exceeds the control message limit")
+    stream.write(data + "\n")
+    stream.flush()
+
+
+def _receive():
+    data = sys.stdin.buffer.readline(_FRAME_BYTES + 2)
+    if not data.endswith(b"\n") or len(data) > _FRAME_BYTES + 1:
+        raise ValueError("missing, truncated or oversized host frame")
+    frame = json.loads(data)
+    if not isinstance(frame, dict):
+        raise ValueError("a host frame must be a JSON object")
+    return frame
+
+
+class _Inference:
+    def __init__(self, stream):
+        self.stream = stream
+        self.lock = Lock()
+        self.calls = 0
+        self.failed = False
+
+    def __call__(self, request, purpose="semantic_work"):
+        with self.lock:
+            if self.failed:
+                raise RuntimeError("host inference is unavailable for this invocation")
+            try:
+                return self._call(request, purpose)
+            except Exception:
+                self.failed = True
+                raise
+
+    def _call(self, request, purpose):
+        self.calls += 1
+        call_id = f"call-{self.calls}"
+        _send(
+            self.stream,
+            {"type": "infer", "id": call_id, "purpose": purpose, "request": request},
+        )
+        reply = _receive()
+        if reply.get("type") != "inference_result" or reply.get("id") != call_id:
+            raise RuntimeError("mismatched host inference response")
+        if reply.get("error") is not None or not isinstance(
+            reply.get("response"), dict
+        ):
+            raise RuntimeError("host inference failed")
+        return reply["response"]
+
+
+def _deny_network(event, _args):
+    if event in {
+        "socket.connect",
+        "socket.getaddrinfo",
+        "socket.gethostbyname",
+        "socket.gethostbyaddr",
+        "socket.sendto",
+        "socket.sendmsg",
+    }:
+        raise RuntimeError("worker network access must use the host inference broker")
+
+
+def serve(*, backend, revision, library_version, model_limits, execute):
+    """Serve one canonical semantic filter and correlate all model callbacks."""
+    protocol_stream = sys.stdout
+    sys.addaudithook(_deny_network)
+    with redirect_stdout(sys.stderr):
+        _send(
+            protocol_stream,
+            {
+                "type": "hello",
+                "protocol": _PROTOCOL,
+                "backend": backend,
+                "backend_version": revision,
+                "adapter_version": "1",
+                "library_version": library_version(),
+                "operators": ["semantic_filter"],
+                "min_models": model_limits[0],
+                "max_models": model_limits[1],
+            },
+        )
+        run = _receive()
+        invocation = run["invocation"]
+        infer = _Inference(protocol_stream)
+        try:
+            if (
+                run.get("type") != "run"
+                or run.get("protocol") != _PROTOCOL
+                or run.get("operator") != "semantic_filter"
+            ):
+                raise ValueError("unsupported worker request")
+            kept_ids, details = execute(run, infer)
+            if infer.failed:
+                raise RuntimeError("inference failed during engine execution")
+            _send(
+                protocol_stream,
+                {
+                    "type": "result",
+                    "invocation": invocation,
+                    "kept_ids": kept_ids,
+                    "details": details,
+                },
+            )
+        except Exception as error:
+            _send(
+                protocol_stream,
+                {
+                    "type": "failed",
+                    "invocation": invocation,
+                    "reason": f"{type(error).__name__}: {str(error)[:512]}",
+                },
+            )

@@ -222,10 +222,7 @@ impl BudgetLedger {
         model_id: Option<&str>,
     ) -> Result<Reservation, BudgetError> {
         validate_estimate(estimated)?;
-        let estimated_dollars = self
-            .pricing
-            .as_ref()
-            .map(|pricing| pricing.cost_dollars(model_id, &estimated));
+        let estimated_dollars = self.price_cost(model_id, &estimated);
         let mut inner = self.inner.lock().expect("budget ledger lock poisoned");
         self.check_allowances(&inner, estimated, estimated_dollars)?;
         inner.sequence += 1;
@@ -337,11 +334,22 @@ impl BudgetLedger {
         entry.receipt_hash = Some(receipt.receipt_hash.clone());
         entry.observed = receipt.cost;
         entry.cpu_observed = receipt.cpu_time_observation == ObservationAvailability::Observed;
-        entry.observed_dollars = self
-            .pricing
-            .as_ref()
-            .map(|pricing| pricing.cost_dollars(receipt.model_id.as_deref(), &receipt.cost));
+        entry.observed_dollars = self.price_cost(receipt.model_id.as_deref(), &receipt.cost);
         Ok(())
+    }
+
+    pub(crate) fn model_price(&self, model_id: &str) -> Option<&crate::costs::ModelPricing> {
+        self.pricing
+            .as_ref()
+            .and_then(|pricing| pricing.models.get(model_id))
+    }
+
+    fn price_cost(&self, model_id: Option<&str>, cost: &CostEstimate) -> Option<f64> {
+        let pricing = self.pricing.as_ref()?;
+        if model_id.is_some_and(|id| !pricing.models.contains_key(id)) {
+            return None;
+        }
+        Some(pricing.cost_dollars(model_id, cost))
     }
 
     /// Release a reservation whose outcome is unknown. Its estimated exposure
@@ -552,7 +560,7 @@ fn check_axis(
     Ok(())
 }
 
-fn validate_estimate(cost: CostEstimate) -> Result<(), BudgetError> {
+pub(crate) fn validate_estimate(cost: CostEstimate) -> Result<(), BudgetError> {
     let values = [
         cost.prompt_tokens,
         cost.completion_tokens,

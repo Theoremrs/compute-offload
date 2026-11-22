@@ -1,0 +1,22 @@
+[project]
+name = "compute-offload-palimpzest-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["palimpzest", "torch"]
+
+[tool.uv.sources]
+palimpzest = { git = "https://github.com/mitdbg/palimpzest", rev = "807ed301c4d2457ef304647e6095184556bd1e83" }
+
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv]
+package = false
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]

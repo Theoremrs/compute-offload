@@ -1,0 +1,15 @@
+[project]
+name = "compute-offload-lotus-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["lotus-ai", "pandas>=2,<3"]
+
+[tool.uv.sources]
+lotus-ai = {git = "https://github.com/lotus-data/lotus.git", rev = "aa81339c813e828bc2e4f51d4209a853c81ce7a2"}
+
+[tool.uv]
+package = false
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]

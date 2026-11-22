@@ -364,7 +364,7 @@ fn real_binary_supports_native_mrtr_input_required_and_retry() {
                 "inputResponses": {
                     "write": {
                         "role": "assistant",
-                        "content": {"type": "text", "text": "done"},
+                        "content": {"type": "text", "text": "false"},
                         "model": "fixture"
                     }
                 }
@@ -372,6 +372,10 @@ fn real_binary_supports_native_mrtr_input_required_and_retry() {
         }),
     );
     assert_eq!(resumed["result"]["isError"], false);
+    assert_eq!(
+        resumed["result"]["structuredContent"]["receipts"][0]["output"]["content"]["text"],
+        "false"
+    );
     let totals = live_call(
         &mut stdin,
         &mut stdout,
@@ -516,4 +520,263 @@ fn real_binary_mixed_parents_quality_block_and_evidence_labels_match_library() {
     assert_eq!(route["omissions"].as_array().unwrap().len(), 0);
     drop(stdin);
     assert!(wait_bounded(&mut child).success());
+}
+
+#[test]
+fn durable_mcp_frontier_reopens_and_rejects_wrong_scope_invalid_replies_and_replays() {
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().expect("new checkpoint fixture");
+    let root = directory.path();
+    let pending = checkpoint_call(
+        root,
+        "execute_plan",
+        json!({
+            "session_id": "durable-session",
+            "operations": [
+                {"operation_id": "write", "kind": "neural_synthesis",
+                 "interpretation": {"synthesis_output_schema": {"type": "boolean"}}},
+                {"operation_id": "review", "kind": "neural_synthesis",
+                 "input_key": {"first_reply": {"$from": "write", "path": ""}}}
+            ]
+        }),
+    );
+    let pending = &pending["structuredContent"];
+    assert!(pending["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("original session_id"));
+    assert_eq!(
+        pending["requests"][0]["output_schema"],
+        json!({"type": "boolean"})
+    );
+    let first_handle = &pending["request_state"];
+    assert!(first_handle
+        .as_str()
+        .unwrap()
+        .starts_with("offload-checkpoint:1:"));
+
+    let wrong_scope = checkpoint_call(
+        root,
+        "checkpoint_status",
+        json!({"session_id": "another-session", "request_state": first_handle}),
+    );
+    assert_eq!(
+        wrong_scope["structuredContent"]["error"]["code"],
+        "scope_mismatch"
+    );
+
+    let invalid = checkpoint_call(
+        root,
+        "resume_plan",
+        json!({
+            "session_id": "durable-session", "request_state": first_handle,
+            "results": [{"operation_id": "write", "output": "wrong shape"}]
+        }),
+    );
+    assert_eq!(invalid["isError"], true);
+    assert_eq!(
+        invalid["structuredContent"]["error"]["detail"]["error"],
+        "invalid_output"
+    );
+
+    let next = checkpoint_call(
+        root,
+        "resume_plan",
+        json!({
+            "session_id": "durable-session", "request_state": first_handle,
+            "results": [{"operation_id": "write", "output": false}]
+        }),
+    );
+    let next = &next["structuredContent"];
+    assert_eq!(next["requests"][0]["operation_id"], "review");
+    let next_handle = &next["request_state"];
+    assert_ne!(first_handle, next_handle);
+
+    let recovered = checkpoint_call(
+        root,
+        "checkpoint_status",
+        json!({"session_id": "durable-session", "request_state": first_handle}),
+    );
+    assert_eq!(
+        recovered["structuredContent"]["value"]["request_state"],
+        *next_handle
+    );
+
+    let replay = checkpoint_call(
+        root,
+        "resume_plan",
+        json!({
+            "session_id": "durable-session", "request_state": first_handle,
+            "results": [{"operation_id": "write", "output": true}]
+        }),
+    );
+    assert_eq!(replay["structuredContent"]["error"]["code"], "stale");
+
+    let finished = checkpoint_rpc(
+        root,
+        json!({
+            "name": "execute_plan",
+            "_meta": {"protocolVersion": "2026-07-28"},
+            "arguments": {"session_id": "durable-session"},
+            "requestState": next_handle,
+            "inputResponses": {"review": {
+                "model": "test-model", "role": "assistant",
+                "content": {"type": "text", "text": "reviewed"}
+            }}
+        }),
+    );
+    let run = &finished["structuredContent"];
+    assert_eq!(run["receipts"][0]["output"], false);
+    assert_eq!(run["receipts"][1]["output"]["content"]["text"], "reviewed");
+
+    let stored = checkpoint_call(
+        root,
+        "checkpoint_status",
+        json!({"session_id": "durable-session", "request_state": first_handle}),
+    );
+    assert_eq!(stored["structuredContent"]["status"], "finished");
+    assert_eq!(stored["structuredContent"]["value"]["value"], *run);
+}
+
+#[test]
+fn native_mrtr_validates_the_json_value_after_reopening_the_frontier() {
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    for root in [None, Some(directory.path())] {
+        let pending = stdio_call(
+            root,
+            json!({
+                "name": "execute_plan",
+                "_meta": {"protocolVersion": "2026-07-28"},
+                "arguments": {
+                    "session_id": "schema-sampling",
+                    "operations": [
+                        {"operation_id": "boolean", "kind": "neural_synthesis",
+                         "interpretation": {"synthesis_output_schema": {"type": "boolean"}}},
+                        {"operation_id": "object", "kind": "neural_synthesis",
+                         "interpretation": {"synthesis_output_schema": {"type": "object"}}}
+                    ],
+                },
+            }),
+        );
+        assert_eq!(pending["resultType"], "input_required");
+        assert_eq!(
+            pending["inputRequests"]["boolean"]["params"]["_meta"]["outputSchema"],
+            json!({"type": "boolean"})
+        );
+
+        let mut retry = json!({
+            "name": "execute_plan",
+            "_meta": {"protocolVersion": "2026-07-28"},
+            "arguments": {"session_id": "schema-sampling"},
+            "requestState": pending["requestState"],
+            "inputResponses": {
+                "boolean": {
+                    "model": "fixture", "role": "assistant",
+                    "content": {"type": "text", "text": "not JSON"}
+                },
+                "object": {
+                    "model": "fixture", "role": "assistant",
+                    "content": [{"type": "text", "text": "{\"items\": []}"}]
+                }
+            },
+        });
+        assert_eq!(stdio_call(root, retry.clone())["isError"], true);
+        retry["inputResponses"]["boolean"]["content"]["text"] = json!("false");
+
+        let resumed = stdio_call(root, retry);
+        assert_eq!(resumed["isError"], false, "{resumed}");
+        let receipts = resumed["structuredContent"]["receipts"].as_array().unwrap();
+        let output = |id: &str| {
+            &receipts
+                .iter()
+                .find(|receipt| receipt["operation_id"] == id)
+                .unwrap()["output"]
+        };
+        assert_eq!(output("boolean"), &json!(false));
+        assert_eq!(output("object"), &json!({"items": []}));
+    }
+}
+
+#[test]
+fn temporal_schedule_has_the_same_status_through_stdio_and_the_library() {
+    use compute_offload::executors::{execute_operations, temporal};
+    use compute_offload::{Operation, PlannerConfig};
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let operation = json!({
+        "operation_id": "schedule",
+        "kind": "constraint_optimize",
+        "input_key": {
+            "template": "temporal",
+            "tasks": [{"id": "review", "duration": 2, "eligible_agents": ["local"], "pinned_start": 1}],
+            "agents": [{"id": "local", "capacity": 1, "availability": [{"start": 1, "end": 5}]}],
+            "horizon": 5
+        }
+    });
+    let plan = execute_operations(
+        vec![serde_json::from_value::<Operation>(operation.clone()).unwrap()],
+        None,
+        PlannerConfig::default(),
+    );
+    let result = checkpoint_call(
+        directory.path(),
+        "execute_plan",
+        json!({"operations": [operation]}),
+    );
+    assert_eq!(result["isError"], false, "{result}");
+    let receipt = &result["structuredContent"]["receipts"][0];
+    assert_eq!(receipt["output"], plan.receipts[0].output);
+    assert_eq!(receipt["evidence"], json!(plan.receipts[0].evidence));
+    if temporal::ARIES_AVAILABLE {
+        assert_eq!(receipt["output"]["status"], "optimal");
+        assert_eq!(receipt["output"]["objective"]["makespan"], 3);
+    } else {
+        assert_eq!(receipt["output"]["status"], "unavailable");
+    }
+}
+
+fn checkpoint_call(root: &std::path::Path, name: &str, arguments: Value) -> Value {
+    checkpoint_rpc(
+        root,
+        serde_json::json!({"name": name, "arguments": arguments}),
+    )
+}
+
+fn checkpoint_rpc(root: &std::path::Path, params: Value) -> Value {
+    stdio_call(Some(root), params)
+}
+
+fn stdio_call(checkpoint_root: Option<&std::path::Path>, params: Value) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_offload-mcp"));
+    if let Some(root) = checkpoint_root {
+        command.env("OFFLOAD_CHECKPOINT_DIR", root);
+    } else {
+        command.env_remove("OFFLOAD_CHECKPOINT_DIR");
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn fresh offload-mcp process");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": params
+            })
+        )
+        .unwrap();
+    }
+    let output = wait_with_output_bounded(child);
+    assert!(output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(response["result"].is_object(), "{response}");
+    response["result"].clone()
 }
