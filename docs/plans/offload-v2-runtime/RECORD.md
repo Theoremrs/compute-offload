@@ -109,8 +109,52 @@ five tests. Cargo formatting, Ruff and `git diff --check` passed.
 The adapters support the bounded text-filter profile. LOTUS cascade
 calibration, other semantic operators and a held-out evaluation using a live
 provider remain open. The filtered row materialization is supplied by the host.
-Durable restart and reconciliation of already-dispatched worker calls, Linux
-worker qualification and downstream MCP execution remain open.
+Downstream MCP execution, late provider settlement and host-level budget
+restoration remain open.
+
+## Durable semantic attempts
+
+The public Rust filter API offers a filesystem-backed execution path keyed
+by authenticated scope, plan revision, fragment and invocation. The store
+holds one lock per attempt, binds the materialization and profile, and
+commits each reservation before dispatch and each observed receipt before
+replying to the worker. A retry returns the committed result or reports an
+interrupted attempt without repeating provider work.
+
+[Semantic worker tests](../../../tests/semantic_workers.rs) exercise
+committed replay, scoped lookup, changed input, simultaneous requests and
+a coordinator subprocess exiting during its second provider callback. The
+first receipt and the second unresolved reservation survive the exit.
+Attempt-local recovery covers part of W2, W4 and W8. Active-plan revision
+enforcement, cross-attempt budget restoration and provider-side settlement
+remain host integration gates.
+
+The supplied v2.1 architecture also identifies W9 as an explicit upstream
+integration of Theorem and RustyRedDB equality behavior. W9 still needs
+public adapter and parity evidence for the standalone runtime.
+
+## PR #2 continuation on Linux
+
+- Rust 1.96.1 on an x86_64 Sprite passed 242 tests with the Aries profile.
+  The focused worker, MCP and architecture-ledger suites passed under the
+  exact-only profile. The worker and external SMT integration tests use
+  separately installed executables.
+- Native MCP synthesis now decodes schema-constrained values from correlated
+  sampling replies. Fresh-process tests cover durable and portable retries,
+  malformed JSON, boolean false and object results. Durable fallback
+  instructions name the original session.
+- The standalone Aries validator accepts assignments beyond the backend's
+  model-building limit. A real pinned solver fixture exercises an incumbent
+  with slack in the callback objective. The planner preserves observed
+  timing and retains the native route's declared quality.
+- The locked Linux LOTUS environment passed its three Python process tests
+  with controlled inference. The locked Linux Palimpzest process sent its
+  manifest but timed out during dependency imports before its first
+  inference callback. Full Linux worker qualification and live-provider
+  evaluation remain open.
+- The prior GitHub stable matrix ran out of disk while compiling the
+  benchmark workspace. The test job now disables debug information for test
+  artifacts and retains the existing profile and benchmark checks.
 
 ## Remaining acceptance boundaries
 
@@ -119,7 +163,10 @@ worker qualification and downstream MCP execution remain open.
   commit, shared recursive budgets, durable cache invalidation, and adaptive
   replanning remain open. The corpus adapter is filesystem-backed. Rusty Red
   query integration and live-provider worker qualification remain open.
+  A synthesis result exceeding the checkpoint record limit still needs
+  an artifact-backed recovery path.
 - Native Aries is qualified locally. Theorem's live scheduling entry points,
   host leases, rollout and retirement of the embedded adapter are pending.
+  The Git-only dependency also remains a crates.io release gate.
 - The remaining v2 work packages and their acceptance gates are retained in
   the ledger.

@@ -1,5 +1,5 @@
 {
-  "architecture_version": "2.0",
+  "architecture_version": "2.1",
   "requirements": {
     "CO-OWN-01": {
       "title": "Standalone ownership",
@@ -592,21 +592,27 @@
       ],
       "status": "partial",
       "implementation": [
+        "src/workers/attempt.rs",
         "src/resumable/checkpoint.rs",
         "src/resumable.rs",
         "bins/offload-mcp.rs"
       ],
       "acceptance_tests": [
+        "tests/semantic_workers.rs::durable_attempts::recovers_completed_and_uncertain_calls_after_coordinator_exit",
         "tests/durable_runtime.rs::durable_runtime_reopens_real_corpus_and_preserves_progress_when_a_process_dies",
         "tests/mcp_stdio.rs::durable_mcp_frontier_reopens_and_rejects_wrong_scope_invalid_replies_and_replays"
       ],
       "evidence": [
         {
           "class": "filesystem_restart_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#durable-semantic-attempts"
+        },
+        {
+          "class": "filesystem_restart_integration",
           "path": "docs/plans/offload-v2-runtime/RECORD.md"
         }
       ],
-      "remaining": "A process loss during resumed execution preserves previously committed progress and prevents automatic redispatch. Propagating cancellation to external workers and reconciling late or uncertain provider outcomes remain open.",
+      "remaining": "Synthesis progress and semantic filter reservations survive coordinator loss without automatic redispatch. External cancellation and late provider settlement remain open.",
       "next_gate": "W2 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T05",
@@ -815,19 +821,25 @@
       ],
       "status": "partial",
       "implementation": [
+        "src/workers/attempt.rs",
         "spec/SPEC-SEMANTIC-WORKER-v1.md",
         "src/workers.rs"
       ],
       "acceptance_tests": [
+        "tests/semantic_workers.rs::durable_attempts::recovers_completed_and_uncertain_calls_after_coordinator_exit",
         "tests/semantic_workers.rs::rejects_stale_output_unknown_rows_and_repeated_broker_call_ids"
       ],
       "evidence": [
+        {
+          "class": "filesystem_restart_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#durable-semantic-attempts"
+        },
         {
           "class": "local_runtime_tests",
           "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
         }
       ],
-      "remaining": "The bounded filter uses versioned JSON and attempt-local rejection of stale results and repeated calls. Durable worker checkpointing and cross-restart billing reconciliation remain open.",
+      "remaining": "Committed filter results reopen from versioned records. Interrupted attempts retain reservations and receipts and refuse same-attempt replay. Cross-attempt billing settlement and downstream worker wiring remain open.",
       "next_gate": "W4 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T05"
@@ -1912,7 +1924,8 @@
       "remaining": "a general research session does not start Julia, R, Stan and every learned verifier merely because those adapters are installed.",
       "next_gate": "W12 acceptance in docs/architecture.md",
       "acceptance_cases": [
-        "T30"
+        "T30",
+        "T33"
       ]
     },
     "CO-EQ-01": {
@@ -1976,9 +1989,9 @@
       ]
     },
     "CO-EQ-04": {
-      "title": "Existing-engine reuse and identity",
+      "title": "Upstream integration and identity",
       "requirement_version": "2.0",
-      "text": "The adapters MUST preserve applicable Rusty Red semantics and bind rule packs, schema, assumptions, graph/registry revisions and cost model. Acceptance: stale identities are rejected or recomputed; a general operation graph is never silently interpreted as Rusty Red query IR.",
+      "text": "The standalone adapters MUST migrate or integrate existing Theorem/RustyRed equality behavior without an untracked duplicate implementation, preserve applicable semantics and bind rule packs, schema, assumptions, graph/registry revisions and cost model. Acceptance: a standalone public operation invokes an actual engine, Theorem parity fixtures agree where semantics overlap, stale identities are rejected or recomputed, and a general operation graph is never silently interpreted as Rusty Red query IR.",
       "owner": "rewrite/solver maintainers",
       "work_package": "W9",
       "dependencies": [
@@ -1989,7 +2002,7 @@
       "implementation": [],
       "acceptance_tests": [],
       "evidence": [],
-      "remaining": "stale identities are rejected or recomputed; a general operation graph is never silently interpreted as Rusty Red query IR.",
+      "remaining": "Qualify direct standalone equality adapters and Theorem parity fixtures. The standalone Datalog dependency does not expose a general equality operation.",
       "next_gate": "W9 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T23"
@@ -2432,20 +2445,26 @@
       ],
       "status": "partial",
       "implementation": [
+        "src/workers/attempt.rs",
         "src/workers.rs",
         "src/workers/inference.rs"
       ],
       "acceptance_tests": [
+        "tests/semantic_workers.rs::durable_attempts::recovers_completed_and_uncertain_calls_after_coordinator_exit",
         "tests/semantic_workers.rs::rejects_stale_output_unknown_rows_and_repeated_broker_call_ids",
         "tests/semantic_workers.rs::retains_an_uncertain_provider_charge_without_creating_a_negative_result"
       ],
       "evidence": [
         {
+          "class": "filesystem_restart_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#durable-semantic-attempts"
+        },
+        {
           "class": "local_runtime_tests",
           "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
         }
       ],
-      "remaining": "The filter correlates plan, attempt and nested calls, rejects repeated call IDs and retains unsettled charges in the parent ledger. Durable reconciliation across coordinator restart and superseded runs remains open.",
+      "remaining": "Per-attempt commitments and paid or uncertain calls survive process loss. Active-plan revision fencing and shared ledger reconstruction or late settlement across separate attempts remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T31"
@@ -2740,12 +2759,18 @@
         "spec/SPEC-PLANNER-CONTRACT-v1.md"
       ],
       "acceptance_tests": [
+        "tests/semantic_workers.rs::pinned_lotus_executes_through_the_rust_front_door",
+        "tests/semantic_workers.rs::pinned_abacus_samples_competing_implementations_through_the_rust_front_door",
         "tests/planner_contracts.rs",
         "tests/durable_runtime.rs::durable_runtime_reopens_real_corpus_and_preserves_progress_when_a_process_dies",
         "tests/mcp_stdio.rs::durable_mcp_frontier_reopens_and_rejects_wrong_scope_invalid_replies_and_replays",
         "tests/aries_schedule.rs::standalone_front_doors_preserve_temporal_status_and_evidence"
       ],
       "evidence": [
+        {
+          "class": "installed_workers_controlled_inference",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        },
         {
           "class": "fixture_contract",
           "path": "docs/plans/planner-contracts/RECORD.md"
@@ -2759,7 +2784,7 @@
           "path": "docs/plans/offload-v2-runtime/RECORD.md"
         }
       ],
-      "remaining": "The ledger distinguishes fixture and contract tests, real filesystem/process-restart tests and the real standalone Aries backend. Semantic worker integration, downstream migration and evaluated workload results still require separate evidence.",
+      "remaining": "The ledger distinguishes fixture and contract tests, real filesystem/process-restart tests and the real standalone Aries backend. Installed semantic engines have controlled-inference evidence. Live provider, downstream migration and evaluated workload results still require separate evidence.",
       "next_gate": "W1 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T20"
@@ -2832,6 +2857,7 @@
       "title": "Contract parity",
       "required_evidence": "Equivalent public library and MCP requests; version rejection; typed error and result parity.",
       "principal_requirements": [
+        "CO-EVID-05",
         "CO-OWN-01",
         "CO-OWN-02",
         "CO-OWN-03",
@@ -2873,6 +2899,7 @@
       "title": "Runtime restart",
       "required_evidence": "Real registered native, corpus and semantic services after persist/process restart; pending result validation.",
       "principal_requirements": [
+        "CO-EVID-05",
         "CO-RUN-01",
         "CO-RUN-02",
         "CO-RUN-06",
@@ -3094,6 +3121,7 @@
       "title": "Historical evidence",
       "required_evidence": "Inspect an old answer after compaction, changed extraction and corrected entity identity.",
       "principal_requirements": [
+        "CO-EVID-05",
         "CO-INC-05",
         "CO-DATA-02",
         "CO-DATA-05",
@@ -3172,6 +3200,7 @@
       "title": "Performance and deployment",
       "required_evidence": "Cold/warm startup, compilation, transfer, kernel, checking and final response; optional runtime activation and measured port parity.",
       "principal_requirements": [
+        "CO-STAT-04",
         "CO-PERF-01",
         "CO-PERF-02",
         "CO-PERF-03"
@@ -3276,7 +3305,7 @@
       "dependencies": [
         "W8"
       ],
-      "exit_gate": "W8 contracts; reuse current Rusty Red APIs, validate lowering/explanations and cvc5 candidate grammar/specification."
+      "exit_gate": "W8 contracts; **port/connect Theorem/RustyRed equality engines to standalone** with public-API parity and explicit dependency boundaries; validate lowering/explanations and cvc5 candidate grammar/specification."
     },
     "W10": {
       "title": "Incremental evidence",

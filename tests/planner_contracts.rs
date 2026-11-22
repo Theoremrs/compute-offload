@@ -407,10 +407,12 @@ fn check_ledger_acceptance_cases(architecture: &str, ledger: &Value) {
         rows.clone().count(),
         "every acceptance case must have a ledger entry"
     );
+    let mut ids = std::collections::BTreeSet::new();
     for row in rows {
         let (heading, evidence) = row.split_once(" | ").unwrap();
         let (id, title) = heading.split_once(' ').unwrap();
         let (required_evidence, _) = evidence.split_once(" | ").unwrap();
+        assert!(ids.insert(id), "{id} occurs twice in the architecture");
         let case = &cases[id];
         assert_eq!(case["title"], title, "{id}");
         assert_eq!(case["required_evidence"], required_evidence, "{id}");
@@ -451,7 +453,9 @@ fn check_ledger_catalog(architecture: &str, ledger: &Value) {
             .map(|rest| rest.split_once("** ").unwrap())
     });
     assert_eq!(declared.clone().count(), extensions.len());
+    let mut ids = std::collections::BTreeSet::new();
     for (id, boundary) in declared {
+        assert!(ids.insert(id), "{id} occurs twice in the architecture");
         let extension = &extensions[id];
         assert_eq!(extension["boundary"], boundary, "{id}");
         assert_eq!(extension["disposition"], "retained", "{id}");
@@ -463,10 +467,12 @@ fn check_ledger_work_packages(architecture: &str, ledger: &Value) {
     let packages = ledger["work_packages"].as_object().unwrap();
     let rows = architecture_table_rows(architecture, "### Work packages");
     assert_eq!(rows.clone().count(), packages.len());
+    let mut ids = std::collections::BTreeSet::new();
     for row in rows {
         let (heading, rest) = row.split_once(" | ").unwrap();
         let (id, title) = heading.split_once(' ').unwrap();
         let (_, exit_gate) = rest.split_once(" | ").unwrap();
+        assert!(ids.insert(id), "{id} occurs twice in the architecture");
         let package = &packages[id];
         assert_eq!(package["title"], title, "{id}");
         assert_eq!(package["exit_gate"], exit_gate, "{id}");

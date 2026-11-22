@@ -2,7 +2,7 @@
 
 Language-independent computation, evidence and capability support for Theorem and other hosts
 
-Version 2.0 • 21 November 2026
+Version 2.1 • 21 November 2026
 
 Status: revised architecture and implementation requirements. This document supersedes the supplied 13 November v1 baseline while preserving its 68 requirement identifiers, 20 acceptance cases and required integrations. New requirements describe target behavior, not implemented features. Implementation owners are roles, not assigned individuals. Document version 2.0 does not itself change any wire-schema version.
 
@@ -13,11 +13,11 @@ The [implementation record](plans/offload-v2-runtime/RECORD.md) and
 
 The primary objective is to increase the set of tasks a model-driven system can complete correctly under an explicit budget. Compute Offload supplies computation, problem preparation, evidence, verification and actionable feedback before, between and after model calls. Cost and latency remain measured objectives alongside correctness, coverage and uncertainty.
 
-This revision makes six changes:
+This revision makes six changes, with an ownership clarification in v2.1:
 
 1. Generalizes the architecture to language-independent contracts and polyglot engines. Rust is the existing coordinator implementation; it is not a requirement for engines, hosts or user tasks.
 2. Preserves direct LOTUS and Palimpzest/Abacus integration and the upstream Aries migration. Kani/Verus move to optional language-agent profiles rather than the shared general-purpose runtime.
-3. Corrects the equality-saturation baseline: egglog is already reached through rustyred-datalog, and Rusty Red has a separate egg-based query optimizer. The required work is supported integration and reuse.
+3. Corrects the equality-saturation ownership boundary: Theorem embeds `theorem-egraph` with a direct egglog dependency; standalone Compute Offload uses a distinct, RustyRedDB-hosted Datalog dependency that transitively reaches egglog but exposes no general-purpose equality operation. RustyRedDB separately hosts an egg-based query optimizer. The required work is an explicit upstream integration or migration, not merely enabling an existing Compute Offload capability.
 4. Adds incremental derived-view maintenance and cvc5 syntax-guided synthesis with explicit provenance, completeness, candidate-validation and invalidation contracts.
 5. Expands the capability catalog across Go, C/C++, JavaScript, Julia, R, Python, Lean and other compatible ecosystems, including CUE, HiGHS, FLINT/Arb and scientific/statistical workers.
 6. Updates the implementation baseline for merged W1 work and adds delivery gates for polyglot semantics, mathematical assurance, verification feedback and capability improvement.
@@ -40,7 +40,7 @@ Nine decisions govern the design.
 2. **Language-independent public semantics.** Contracts and conformance determine compatibility. Engines may be libraries, local/remote workers or compatible Wasm components written in any suitable language.
 3. **Preserved direct integrations.** Actual LOTUS and Palimpzest with Abacus remain required project deliverables and optional deployment dependencies. Porting selected algorithms does not replace those commitments.
 4. **Preserved Aries migration.** The existing Theorem scheduling/assignment behavior must be migrated with parity before its embedded implementation is retired. General action/HTN planning is a distinct extension.
-5. **Reuse existing equality machinery.** Expose the pure Rusty Red egglog engine and the separate egg-based query optimizer through supported adapters; do not build a duplicate general optimizer on the assumption that they are absent.
+5. **Migrate or integrate equality machinery into standalone Compute Offload.** Theorem owns embedded `theorem-egraph`/egglog integration; RustyRedDB hosts reusable equality crates, including a separate egg-based query optimizer. Neither repository location implies standalone Compute Offload has a first-class general equality capability. Qualify an upstream public adapter instead of duplicating or silently relying on Theorem internals.
 6. **One enclosing authority.** Run identities, budgets, capabilities, evidence, checkpoints and final acceptance remain coherent. An inner optimizer owns only its admitted fragment.
 7. **Actionable evidence and feedback.** Results retain what was asked, input interpretation, assumptions, scope and available witnesses/counterexamples/diagnostics. Integrity, feasibility, learned support and formal proof remain different claims.
 8. **Versioned maintenance and reuse.** Derived views, generated routines and checked results carry applicability conditions and invalidation dependencies. Freshness does not increase semantic certainty.
@@ -52,7 +52,7 @@ In this document, **MUST** defines an acceptance obligation. **SHOULD** permits 
 
 ## 2 Verified implementation baseline
 
-This revision checked the standalone repository at **dcec31bb9d73124997b3f98750b3535c7f6fdd02**, including its manifest and merged W1 execution record. Its default branch includes PR #1, closing a defined W1 slice after the earlier benchmark commit. The inspection also followed its RustyRedDB dependency at **bf6e58ef633de88ae6e0816a9ac43db0bce6b942**. These are source observations; this document update did not execute a fresh build, benchmark, solver integration or deployment. W1 test/CI results are reported by the repository record, not rerun here. [S29–S31]
+This revision checked standalone Compute Offload at **dcec31bb9d73124997b3f98750b3535c7f6fdd02**, including its manifest and merged W1 execution record. It traced the standalone Datalog dependency to RustyRedDB at **bf6e58ef633de88ae6e0816a9ac43db0bce6b942**, and independently inspected the embedded `compute-offload`, `datalog`, and `egraph` manifests plus the symbolic-engine ownership record in Theorem. Theorem and standalone are **different package graphs**, not interchangeable checkouts. These are source observations; this update did not execute a new build, benchmark, solver integration or deployment. W1 test/CI results are reported by the repository record, not rerun here. [S29–S31, S64]
 
 The original v1 inspected Compute Offload at fe791d696af99c33418ca57175ec320d85c71688 and Theorem at 0b6e97d34d8de94f1cff133d61c9c93c8c8b66d2. Theorem's embedded Aries behavior and the pinned upstream-library details remain historical migration inputs from that inspection, not a new claim about Theorem's current deployed head. Recheck both repositories at the cutover gate. [S01–S15]
 
@@ -64,16 +64,20 @@ The original v1 inspected Compute Offload at fe791d696af99c33418ca57175ec320d85c
 | Budget and evidence | In-process reservation/reconciliation and typed receipt evidence are implemented in W1. | Shared recursive/process-wide admission, live provider leases and complete optimizer/helper accounting. |
 | Cache | Producing evidence/quality/coverage are preserved; interpretation dependencies enter identity when declared. | Durable dependency invalidation, corrected entity identities and supported incremental maintenance. |
 | Resumption | Initial execution and resume can receive injected registry/planner services; state carries references and budget snapshots. | Real process restart with corpus, inference and worker services; stale/duplicate attempt recovery. |
-| Equality family | rustyred-datalog reaches rustyred-egraph using egglog 2.0.0. Rusty Red separately contains an egg-based query-saturation library. | Public general expression/query rewrite capabilities in Compute Offload; supported lowering and accurate assurance. |
+| Equality family | Theorem embeds `theorem-egraph` (direct egglog) behind `theorem-datalog`; standalone Compute Offload instead depends on RustyRedDB `rustyred-datalog` (transitive egglog), with no first-class general equality operation. RustyRedDB hosts a separate egg-based query optimizer that standalone does not import. | Port or integrate explicit, supported expression/query-rewrite adapters through the standalone public runtime; prove parity and assurance. |
 | Aries | Existing embedded Theorem scheduling adapter is a preserved migration input; W1 did not migrate it. | W3 native parity, public standalone execution and downstream adoption. |
 | LOTUS/Palimpzest | W1 explicitly leaves real semantic workers to W4. | Actual pinned libraries through the public runtime with accounting and failure semantics. |
 | Generic execution | CodeExec is a host executor seam; no generic executor is shipped in the inspected core. | An actual qualified execution profile, recovery and resource/capability enforcement. |
 
-### Equality machinery already present
+### Equality machinery: ownership versus reachability
 
-The Rusty Red pure engine exposes content-addressed rule packs, bounded saturation/extraction and a relational evaluator with typed witnesses and stratified-negation evidence. Its invocation-oriented API is not, by itself, a durable live retraction service.
+| Repository | Inspected ownership and dependency path | Standalone Compute Offload status |
+| --- | --- | --- |
+| Theorem | Embedded `compute-offload` depends on `theorem-datalog`, which depends on the local `theorem-egraph` crate with `egglog = 2.0.0`. Theorem's symbolic-engine record names these as discoverable homes. | **Not inherited** merely by importing or cloning the standalone repository. Migration/parity target. |
+| RustyRedDB | Public `rustyred-datalog` depends on `rustyred-egraph` (egglog); a **separate** `rustyred-query-saturate` crate uses a vendored egg implementation for query-plan rewrites. | Datalog is a direct dependency; the egglog evaluator is transitive. Query saturation is **not** a direct Compute Offload dependency. |
+| Standalone Compute Offload | Ships a Datalog executor, but no first-class general equality/saturation operation or import of `rustyred-query-saturate`. | **Integration pending**: explicit adapter, supported IR lowering, runtime registration, receipts and tests. |
 
-The separate rustyred-query-saturate crate uses a vendored egg-based library. Its saturate_query entry point accepts Rusty Red query IR, registries and a graph version; it enables explanations, uses resource limits and checks a rewrite replay before returning success. Its saturation configuration is disabled by default. The inspected Compute Offload manifest consumes rustyred-datalog, not that query optimizer as a general operation planner. Presence in a dependency repository, a reusable API, and actual integration through the public runtime are distinct statuses. [S30, S31]
+This is a repository/feature ownership distinction, not a claim that no egglog code runs while an existing Datalog operation executes. The Datalog evaluator may use egglog internally, but that does not make it a general-purpose equality optimization API. The RustyRedDB pure engine exposes content-addressed rule packs, bounded saturation/extraction and typed relational witnesses; its invocation-oriented API is not, by itself, a durable live retraction service. The separate query optimizer accepts Rusty Red query IR, registries and graph revision, with explanations and replay checks. Presence of those implementations in Theorem or RustyRedDB must not be reported as completed upstream Compute Offload integration. [S29–S31, S64]
 
 ### Historical correctness gaps and present disposition
 
@@ -382,7 +386,7 @@ The following catalog is retained architecture scope. **Existing** means inspect
 | Semantic corpus operations: extract, compare, join and rank evidence | Actual LOTUS and Palimpzest with Abacus | Committed, separate adapters and locked environments; retain CO-SEM-01–07. |
 | Temporal/resource scheduling | Migrate the existing Aries adapter; retain Pumpkin templates | Committed; fixed-task scheduling first, higher-level action planning remains EXT-03. |
 | Exact graph, set and rule queries | Existing Rusty Red Datalog, graph and set executors | Existing; reuse witness and closure semantics rather than duplicate them. |
-| Equivalent expression and query rewriting | Existing rustyred-egraph and rustyred-query-saturate | Selected integration work; different IRs and assurance boundaries, Section 13. |
+| Equivalent expression and query rewriting | Theorem-embedded egglog integration and external RustyRedDB `rustyred-egraph` / `rustyred-query-saturate` | Selected **upstream migration/integration**, not an existing standalone Compute Offload general capability; different IRs and assurance boundaries, Section 13. |
 | Incremental derived views | Differential Dataflow prototype; DBSP/Feldera alternative | Selected maintenance capability; one initial backend after a recorded selection gate, Section 14. |
 | Small function/predicate synthesis | cvc5 SyGuS | Selected; immutable specification, grammar checks and verification, Section 13. |
 | Incomplete structured problem validation | CUE worker or adapter | Selected; distinguish incomplete, conflicting and concrete values. |
@@ -452,9 +456,11 @@ Julia's Symbolics/ModelingToolkit/SciML profile supplies equation transformation
 
 ## 13 Equality rewriting and syntax-guided synthesis
 
-### Reuse the two existing equality interfaces
+### Integrate existing equality engines into the standalone runtime
 
-There are two existing entry points to preserve. The pure rustyred-egraph engine supports admitted rule packs, bounded schedules and expression extraction. Rustyred-query-saturate accepts Rusty Red query IR plus storage/query registries and graph revision. Compute Offload must lower only supported fragments into each; the operation DAG is not automatically equivalent to either backend IR. [S30, S31]
+Theorem currently embeds `theorem-egraph`/egglog through its local `theorem-datalog` path. Separately, RustyRedDB provides a publicly reusable `rustyred-egraph` pure engine and a distinct `rustyred-query-saturate` query optimizer. Standalone Compute Offload depends only on `rustyred-datalog` from that family; neither general equality rewrites nor query-plan saturation are exposed as standalone public operations merely through that dependency.
+
+There are two **candidate backend interfaces to integrate**: the pure RustyRedDB equality engine with admitted rule packs, bounded schedules and expression extraction, and the query-specific `rustyred-query-saturate` backend requiring Rusty Red query IR, registries and graph revisions. First establish semantics and parity against Theorem's embedded implementation; then qualify explicit public operators and their adapters in standalone Compute Offload. The standalone operation DAG is not automatically equivalent to either backend IR. [S29–S31, S64]
 
 The general rewrite adapter accepts a typed expression, semantic domain, rule-pack identity, assumptions, cost model and resource limits. The query adapter additionally binds source snapshots and registry identities. Both return a selected representation, stop reason, available explanation and assurance scope. A selected cheaper term is a proposal until actual execution confirms its runtime cost.
 
@@ -468,7 +474,7 @@ The existing query proof replay uses the same admitted rewrite library and assoc
 
 **CO-EQ-03 Bounded search.** Rewriting MUST enforce node, iteration, time and memory allowances and return the actual stop reason. Acceptance: a bounded best candidate is not reported as a fixed point or globally optimal plan when the search was truncated.
 
-**CO-EQ-04 Existing-engine reuse and identity.** The adapters MUST preserve applicable Rusty Red semantics and bind rule packs, schema, assumptions, graph/registry revisions and cost model. Acceptance: stale identities are rejected or recomputed; a general operation graph is never silently interpreted as Rusty Red query IR.
+**CO-EQ-04 Upstream integration and identity.** The standalone adapters MUST migrate or integrate existing Theorem/RustyRed equality behavior without an untracked duplicate implementation, preserve applicable semantics and bind rule packs, schema, assumptions, graph/registry revisions and cost model. Acceptance: a standalone public operation invokes an actual engine, Theorem parity fixtures agree where semantics overlap, stale identities are rejected or recomputed, and a general operation graph is never silently interpreted as Rusty Red query IR.
 
 ### cvc5 synthesis
 
@@ -684,7 +690,7 @@ The [requirements ledger](requirements.json) maps each requirement and acceptanc
 | W6 Downstream cutover | Theorem host and domain-pack maintainers. MIG-01–05, VAL-03–05. | Relevant W2–W5 gates. Run both demonstrations, independent-host conformance, rollout/rollback and duplicate retirement. |
 | W7 Learning and refinement | Policy/encoder owner with core maintainer. LEARN-01–03. | Versioned receipts from W1 onward; promotion depends on W6 evaluation. Retain reusable procedures and bounded learned selection in the full delivery scope. |
 | W8 Polyglot and problem contracts | Runtime/adapter maintainers. CAP-01–04, POLY-01–06, PERF-01–03. | W1/W2 services and schemas; manifest negotiation, cross-language value fidelity, attempt reconciliation and on-demand profiles. |
-| W9 Equality and synthesis | Rewrite/solver maintainers. EQ-01–04, SYN-01–05. | W8 contracts; reuse current Rusty Red APIs, validate lowering/explanations and cvc5 candidate grammar/specification. |
+| W9 Equality and synthesis | Rewrite/solver maintainers. EQ-01–04, SYN-01–05. | W8 contracts; **port/connect Theorem/RustyRed equality engines to standalone** with public-API parity and explicit dependency boundaries; validate lowering/explanations and cvc5 candidate grammar/specification. |
 | W10 Incremental evidence | Corpus/maintenance maintainers. INC-01–06 with CACHE-03/04. | W2 durable snapshots and W8 identities; backend selection gate, retractions, alternative supports, completeness and historical evidence. |
 | W11 Verification and repair | Verification/controller owners. VER-01–06, PERF-04. | W8 contracts plus installed engines; fixed acceptance conditions, useful counterexamples, bounded repair and claim support. |
 | W12 General mathematical and specialist profiles | Adapter/domain maintainers. NUM-01–04, STAT-01–04; catalog dispositions in Section 12. | W8/W11 boundaries. Qualify selected initial adapters; retain optional scientific/statistical/formal profiles with explicit activation and evaluation gates. |
@@ -696,11 +702,11 @@ Every short ID in this table has the `CO-` prefix. Cross-cutting requirements re
 
 | Test | Required evidence | Principal requirements |
 | --- | --- | --- |
-| T01 Contract parity | Equivalent public library and MCP requests; version rejection; typed error and result parity. | OWN-01–03, IR-01, MIG-05 |
+| T01 Contract parity | Equivalent public library and MCP requests; version rejection; typed error and result parity. | OWN-01–03, IR-01, EVID-05, MIG-05 |
 | T02 Mixed bindings | Exact and neural parents, nested/array values, false/zero/null, forced injection/truncation and persisted resume. | IR-02, RUN-02, CTX-01 |
 | T03 Quality enforcement | No qualifying candidate; explicit degraded policy; raw confidence kept separate from observed outcome. | PLAN-01, EVID-01/04 |
 | T04 Cache correctness | Changed source/prompt/model/schema/scope, uncertain hit, partial negative and corrected entity merge. | DATA-02/05, CACHE-01–04 |
-| T05 Runtime restart | Real registered native, corpus and semantic services after persist/process restart; pending result validation. | RUN-01/02/06, SEM-06 |
+| T05 Runtime restart | Real registered native, corpus and semantic services after persist/process restart; pending result validation. | RUN-01/02/06, SEM-06, EVID-05 |
 | T06 Corpus scale and coverage | Corpus beyond prompt capacity; bounded reads; stable citations; raw evidence absent from graph; denied/stale handles. | DATA-01–05, EVID-02/03 |
 | T07 LOTUS front door | Real pinned library, supported lazy fragment, lineage, scoped settings and paid calibration accounting. | SEM-01/03/04/07, PLAN-02/06 |
 | T08 Abacus front door | Real competing implementations, honored configuration, sampling expense, selected plan and held-out measurements. | SEM-02/03/04, PLAN-02/06 |
@@ -721,14 +727,14 @@ Every short ID in this table has the `CO-` prefix. Cross-cutting requirements re
 | T23 Equality integration | Existing engine through public entry point, supported query/expression lowering, replay, stale snapshots, effect refusal and bounded stop reasons. | EQ-01–04 |
 | T24 Synthesis and reuse | Fixed grammar/specification; wrong-grammar candidate; universal counterexample; unknown vs no-solution; dependency invalidation. | SYN-01–05 |
 | T25 Incremental maintenance | Insertions, deletions, corrections, cycles, alternative supports, duplicate/out-of-order updates and restart compared with fresh evaluation. | INC-01–04/06 |
-| T26 Historical evidence | Inspect an old answer after compaction, changed extraction and corrected entity identity. | INC-05, DATA-02/05, CACHE-03/04 |
+| T26 Historical evidence | Inspect an old answer after compaction, changed extraction and corrected entity identity. | INC-05, DATA-02/05, CACHE-03/04, EVID-05 |
 | T27 Check-and-repair | Actual failed obligation and counterexample drive revision without changing acceptance; repeated attempts stop under one budget. | VER-01–05 |
 | T28 Grounded answer checking | Exact claim mismatch, unsupported textual claim, missing retrieval, contradictory source and verifier outage remain distinct. | VER-06, EVID-01–04 |
 | T29 Numerical fidelity | Feasible-at-timeout vs optimal, domain conditions, residuals, unit mismatch and containment-preserving interval serialization. | NUM-01–04 |
 | T30 Statistical/scientific profiles | Conditional probabilities, correlated sources, diagnostic failure, numerical vs statistical uncertainty and unresolved causal queries. | STAT-01–04 |
 | T31 Execution/recovery | Worker crash after paid call, late superseded result, trap vs yield, host-call cancellation and preserved uncertain exposure. | POLY-03–06, RUN-01/02/06/07 |
 | T32 Transfer and relational lowering | Arrow types/lineage/scope; unsupported Substrait extension; no implicit conversion of an overall operation graph into relational IR. | POLY-01/02/06, IR-03/04 |
-| T33 Performance and deployment | Cold/warm startup, compilation, transfer, kernel, checking and final response; optional runtime activation and measured port parity. | PERF-01–03 |
+| T33 Performance and deployment | Cold/warm startup, compilation, transfer, kernel, checking and final response; optional runtime activation and measured port parity. | PERF-01–03, STAT-04 |
 | T34 General-purpose capability | Non-programming task completed through interpretation, engine selection, checking and final answer; cost includes failed attempts. | CAP-01–04, VER-01–06, PERF-04 |
 | T35 Specialist boundaries | Lean statement/axiom identity; a language-agent verifier is optional; a rule profile preserves its declared closed/open-scope and alternative-solution semantics. | CAP-02/04, VER-01/03/05, STAT-01/02 |
 
@@ -749,7 +755,7 @@ For semantic workloads, report candidate recall, entity-linking and extraction e
 
 ### Implementation ordering for the expanded architecture
 
-Preserve W2 corpus/durable-runtime and W3 Aries parity as the next baseline workstreams, and deliver the real W4 semantic workers against their shared contracts. W8 is the common boundary for additional engines and can develop alongside that work. Reuse the existing equality APIs in W9 instead of introducing a competing optimizer. W10 needs durable source/version semantics; W11 can begin with current exact engines and add learned/formal checks as their profiles qualify. W12 is delivered by use-case profiles, not by starting every runtime at once.
+Preserve W2 corpus/durable-runtime and W3 Aries parity as the next baseline workstreams, and deliver the real W4 semantic workers against their shared contracts. W8 is the common boundary for additional engines and can develop alongside that work. **W9 must explicitly integrate and qualify the Theorem/RustyRed equality APIs in standalone Compute Offload** rather than assuming a transitive Datalog dependency exposes them. W10 needs durable source/version semantics; W11 can begin with current exact engines and add learned/formal checks as their profiles qualify. W12 is delivered by use-case profiles, not by starting every runtime at once.
 
 The first general-purpose addition set is: CUE-backed structured preparation, a qualified relational adapter, unit/symbolic calculation, a real generic execution profile, and useful feedback from existing solvers. HiGHS, cvc5 synthesis and incremental maintenance follow the same protocol rather than each introducing another run coordinator. Specialist statistics, simulation and Lean profiles remain explicit scope, with workload and deployment gates.
 
@@ -923,3 +929,5 @@ Repository observations below are pinned to inspected commits. S01–S28 preserv
 **S62 Host policy decisions.** [OPA agent-tool policy guidance](https://www.openpolicyagent.org/docs/agent-tool-calling). Policy decision and enforcement are separate responsibilities; using a policy adapter does not delegate host authority to a task worker.
 
 **S63 SMT outcomes and explanations.** [Programming Z3](https://z3prover.github.io/papers/programmingz3). Satisfiability, models, tracked assumptions and unsatisfiable cores. A core is not automatically a minimum explanation; entailment is conditional on the admitted formal premises.
+
+**S64 Theorem-embedded equality engine and distinct standalone dependency.** Inspected Theorem main: [embedded offload manifest](https://github.com/Travis-Gilbert/Theorem/blob/main/compute-offload/Cargo.toml), [theorem-datalog manifest](https://github.com/Travis-Gilbert/Theorem/blob/main/rustyredcore_THG/crates/datalog/Cargo.toml), [theorem-egraph manifest](https://github.com/Travis-Gilbert/Theorem/blob/main/rustyredcore_THG/crates/egraph/Cargo.toml), and [symbolic engine ownership record](https://github.com/Travis-Gilbert/Theorem/blob/main/docs/records/005-symbolic-engines-home.md). Theorem uses local theorem-datalog → theorem-egraph → egglog; standalone Compute Offload uses a different path through RustyRedDB `rustyred-datalog` → `rustyred-egraph` → egglog. These dependencies do not establish a general equality or query-saturation adapter in standalone Compute Offload.
