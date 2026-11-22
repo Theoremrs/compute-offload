@@ -15,6 +15,7 @@ pub mod binding;
 pub mod budget;
 pub mod context;
 pub mod contracts;
+pub mod corpus;
 pub mod costs;
 pub mod decompose;
 pub mod executors;
@@ -22,6 +23,7 @@ pub mod feedback;
 pub mod graph;
 pub mod replan;
 pub mod resumable;
+pub mod workers;
 
 pub use executors::learned::{
     BoundInputs, LearnedDomain, LearnedExecutor, LearnedOutput, LearnedRegistry, LearnedTransport,
@@ -429,7 +431,9 @@ impl Operation {
         self.selectivity = self.selectivity.clamp(0.0, 1.0);
         self.quality_floor = self.quality_floor.clamp(0.0, 1.0);
         self.dependencies = clean_strings(self.dependencies);
-        if self.candidates.is_empty() {
+        if executors::temporal::requested(&self) {
+            self.candidates = vec![temporal_candidate(&self)];
+        } else if self.candidates.is_empty() {
             self.candidates = default_candidates(&self);
         }
         self
@@ -777,8 +781,13 @@ impl OperationPlanner {
                 .to_string(),
             operation_ids: vec![operation.operation_id.clone()],
         });
-        let quality_floor_met = selected.cost.quality + f64::EPSILON >= operation.quality_floor;
-        let blocked = quality_block(&operation, &selected);
+        let unavailable =
+            executors::temporal::requested(&operation) && !executors::temporal::ARIES_AVAILABLE;
+        let quality_floor_met =
+            !unavailable && selected.cost.quality + f64::EPSILON >= operation.quality_floor;
+        let blocked = (!unavailable)
+            .then(|| quality_block(&operation, &selected))
+            .flatten();
         let output_rows = if operation.kind.is_filter() {
             (current_rows * operation.selectivity).ceil().max(1.0)
         } else {
@@ -815,6 +824,11 @@ impl OperationPlanner {
         cache_lookup: &CacheLookup,
         row_factor: f64,
     ) -> PhysicalCandidate {
+        // A temporal request names the native backend. Route and cache claims
+        // from the generic planner cannot substitute for a solver invocation.
+        if executors::temporal::requested(operation) {
+            return temporal_candidate(operation);
+        }
         let mut candidates = self.eligible_declared_candidates(operation);
         candidates.extend(self.learned_candidates(operation, &candidates));
         if let Some(candidate) = cache_candidate(cache_lookup) {
@@ -1658,6 +1672,32 @@ fn baseline_candidate(operation: &Operation) -> PhysicalCandidate {
         })
 }
 
+fn temporal_candidate(operation: &Operation) -> PhysicalCandidate {
+    let rows = operation.estimated_rows.max(1) as f64;
+    let (cost, note) = if executors::temporal::ARIES_AVAILABLE {
+        (
+            CostEstimate {
+                cpu_ms: 5.0 + rows,
+                latency_ms: 20.0 + rows * 0.2,
+                ..CostEstimate::default()
+            },
+            "solver feasibility and optimality reported separately",
+        )
+    } else {
+        (
+            CostEstimate::default(),
+            "Aries is unavailable in this build",
+        )
+    };
+    PhysicalCandidate {
+        executor: ExecutorKind::CpuAffordance,
+        affordance_id: cpu_affordance_id(operation).map(str::to_string),
+        model_id: None,
+        cost,
+        notes: vec![note.to_string()],
+    }
+}
+
 fn default_candidates(operation: &Operation) -> Vec<PhysicalCandidate> {
     let rows = operation.estimated_rows.max(1) as f64;
     let affordance_id = cpu_affordance_id(operation);
@@ -1713,6 +1753,9 @@ fn cpu_affordance_id(operation: &Operation) -> Option<&'static str> {
         OperationKind::VerificationCheck => Some("verification.claim_check"),
         OperationKind::ConstraintCheck => {
             crate::executors::smt_backend_available_for(operation).then_some("smt.check")
+        }
+        OperationKind::ConstraintOptimize if executors::temporal::requested(operation) => {
+            executors::temporal::ARIES_AVAILABLE.then_some("constraint.temporal")
         }
         OperationKind::ConstraintOptimize => cfg!(feature = "cp").then_some("constraint.optimize"),
         OperationKind::CodeSynthesisSurrogate => None,

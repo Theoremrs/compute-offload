@@ -161,7 +161,7 @@ impl Retrieve for NoRetrieval {
     }
 }
 
-fn compile_schema(value: &Value, path: &str) -> Result<Validator, ContractError> {
+pub(crate) fn compile_schema(value: &Value, path: &str) -> Result<Validator, ContractError> {
     if let Some(draft) = value.get("$schema") {
         if draft != "https://json-schema.org/draft/2020-12/schema" {
             return Err(ContractError::new(

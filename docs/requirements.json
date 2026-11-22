@@ -1,5 +1,5 @@
 {
-  "architecture_version": "1.0",
+  "architecture_version": "2.0",
   "requirements": {
     "CO-OWN-01": {
       "title": "Standalone ownership",
@@ -13,7 +13,11 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "an independent host executes a representative mixed workload using the same public package and protocol that Theorem consumes, with no imports from Theorem application internals.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T01",
+        "T18"
+      ]
     },
     "CO-OWN-02": {
       "title": "One public contract",
@@ -30,40 +34,65 @@
       ],
       "acceptance_tests": [
         "tests/planner_contracts.rs",
-        "tests/mcp_stdio.rs::v1_validation_has_the_same_typed_outcome_over_library_and_stdio"
+        "tests/mcp_stdio.rs::v1_validation_has_the_same_typed_outcome_over_library_and_stdio",
+        "tests/mcp_stdio.rs::real_binary_mixed_parents_quality_block_and_evidence_labels_match_library"
       ],
       "evidence": [
         {
           "class": "fixture_contract",
           "path": "docs/plans/planner-contracts/RECORD.md"
+        },
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w1-execution/RECORD.md"
         }
       ],
-      "remaining": "Versioned library/MCP declaration parity is implemented; execution and worker parity remain.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "remaining": "Versioned library/MCP declaration parity and W1 execution parity for mixed bindings, evidence labels and quality blocks are covered. Worker negotiation and execution parity remain.",
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T01"
+      ]
     },
     "CO-OWN-03": {
       "title": "Explicit deployment profiles",
-      "requirement_version": "1.0",
-      "text": "Exact-only, native scheduling and semantic-worker profiles MUST advertise their installed capabilities. Acceptance: an exact-only deployment requires no Python runtime; requesting an absent backend returns a typed unavailable result before work is dispatched.",
+      "requirement_version": "2.0",
+      "text": "Exact-only, scheduling, semantic-worker and specialist profiles MUST advertise their installed capabilities. Acceptance: the initial exact-only reference profile requires no Python runtime; requesting an absent backend returns a typed unavailable result before work is dispatched.",
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
       "status": "partial",
       "implementation": [
         "src/budget.rs",
-        "src/resumable.rs"
+        "src/resumable.rs",
+        "src/executors/temporal.rs",
+        "Cargo.toml",
+        "bins/offload-mcp.rs"
       ],
       "acceptance_tests": [
-        "tests/w1_execution.rs::t10_run_with_budget_refuses_before_dispatch_and_records_reconciled_spend"
+        "tests/w1_execution.rs::t10_run_with_budget_refuses_before_dispatch_and_records_reconciled_spend",
+        "tests/aries_schedule.rs::standalone_front_doors_preserve_temporal_status_and_evidence",
+        "tests/mcp_stdio.rs::durable_mcp_frontier_reopens_and_rejects_wrong_scope_invalid_replies_and_replays"
       ],
       "evidence": [
         {
           "class": "local_runtime_tests",
           "path": "docs/plans/w1-execution/RECORD.md"
+        },
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
         }
       ],
-      "remaining": "BudgetLimits states the enforceable bounds; absent-backend typed unavailable results for semantic workers remain W4.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "remaining": "Aries is an opt-in Cargo profile with typed absence, and the MCP checkpoint status tool is advertised only when configured. Deployment-wide discovery of all installed operation versions, backend limits and worker profiles remains open.",
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "revision": {
+        "previous_version": "1.0",
+        "previous_text": "Exact-only, native scheduling and semantic-worker profiles MUST advertise their installed capabilities. Acceptance: an exact-only deployment requires no Python runtime; requesting an absent backend returns a typed unavailable result before work is dispatched.",
+        "reason": "Add specialist profiles and make the no-Python exact reference profile explicit in v2."
+      },
+      "acceptance_cases": [
+        "T01"
+      ]
     },
     "CO-OWN-04": {
       "title": "Single authority per decision",
@@ -87,7 +116,10 @@
         }
       ],
       "remaining": "Fragment backend ownership/materialization is validated; scheduler, admission and acceptance authority remain.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T13"
+      ]
     },
     "CO-DATA-01": {
       "title": "Lazy corpus access",
@@ -99,12 +131,26 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a corpus larger than the model context can be investigated without injecting the full corpus or embedding it in every checkpoint.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "src/corpus.rs",
+        "src/corpus/files.rs"
+      ],
+      "acceptance_tests": [
+        "tests/durable_runtime.rs::durable_runtime_reopens_real_corpus_and_preserves_progress_when_a_process_dies",
+        "tests/file_corpus.rs::filtered_metadata_and_chunked_reads_preserve_exact_revisions"
+      ],
+      "evidence": [
+        {
+          "class": "filesystem_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
+        }
+      ],
+      "remaining": "The filesystem adapter supports filtered and paginated metadata, bounded range and batch reads, and explicit whole-source materialization. Application-facing corpus integration, richer querying and workload-scale qualification remain open.",
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T06"
+      ]
     },
     "CO-DATA-02": {
       "title": "Stable evidence locations",
@@ -119,19 +165,33 @@
       "status": "partial",
       "implementation": [
         "src/contracts/",
-        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+        "spec/SPEC-PLANNER-CONTRACT-v1.md",
+        "src/corpus.rs",
+        "src/corpus/files.rs"
       ],
       "acceptance_tests": [
-        "tests/planner_contracts.rs"
+        "tests/planner_contracts.rs",
+        "tests/durable_runtime.rs::durable_runtime_reopens_real_corpus_and_preserves_progress_when_a_process_dies",
+        "tests/file_corpus.rs::grant_binds_scope_run_expiry_and_snapshot",
+        "tests/file_corpus.rs::reopen_from_child_process"
       ],
       "evidence": [
         {
           "class": "fixture_contract",
           "path": "docs/plans/planner-contracts/RECORD.md"
+        },
+        {
+          "class": "filesystem_restart_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
         }
       ],
-      "remaining": "Versioned source locators are typed and checked against declarations; real source resolution remains.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "remaining": "The filesystem adapter resolves immutable content and extraction identities across process restart. Page and cell locators and the Rusty Red adapter remain open.",
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T04",
+        "T06",
+        "T26"
+      ]
     },
     "CO-DATA-03": {
       "title": "Multiple representations",
@@ -143,12 +203,25 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a relevant statement absent from the graph remains discoverable through source access, and a missing edge cannot be reported as an exhaustive negative finding.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "src/corpus.rs",
+        "src/corpus/files.rs"
+      ],
+      "acceptance_tests": [
+        "tests/file_corpus.rs::filtered_metadata_and_chunked_reads_preserve_exact_revisions"
+      ],
+      "evidence": [
+        {
+          "class": "filesystem_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
+        }
+      ],
+      "remaining": "The filesystem adapter stores raw, text, table and graph-projection representations together and checks that graph provenance resolves in the snapshot. Queryable table and graph integration and end-to-end corpus coverage remain open.",
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T06"
+      ]
     },
     "CO-DATA-04": {
       "title": "Scoped handles and bounded transfer",
@@ -163,19 +236,31 @@
       "status": "partial",
       "implementation": [
         "src/contracts/",
-        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+        "spec/SPEC-PLANNER-CONTRACT-v1.md",
+        "src/corpus.rs",
+        "src/corpus/files.rs"
       ],
       "acceptance_tests": [
-        "tests/planner_contracts.rs"
+        "tests/planner_contracts.rs",
+        "tests/durable_runtime.rs::durable_runtime_reopens_real_corpus_and_preserves_progress_when_a_process_dies",
+        "tests/file_corpus.rs::grant_binds_scope_run_expiry_and_snapshot",
+        "tests/file_corpus.rs::reopen_from_child_process"
       ],
       "evidence": [
         {
           "class": "fixture_contract",
           "path": "docs/plans/planner-contracts/RECORD.md"
+        },
+        {
+          "class": "filesystem_restart_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
         }
       ],
-      "remaining": "Scope and snapshot identity checks are implemented; authenticated handle resolution and large transfers remain.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "remaining": "Scoped filesystem grants bind run, scope, snapshot and read limits. The host reissues grants across process restart. Production authorization and remote worker transfer qualification remain open.",
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T06"
+      ]
     },
     "CO-DATA-05": {
       "title": "Identity and revision changes",
@@ -187,12 +272,27 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "correcting an entity merge or extraction creates new derived identities or revisions, invalidates affected results and preserves the provenance of prior runs.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "src/corpus.rs",
+        "src/corpus/files.rs"
+      ],
+      "acceptance_tests": [
+        "tests/file_corpus.rs::grant_binds_scope_run_expiry_and_snapshot"
+      ],
+      "evidence": [
+        {
+          "class": "filesystem_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
+        }
+      ],
+      "remaining": "Immutable filesystem content and extraction identities preserve old source history. Entity-link evidence, corrected-identity propagation and dependent artifact invalidation remain open.",
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T04",
+        "T06",
+        "T26"
+      ]
     },
     "CO-IR-01": {
       "title": "Typed operations",
@@ -216,7 +316,10 @@
         }
       ],
       "remaining": "Schemas, descriptors, dependencies, effects, capabilities and result checks are implemented; dispatch integration remains.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T01"
+      ]
     },
     "CO-IR-02": {
       "title": "Binding preservation",
@@ -245,7 +348,10 @@
         }
       ],
       "remaining": "",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T02"
+      ]
     },
     "CO-IR-03": {
       "title": "Honest lowering",
@@ -269,7 +375,11 @@
         }
       ],
       "remaining": "Operator parameter schemas reject undeclared constructs; actual backend lowering conformance remains.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T16",
+        "T32"
+      ]
     },
     "CO-IR-04": {
       "title": "Declared materialization",
@@ -293,7 +403,11 @@
         }
       ],
       "remaining": "Materialization and acyclic fragment boundaries are validated; real lazy worker execution remains.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T15",
+        "T32"
+      ]
     },
     "CO-IR-05": {
       "title": "Explicit effects",
@@ -317,7 +431,11 @@
         }
       ],
       "remaining": "Effect classes and semantic rewrite boundaries are typed; effect-safe runtime dispatch/recovery remains.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T12",
+        "T15"
+      ]
     },
     "CO-RUN-01": {
       "title": "Injectable services",
@@ -331,19 +449,33 @@
       ],
       "status": "partial",
       "implementation": [
-        "src/resumable.rs"
+        "src/resumable.rs",
+        "src/corpus.rs",
+        "src/corpus/files.rs",
+        "src/resumable/checkpoint.rs",
+        "bins/offload-mcp.rs"
       ],
       "acceptance_tests": [
-        "tests/w1_execution.rs::t05_restart_uses_the_injected_custom_executor_not_the_default_registry"
+        "tests/w1_execution.rs::t05_restart_uses_the_injected_custom_executor_not_the_default_registry",
+        "tests/durable_runtime.rs::durable_runtime_reopens_real_corpus_and_preserves_progress_when_a_process_dies",
+        "tests/mcp_stdio.rs::durable_mcp_frontier_reopens_and_rejects_wrong_scope_invalid_replies_and_replays"
       ],
       "evidence": [
         {
           "class": "local_runtime_tests",
           "path": "docs/plans/w1-execution/RECORD.md"
+        },
+        {
+          "class": "filesystem_restart_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
         }
       ],
-      "remaining": "Initial execution and resume share the injected registry/planner; corpus, inference, checkpoint and lease services and real process-restart worker tests remain W2.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "remaining": "A fresh process reissues the scoped filesystem corpus grant and injects its executor into the persisted run. The optional MCP checkpoint profile reopens synthesis frontiers. Restart of real semantic workers and live inference, lease and telemetry services remain open.",
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T05",
+        "T31"
+      ]
     },
     "CO-RUN-02": {
       "title": "Durable continuation",
@@ -358,20 +490,33 @@
       "status": "partial",
       "implementation": [
         "src/resumable.rs",
-        "src/budget.rs"
+        "src/budget.rs",
+        "src/resumable/checkpoint.rs",
+        "bins/offload-mcp.rs"
       ],
       "acceptance_tests": [
         "tests/w1_execution.rs::t03_require_resume_rejects_unqualified_result_without_advancing",
-        "tests/w1_execution.rs::t05_restart_uses_the_injected_custom_executor_not_the_default_registry"
+        "tests/w1_execution.rs::t05_restart_uses_the_injected_custom_executor_not_the_default_registry",
+        "tests/durable_runtime.rs::durable_runtime_reopens_real_corpus_and_preserves_progress_when_a_process_dies",
+        "tests/mcp_stdio.rs::durable_mcp_frontier_reopens_and_rejects_wrong_scope_invalid_replies_and_replays"
       ],
       "evidence": [
         {
           "class": "local_runtime_tests",
           "path": "docs/plans/w1-execution/RECORD.md"
+        },
+        {
+          "class": "filesystem_restart_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
         }
       ],
-      "remaining": "Pending reservations and budget snapshot persist; unqualified replies are refused without advancing. Snapshot/plan-revision binding and old-version migration remain W2.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "remaining": "Versioned checkpoint records persist the plan, pending synthesis requests, completed receipts and budget state behind a scoped revision handle. Resume validates the reply batch and rejects stale revisions. Recovery of pending semantic worker attempts and broader checkpoint migration coverage remain open.",
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T02",
+        "T05",
+        "T31"
+      ]
     },
     "CO-RUN-03": {
       "title": "Bounded adaptive fragments",
@@ -388,7 +533,11 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "a discovered contradiction can trigger a new source query without rebuilding completed work; stale plan revisions cannot overwrite newer decisions.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T12",
+        "T15"
+      ]
     },
     "CO-RUN-04": {
       "title": "Recursive budgets and capabilities",
@@ -405,7 +554,11 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "recursion depth, call count, output size, wall time and concurrent work are bounded across the entire tree; spawning children cannot reset limits.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T10",
+        "T15"
+      ]
     },
     "CO-RUN-05": {
       "title": "Deliberate scheduling",
@@ -422,7 +575,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "it can run independent preprocessing while waiting for inference, without claiming that every CPU task must precede every model call or delaying a critical model request behind irrelevant work.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T15"
+      ]
     },
     "CO-RUN-06": {
       "title": "Cancellation and recovery",
@@ -434,12 +590,30 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "completed results are retained, new calls stop, and already dispatched calls are reconciled as completed, failed or uncertain; unknown external outcomes are not automatically replayed.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "src/resumable/checkpoint.rs",
+        "src/resumable.rs",
+        "bins/offload-mcp.rs"
+      ],
+      "acceptance_tests": [
+        "tests/durable_runtime.rs::durable_runtime_reopens_real_corpus_and_preserves_progress_when_a_process_dies",
+        "tests/mcp_stdio.rs::durable_mcp_frontier_reopens_and_rejects_wrong_scope_invalid_replies_and_replays"
+      ],
+      "evidence": [
+        {
+          "class": "filesystem_restart_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
+        }
+      ],
+      "remaining": "A process loss during resumed execution preserves previously committed progress and prevents automatic redispatch. Propagating cancellation to external workers and reconciling late or uncertain provider outcomes remain open.",
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T05",
+        "T10",
+        "T15",
+        "T31"
+      ]
     },
     "CO-RUN-07": {
       "title": "Controlled code execution",
@@ -456,7 +630,11 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "code cannot escape its source, network, tool or resource scope; a missing CodeExec executor is reported explicitly. The current standalone core does not ship a general CodeExec engine. [S01]",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T15",
+        "T31"
+      ]
     },
     "CO-SEM-01": {
       "title": "Real LOTUS route",
@@ -468,12 +646,25 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a real library run returns schemas, identities, lineage, model-call accounting and explicit unsupported outcomes; a class with the backend's name or a stub does not satisfy this requirement.",
-      "next_gate": "W4 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "src/workers.rs",
+        "workers/lotus/worker.py"
+      ],
+      "acceptance_tests": [
+        "tests/semantic_workers.rs::pinned_lotus_executes_through_the_rust_front_door"
+      ],
+      "evidence": [
+        {
+          "class": "local_real_backend_with_controlled_inference",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        }
+      ],
+      "remaining": "The pinned LazyFrame executes the bounded text filter through Rust and retains row lineage and broker receipts. Cascade calibration, additional operators and live-provider workloads remain open.",
+      "next_gate": "W4 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T07"
+      ]
     },
     "CO-SEM-02": {
       "title": "Real Abacus route",
@@ -485,29 +676,64 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "measurements, sampling expense, selected route and held-out evaluation are retained; prior-only execution is distinguished from measured optimization.",
-      "next_gate": "W4 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "src/workers.rs",
+        "workers/palimpzest/worker.py"
+      ],
+      "acceptance_tests": [
+        "tests/semantic_workers.rs::pinned_abacus_samples_competing_implementations_through_the_rust_front_door",
+        "workers/palimpzest/test_worker.py"
+      ],
+      "evidence": [
+        {
+          "class": "local_real_backend_with_controlled_inference",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        }
+      ],
+      "remaining": "Actual Abacus compares sampled routes and records selected plans, judge agreement and host call receipts. The held-out fixture checks mechanics with controlled replies; independently labeled provider workloads remain open.",
+      "next_gate": "W4 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T08"
+      ]
     },
     "CO-SEM-03": {
       "title": "Isolated environments",
-      "requirement_version": "1.0",
-      "text": "LOTUS and Palimpzest MUST have separate locked environments at the inspected dependency pins. Acceptance: independently reproducible installs and worker version handshakes succeed; exact-only Rust deployment remains independent. LOTUS requires NumPy below 2 and sentence-transformers below 4, while Palimpzest pins NumPy 2.0.2 and sentence-transformers 5.0.0. [S24, S25]",
+      "requirement_version": "2.0",
+      "text": "LOTUS and Palimpzest MUST have separate locked environments at the inspected dependency pins. Acceptance: independently reproducible installs and worker version handshakes succeed; the initial exact-only deployment remains independent of both Python environments. LOTUS requires NumPy below 2 and sentence-transformers below 4, while Palimpzest pins NumPy 2.0.2 and sentence-transformers 5.0.0. [S24, S25]",
       "owner": "semantic adapter maintainers",
       "work_package": "W4",
       "dependencies": [
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "independently reproducible installs and worker version handshakes succeed; exact-only Rust deployment remains independent. LOTUS requires NumPy below 2 and sentence-transformers below 4, while Palimpzest pins NumPy 2.0.2 and sentence-transformers 5.0.0. [S24, S25]",
-      "next_gate": "W4 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "workers/lotus/uv.lock",
+        "workers/palimpzest/uv.lock",
+        "spec/SPEC-SEMANTIC-WORKER-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/semantic_workers.rs::pinned_lotus_executes_through_the_rust_front_door",
+        "tests/semantic_workers.rs::pinned_abacus_samples_competing_implementations_through_the_rust_front_door"
+      ],
+      "evidence": [
+        {
+          "class": "local_real_backend_with_controlled_inference",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        }
+      ],
+      "remaining": "Independent pinned Python 3.12 environments and their installed manifests passed on arm64 macOS. Exact-only Rust runs independently; Linux runtime qualification remains open.",
+      "next_gate": "W4 acceptance in docs/architecture.md",
+      "revision": {
+        "previous_version": "1.0",
+        "previous_text": "LOTUS and Palimpzest MUST have separate locked environments at the inspected dependency pins. Acceptance: independently reproducible installs and worker version handshakes succeed; exact-only Rust deployment remains independent. LOTUS requires NumPy below 2 and sentence-transformers below 4, while Palimpzest pins NumPy 2.0.2 and sentence-transformers 5.0.0. [S24, S25]",
+        "reason": "Scope isolation to independent LOTUS and Palimpzest environments and clarify concurrency acceptance in v2."
+      },
+      "acceptance_cases": [
+        "T07",
+        "T08"
+      ]
     },
     "CO-SEM-04": {
       "title": "Complete inference mediation",
@@ -519,12 +745,30 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "instrumented runs prove every path is accounted for and authorized; required log probabilities, structured output and modalities are verified, and unsupported or silently dropped parameters cannot qualify a route as supported.",
-      "next_gate": "W4 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "src/workers/inference.rs",
+        "workers/_protocol.py",
+        "workers/palimpzest/worker.py"
+      ],
+      "acceptance_tests": [
+        "tests/semantic_workers.rs::pinned_lotus_executes_through_the_rust_front_door",
+        "tests/semantic_workers.rs::pinned_abacus_samples_competing_implementations_through_the_rust_front_door",
+        "tests/semantic_workers.rs::qualifies_the_manifest_and_prices_host_mapped_tokens"
+      ],
+      "evidence": [
+        {
+          "class": "local_real_backend_with_controlled_inference",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        }
+      ],
+      "remaining": "The supported text filter brokers completions, optimizer sampling and judges with allowed models and parent-ledger reservations. Cascades, embeddings, log probabilities, structured output, reranking and agent tools require explicit profiles.",
+      "next_gate": "W4 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T07",
+        "T08",
+        "T09"
+      ]
     },
     "CO-SEM-05": {
       "title": "Failure preservation",
@@ -536,12 +780,28 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "injected provider outages cannot become negative semantic labels or successful empty extractions, including the Palimpzest failure path described above.",
-      "next_gate": "W4 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "src/workers.rs",
+        "src/workers/inference.rs",
+        "workers/_protocol.py"
+      ],
+      "acceptance_tests": [
+        "tests/semantic_workers.rs::retains_an_uncertain_provider_charge_without_creating_a_negative_result",
+        "workers/lotus/test_worker.py",
+        "workers/palimpzest/test_worker.py"
+      ],
+      "evidence": [
+        {
+          "class": "local_real_backend_with_controlled_inference",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        }
+      ],
+      "remaining": "Provider outages and malformed boolean replies fail or leave unknown filter outcomes. Partial extraction, global semantic operators and live provider failure recovery remain open.",
+      "next_gate": "W4 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T09"
+      ]
     },
     "CO-SEM-06": {
       "title": "Neutral durable plans",
@@ -553,12 +813,25 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "no untrusted pickle is required to reopen a run; a worker restart either resumes a declared checkpoint or explicitly restarts a bounded fragment with duplicate-call accounting.",
-      "next_gate": "W4 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "spec/SPEC-SEMANTIC-WORKER-v1.md",
+        "src/workers.rs"
+      ],
+      "acceptance_tests": [
+        "tests/semantic_workers.rs::rejects_stale_output_unknown_rows_and_repeated_broker_call_ids"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        }
+      ],
+      "remaining": "The bounded filter uses versioned JSON and attempt-local rejection of stale results and repeated calls. Durable worker checkpointing and cross-restart billing reconciliation remain open.",
+      "next_gate": "W4 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T05"
+      ]
     },
     "CO-SEM-07": {
       "title": "Honest capability and lineage mapping",
@@ -570,12 +843,30 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "joins, aggregates, ranking and one-to-many extraction preserve source identity under empty, duplicate, partial and partitioned inputs; unsupported global semantics are refused.",
-      "next_gate": "W4 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "src/workers.rs",
+        "workers/lotus/worker.py",
+        "workers/palimpzest/worker.py"
+      ],
+      "acceptance_tests": [
+        "tests/semantic_workers.rs::pinned_lotus_executes_through_the_rust_front_door",
+        "tests/semantic_workers.rs::pinned_abacus_samples_competing_implementations_through_the_rust_front_door",
+        "tests/semantic_workers.rs::commits_canonical_rows_in_input_order_and_charges_only_brokered_calls"
+      ],
+      "evidence": [
+        {
+          "class": "local_real_backend_with_controlled_inference",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        }
+      ],
+      "remaining": "The text filter preserves the order and source lineage of admitted input rows and rejects duplicate or fabricated IDs. Joins, aggregates, rank and one-to-many operator conformance remain open.",
+      "next_gate": "W4 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T07",
+        "T09",
+        "T16"
+      ]
     },
     "CO-ARI-01": {
       "title": "Upstream native adapter",
@@ -587,12 +878,28 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a standalone public call invokes real Aries; disabling the feature returns unavailable rather than substituting another solver; Theorem consumes the upstream API.",
-      "next_gate": "W3 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "src/executors/temporal.rs",
+        "src/executors/temporal/native.rs",
+        "src/executors/mod.rs",
+        "src/lib.rs",
+        "Cargo.toml"
+      ],
+      "acceptance_tests": [
+        "tests/aries_schedule.rs::standalone_front_doors_preserve_temporal_status_and_evidence"
+      ],
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
+        }
+      ],
+      "remaining": "Standalone public execution invokes the pinned Aries dependency. Theorem still needs to adopt the standalone implementation through its public API.",
+      "next_gate": "W3 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T11"
+      ]
     },
     "CO-ARI-02": {
       "title": "Constraint parity",
@@ -604,12 +911,26 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "existing fixtures and a bounded exhaustive oracle agree, and an independent schedule validator rejects invalid returned assignments or intervals.",
-      "next_gate": "W3 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "src/executors/temporal.rs",
+        "src/executors/temporal/native.rs"
+      ],
+      "acceptance_tests": [
+        "src/executors/temporal/native.rs",
+        "tests/aries_schedule.rs::independent_validator_rejects_invalid_solver_outputs"
+      ],
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
+        }
+      ],
+      "remaining": "The ported fixtures, 18 exhaustive small scheduling scenarios and an independent validator cover the supported fixed-task model. Downstream parity and release qualification remain open.",
+      "next_gate": "W3 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T11"
+      ]
     },
     "CO-ARI-03": {
       "title": "Typed solver outcomes",
@@ -621,12 +942,27 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a timeout without an incumbent cannot be labeled infeasible or dispatched; accepting a feasible incumbent is an explicit policy choice.",
-      "next_gate": "W3 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "src/executors/temporal.rs",
+        "src/executors/temporal/native.rs",
+        "src/executors/constraint.rs"
+      ],
+      "acceptance_tests": [
+        "tests/aries_schedule.rs::standalone_front_doors_preserve_temporal_status_and_evidence",
+        "tests/aries_schedule.rs::unsupported_inputs_and_unknown_have_distinct_public_outcomes"
+      ],
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
+        }
+      ],
+      "remaining": "Standalone receipt paths distinguish solver outcomes and expose any feasible incumbent for host admission. A naturally timed-out solve retaining an incumbent and downstream admission still require qualification.",
+      "next_gate": "W3 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T11"
+      ]
     },
     "CO-ARI-04": {
       "title": "Evidence distinctions",
@@ -638,12 +974,26 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "Aries receipts retain their solver-result classification and do not acquire proof claims or semantic-quality success labels from generic numeric mappings.",
-      "next_gate": "W3 acceptance in docs/architecture.md"
+      "status": "implemented",
+      "implementation": [
+        "src/executors/temporal.rs",
+        "src/executors/temporal/native.rs",
+        "src/executors/constraint.rs"
+      ],
+      "acceptance_tests": [
+        "tests/aries_schedule.rs::standalone_front_doors_preserve_temporal_status_and_evidence"
+      ],
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
+        }
+      ],
+      "remaining": "",
+      "next_gate": "W3 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T11"
+      ]
     },
     "CO-ARI-05": {
       "title": "Live admission and replanning",
@@ -660,7 +1010,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "actual latency cannot oversubscribe protected capacity; started or accepted work remains pinned; completed effects are not repeated; measured milliseconds are never substituted into relative-unit schedules.",
-      "next_gate": "W3 acceptance in docs/architecture.md"
+      "next_gate": "W3 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T12"
+      ]
     },
     "CO-ARI-06": {
       "title": "Bounded and explicit models",
@@ -672,12 +1025,25 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "unsupported combined objectives or optional implementation alternatives are rejected or represented by a separately versioned extension, not implied by the existing makespan adapter.",
-      "next_gate": "W3 acceptance in docs/architecture.md"
+      "status": "partial",
+      "implementation": [
+        "src/executors/temporal.rs",
+        "src/executors/temporal/native.rs"
+      ],
+      "acceptance_tests": [
+        "tests/aries_schedule.rs::unsupported_inputs_and_unknown_have_distinct_public_outcomes"
+      ],
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
+        }
+      ],
+      "remaining": "The public fixed-task profile declares finite task, model, horizon and solve limits. It rejects unsupported objectives and implementation alternatives. Host cancellation propagation and cross-platform qualification remain open.",
+      "next_gate": "W3 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T11"
+      ]
     },
     "CO-PLAN-01": {
       "title": "Explicit quality policy",
@@ -713,7 +1079,10 @@
         }
       ],
       "remaining": "Candidate quality is the declared estimate; calibration authenticity of candidate estimates (PLAN-06) remains open. v1 result admission unchanged.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T03"
+      ]
     },
     "CO-PLAN-02": {
       "title": "Full-run budget",
@@ -726,20 +1095,32 @@
       "implementation": [
         "src/budget.rs",
         "src/executors/mod.rs",
-        "src/resumable.rs"
+        "src/resumable.rs",
+        "src/workers/inference.rs"
       ],
       "acceptance_tests": [
         "tests/w1_execution.rs::t10_budget_reserves_before_dispatch_and_reconciles_once",
-        "tests/w1_execution.rs::t10_run_with_budget_refuses_before_dispatch_and_records_reconciled_spend"
+        "tests/w1_execution.rs::t10_run_with_budget_refuses_before_dispatch_and_records_reconciled_spend",
+        "tests/semantic_workers.rs::pinned_abacus_samples_competing_implementations_through_the_rust_front_door",
+        "tests/semantic_workers.rs::qualifies_the_manifest_and_prices_host_mapped_tokens"
       ],
       "evidence": [
         {
           "class": "local_runtime_tests",
           "path": "docs/plans/w1-execution/RECORD.md"
+        },
+        {
+          "class": "local_real_backend_with_controlled_inference",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
         }
       ],
-      "remaining": "One ledger reconciles reservations once with estimated/observed/priced/unobserved fields and versioned pricing; recursive child runs and host judge/embedding calls must reserve through the same ledger (RUN-04).",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "remaining": "The enclosing ledger accounts for supported worker model calls, optimizer sampling and judges in addition to W1 dispatch. Live provider bills, embeddings, cascades and shared recursive budgets remain open.",
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T07",
+        "T08",
+        "T10"
+      ]
     },
     "CO-PLAN-03": {
       "title": "Admission before spending",
@@ -765,7 +1146,10 @@
         }
       ],
       "remaining": "Reservations precede dispatch and enforce concurrency; cancellation exposes unresolved exposure. Live provider leases and optimizer-call accounting remain host/W2 work.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T10"
+      ]
     },
     "CO-PLAN-04": {
       "title": "Measured plan revision",
@@ -782,7 +1166,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "an unrelated branch cannot supply another operator's row estimate; a new plan revision explains its changed choices and preserves completed work.",
-      "next_gate": "W5 acceptance in docs/architecture.md"
+      "next_gate": "W5 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T12"
+      ]
     },
     "CO-PLAN-05": {
       "title": "Physical batching evidence",
@@ -799,7 +1186,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "receipts show which logical operations shared an invocation and how usage was attributed; an estimated discount is labeled as a proposal until executed.",
-      "next_gate": "W5 acceptance in docs/architecture.md"
+      "next_gate": "W5 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T13"
+      ]
     },
     "CO-PLAN-06": {
       "title": "Calibration and end-to-end evaluation",
@@ -816,7 +1206,12 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "changed prompts, models or domains invalidate or flag calibration; held-out pipeline evaluation detects errors that independent per-operator scores miss.",
-      "next_gate": "W4 acceptance in docs/architecture.md"
+      "next_gate": "W4 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T07",
+        "T08",
+        "T17"
+      ]
     },
     "CO-EVID-01": {
       "title": "Typed epistemic status",
@@ -850,7 +1245,11 @@
         }
       ],
       "remaining": "v0 receipts carry evidence classes and MCP residual instructions describe them; backend truthfulness and real semantic adapters remain.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T03",
+        "T28"
+      ]
     },
     "CO-EVID-02": {
       "title": "Claim support and qualifications",
@@ -874,7 +1273,12 @@
         }
       ],
       "remaining": "Source assertions retain source references; claim-level support, qualifications and contradiction handling remain.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T06",
+        "T14",
+        "T28"
+      ]
     },
     "CO-EVID-03": {
       "title": "Coverage and negatives",
@@ -898,7 +1302,13 @@
         }
       ],
       "remaining": "Coverage and failure states are validated; actual worker coverage accounting remains.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T06",
+        "T09",
+        "T14",
+        "T28"
+      ]
     },
     "CO-EVID-04": {
       "title": "Separate confidence from outcomes",
@@ -930,7 +1340,11 @@
         }
       ],
       "remaining": "Resume records raw confidence as a typed report and never substitutes it for quality; live calibration pipeline remains.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T03",
+        "T28"
+      ]
     },
     "CO-EVID-05": {
       "title": "Versioned receipts",
@@ -962,7 +1376,12 @@
         }
       ],
       "remaining": "Receipts bind evidence/coverage/degradation and reservations bind invocation identity; full plan-revision/source binding in v0 receipts remains.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T01",
+        "T05",
+        "T26"
+      ]
     },
     "CO-CTX-01": {
       "title": "Resolved context inputs",
@@ -988,7 +1407,10 @@
         }
       ],
       "remaining": "Actual tokenizer counting (CTX-02) and bundle constraints (CTX-03) remain W5; the packet uses the documented chars/4 estimate.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T02"
+      ]
     },
     "CO-CTX-02": {
       "title": "Actual token budgeting",
@@ -1005,7 +1427,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "exact target-tokenizer counting or a documented conservative bound verifies the limit before dispatch. If neither is available, fit remains unverified and cannot satisfy a strict limit; mandatory material that cannot fit yields an explicit unmet constraint.",
-      "next_gate": "W5 acceptance in docs/architecture.md"
+      "next_gate": "W5 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T14"
+      ]
     },
     "CO-CTX-03": {
       "title": "Evidence bundles",
@@ -1022,7 +1447,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "budget pressure cannot leave an unsupported selected claim or silently discard its disconfirming evidence.",
-      "next_gate": "W5 acceptance in docs/architecture.md"
+      "next_gate": "W5 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T14"
+      ]
     },
     "CO-CTX-04": {
       "title": "Query-aware selection",
@@ -1039,7 +1467,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "scores and constraints are inspectable, and comparisons against simple retrieval and truncation show where the richer policy helps or hurts.",
-      "next_gate": "W5 acceptance in docs/architecture.md"
+      "next_gate": "W5 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T14"
+      ]
     },
     "CO-CTX-05": {
       "title": "Recoverable omissions",
@@ -1056,7 +1487,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "the agent can reopen excluded evidence; a compact summary is never the only durable copy of its supporting sources.",
-      "next_gate": "W5 acceptance in docs/architecture.md"
+      "next_gate": "W5 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T14"
+      ]
     },
     "CO-CTX-06": {
       "title": "Prompt and policy compatibility",
@@ -1073,7 +1507,11 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "Theorem can place suggestions and evidence in its existing dynamic turn channel while preserving prefix caching and advisory-policy semantics.",
-      "next_gate": "W5 acceptance in docs/architecture.md"
+      "next_gate": "W5 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T14",
+        "T19"
+      ]
     },
     "CO-CACHE-01": {
       "title": "Semantic identity",
@@ -1090,7 +1528,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "changes to a model, prompt, schema, extraction, source or scope cannot silently reuse an incompatible result; identity is not limited to operation kind and raw input key.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T04"
+      ]
     },
     "CO-CACHE-02": {
       "title": "Uncertainty preservation",
@@ -1119,7 +1560,10 @@
         }
       ],
       "remaining": "Hits reuse recorded evidence/quality/coverage; key covers declared interpretation dependencies and policy. Durable dependency invalidation (CACHE-03/04) and corrected entity merges remain W2.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T04"
+      ]
     },
     "CO-CACHE-03": {
       "title": "Dependency invalidation",
@@ -1136,7 +1580,11 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "an updated document or corrected entity link invalidates affected artifacts while preserving unrelated reusable work and historical run references.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T04",
+        "T26"
+      ]
     },
     "CO-CACHE-04": {
       "title": "Honest replay and maintenance",
@@ -1153,7 +1601,11 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "replay returns recorded outputs; a fresh stochastic inference is recorded as a new execution. An update rule is used only where its semantics are defined and validated.",
-      "next_gate": "W2 acceptance in docs/architecture.md"
+      "next_gate": "W2 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T04",
+        "T26"
+      ]
     },
     "CO-LEARN-01": {
       "title": "Versioned feedback",
@@ -1170,7 +1622,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "training or evaluation data retains model/backend versions, source scope, observed outcomes and whether actions came from a prior or learned policy.",
-      "next_gate": "W7 acceptance in docs/architecture.md"
+      "next_gate": "W7 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T19"
+      ]
     },
     "CO-LEARN-02": {
       "title": "Bounded learned choices",
@@ -1187,7 +1642,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "a score cannot authorize a new tool, increase a budget, override a required quality gate or promote durable capability by itself.",
-      "next_gate": "W7 acceptance in docs/architecture.md"
+      "next_gate": "W7 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T19"
+      ]
     },
     "CO-LEARN-03": {
       "title": "Reusable specialist path",
@@ -1204,7 +1662,940 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "promoted artifacts retain provenance, versioned semantics and grounding tests; external training remains replaceable, and cross-provider policy transfer is evaluated rather than assumed.",
-      "next_gate": "W7 acceptance in docs/architecture.md"
+      "next_gate": "W7 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T19"
+      ]
+    },
+    "CO-CAP-01": {
+      "title": "Language-independent capabilities",
+      "requirement_version": "2.0",
+      "text": "Public requests MUST express task semantics independently of the engine's implementation language. Acceptance: two hosts can submit the same typed problem without embedding a backend SDK object; library-specific code remains behind the adapter.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "dependencies": [
+        "CO-IR-01",
+        "CO-OWN-02"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "two hosts can submit the same typed problem without embedding a backend SDK object; library-specific code remains behind the adapter.",
+      "next_gate": "W8 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T21",
+        "T34"
+      ]
+    },
+    "CO-CAP-02": {
+      "title": "Problem interpretation",
+      "requirement_version": "2.0",
+      "text": "Every formalized problem MUST bind its objective, entities, variables, domains, units, assumptions and acceptance conditions to a versioned interpretation. Acceptance: the model can inspect how a source statement became a constraint; revising that mapping creates a new problem revision rather than silently changing a running solve.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "dependencies": [
+        "CO-CAP-01",
+        "CO-DATA-02"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "the model can inspect how a source statement became a constraint; revising that mapping creates a new problem revision rather than silently changing a running solve.",
+      "next_gate": "W8 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T22",
+        "T34",
+        "T35"
+      ]
+    },
+    "CO-CAP-03": {
+      "title": "Partial-input handling",
+      "requirement_version": "2.0",
+      "text": "Problem preparation MUST distinguish missing, uncertain, defaulted, contradictory and source-observed inputs. Acceptance: incomplete CUE data, absent fields and competing entity interpretations remain actionable states; normalization cannot invent a fact to make a problem executable.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "dependencies": [
+        "CO-CAP-02"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "incomplete CUE data, absent fields and competing entity interpretations remain actionable states; normalization cannot invent a fact to make a problem executable.",
+      "next_gate": "W8 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T22",
+        "T34"
+      ]
+    },
+    "CO-CAP-04": {
+      "title": "Capability discovery",
+      "requirement_version": "2.0",
+      "text": "A deployment MUST advertise supported operation versions and profile limits. Acceptance: an absent solver or unsupported theory is detected before dispatch; requesting a mathematical capability does not require users to know the adapter language.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "dependencies": [
+        "CO-CAP-01",
+        "CO-OWN-03"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "an absent solver or unsupported theory is detected before dispatch; requesting a mathematical capability does not require users to know the adapter language.",
+      "next_gate": "W8 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T21",
+        "T34",
+        "T35"
+      ]
+    },
+    "CO-NUM-01": {
+      "title": "Numerical representation",
+      "requirement_version": "2.0",
+      "text": "Mathematical operations MUST declare exact/rational/decimal/floating/interval representation, domains, units, precision, rounding and applicable tolerances. Acceptance: incompatible units and unsupported coercions are rejected; changing representation changes the problem identity.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "dependencies": [
+        "CO-CAP-02",
+        "CO-POLY-02"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "incompatible units and unsupported coercions are rejected; changing representation changes the problem identity.",
+      "next_gate": "W12 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T22",
+        "T29"
+      ]
+    },
+    "CO-NUM-02": {
+      "title": "Solver-result fidelity",
+      "requirement_version": "2.0",
+      "text": "Optimization results MUST retain termination and solution availability, objective and validation residuals for available candidates, bounds/gap where defined, and explicit unavailable or not-applicable states otherwise. Acceptance: feasible-at-timeout, infeasible, unbounded, invalid and unknown remain distinguishable; a missing certificate is not synthesized from status text.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "dependencies": [
+        "CO-NUM-01",
+        "CO-VER-01"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "feasible-at-timeout, infeasible, unbounded, invalid and unknown remain distinguishable; a missing certificate is not synthesized from status text.",
+      "next_gate": "W12 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T29"
+      ]
+    },
+    "CO-NUM-03": {
+      "title": "Validated enclosures",
+      "requirement_version": "2.0",
+      "text": "An adapter claiming rigorous numerical containment MUST preserve its bounds through canonical serialization and all supported transformations. Acceptance: a round trip contains the original interval; an enclosure crossing zero cannot establish strict positivity.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "dependencies": [
+        "CO-NUM-01",
+        "CO-POLY-02"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "a round trip contains the original interval; an enclosure crossing zero cannot establish strict positivity.",
+      "next_gate": "W12 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T29"
+      ]
+    },
+    "CO-NUM-04": {
+      "title": "Model and approximation limits",
+      "requirement_version": "2.0",
+      "text": "Symbolic and numerical outcomes MUST retain unresolved conditions and error semantics. Acceptance: a partial symbolic solution is not labeled complete, and ordinary numerical tolerances are not promoted to a global mathematical error bound.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "dependencies": [
+        "CO-NUM-01",
+        "CO-VER-01"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "a partial symbolic solution is not labeled complete, and ordinary numerical tolerances are not promoted to a global mathematical error bound.",
+      "next_gate": "W12 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T29"
+      ]
+    },
+    "CO-STAT-01": {
+      "title": "Explicit statistical model",
+      "requirement_version": "2.0",
+      "text": "Probabilistic and statistical operations MUST record model/specification, data revision, dependencies, priors or assumptions, inference method and query. Acceptance: repeated claims from one source cannot become independent evidence without an explicit model assumption.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "dependencies": [
+        "CO-CAP-02",
+        "CO-DATA-02"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "repeated claims from one source cannot become independent evidence without an explicit model assumption.",
+      "next_gate": "W12 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T30",
+        "T35"
+      ]
+    },
+    "CO-STAT-02": {
+      "title": "Distinct uncertainty",
+      "requirement_version": "2.0",
+      "text": "Results MUST distinguish source ambiguity, statistical uncertainty, numerical error and Monte Carlo error. Acceptance: interval type and conditioning assumptions remain visible; an arbitrary confidence score cannot enter a probability model as calibrated evidence.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "dependencies": [
+        "CO-STAT-01",
+        "CO-EVID-01"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "interval type and conditioning assumptions remain visible; an arbitrary confidence score cannot enter a probability model as calibrated evidence.",
+      "next_gate": "W12 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T30",
+        "T35"
+      ]
+    },
+    "CO-STAT-03": {
+      "title": "Diagnostics and adequacy",
+      "requirement_version": "2.0",
+      "text": "Statistical/simulation profiles MUST return supported convergence, residual, predictive-check or sensitivity diagnostics and flag unavailable diagnostics. Acceptance: process success alone does not satisfy the profile's adequacy gate; unidentified causal queries remain unresolved.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "dependencies": [
+        "CO-STAT-01",
+        "CO-STAT-02"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "process success alone does not satisfy the profile's adequacy gate; unidentified causal queries remain unresolved.",
+      "next_gate": "W12 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T30"
+      ]
+    },
+    "CO-STAT-04": {
+      "title": "Profile-scoped deployment",
+      "requirement_version": "2.0",
+      "text": "Specialist models and environments MUST be loaded only for admitted profiles, with explicit startup and memory costs. Acceptance: a general research session does not start Julia, R, Stan and every learned verifier merely because those adapters are installed.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "dependencies": [
+        "CO-CAP-04",
+        "CO-PERF-03"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "a general research session does not start Julia, R, Stan and every learned verifier merely because those adapters are installed.",
+      "next_gate": "W12 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T30"
+      ]
+    },
+    "CO-EQ-01": {
+      "title": "Supported pure regions",
+      "requirement_version": "2.0",
+      "text": "Equality rewriting MUST declare its admitted IR, semantic domain and effect boundaries. Acceptance: an unsupported operation or effect is refused; a stochastic semantic call cannot be reordered solely by an arithmetic rewrite.",
+      "owner": "rewrite/solver maintainers",
+      "work_package": "W9",
+      "dependencies": [
+        "CO-POLY-01",
+        "CO-IR-05"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "an unsupported operation or effect is refused; a stochastic semantic call cannot be reordered solely by an arithmetic rewrite.",
+      "next_gate": "W9 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T23"
+      ]
+    },
+    "CO-EQ-02": {
+      "title": "Explanation and assurance",
+      "requirement_version": "2.0",
+      "text": "A rewrite result MUST identify rules, assumptions, input/output terms and available replay checks. Acceptance: replay uses the declared version; missing explanation support is explicit; the receipt distinguishes a rule-based check from a separately checked proof certificate.",
+      "owner": "rewrite/solver maintainers",
+      "work_package": "W9",
+      "dependencies": [
+        "CO-EQ-01",
+        "CO-EVID-05"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "replay uses the declared version; missing explanation support is explicit; the receipt distinguishes a rule-based check from a separately checked proof certificate.",
+      "next_gate": "W9 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T23"
+      ]
+    },
+    "CO-EQ-03": {
+      "title": "Bounded search",
+      "requirement_version": "2.0",
+      "text": "Rewriting MUST enforce node, iteration, time and memory allowances and return the actual stop reason. Acceptance: a bounded best candidate is not reported as a fixed point or globally optimal plan when the search was truncated.",
+      "owner": "rewrite/solver maintainers",
+      "work_package": "W9",
+      "dependencies": [
+        "CO-EQ-01",
+        "CO-POLY-05"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "a bounded best candidate is not reported as a fixed point or globally optimal plan when the search was truncated.",
+      "next_gate": "W9 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T23"
+      ]
+    },
+    "CO-EQ-04": {
+      "title": "Existing-engine reuse and identity",
+      "requirement_version": "2.0",
+      "text": "The adapters MUST preserve applicable Rusty Red semantics and bind rule packs, schema, assumptions, graph/registry revisions and cost model. Acceptance: stale identities are rejected or recomputed; a general operation graph is never silently interpreted as Rusty Red query IR.",
+      "owner": "rewrite/solver maintainers",
+      "work_package": "W9",
+      "dependencies": [
+        "CO-EQ-01",
+        "CO-DATA-02"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "stale identities are rejected or recomputed; a general operation graph is never silently interpreted as Rusty Red query IR.",
+      "next_gate": "W9 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T23"
+      ]
+    },
+    "CO-SYN-01": {
+      "title": "Fixed specification",
+      "requirement_version": "2.0",
+      "text": "Search and repair MUST preserve the specification, grammar and assumptions unless a new problem revision is explicitly created. Acceptance: deleting a failing condition cannot turn an unsuccessful candidate into success for the original task.",
+      "owner": "rewrite/solver maintainers",
+      "work_package": "W9",
+      "dependencies": [
+        "CO-CAP-02",
+        "CO-POLY-01"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "deleting a failing condition cannot turn an unsuccessful candidate into success for the original task.",
+      "next_gate": "W9 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T24"
+      ]
+    },
+    "CO-SYN-02": {
+      "title": "Candidate validation",
+      "requirement_version": "2.0",
+      "text": "A candidate MUST pass separate grammar and semantic validation gates before reuse. Acceptance: a function satisfying examples but violating the universal contract is refused; the validator identity and scope are recorded.",
+      "owner": "rewrite/solver maintainers",
+      "work_package": "W9",
+      "dependencies": [
+        "CO-SYN-01",
+        "CO-VER-01"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "a function satisfying examples but violating the universal contract is refused; the validator identity and scope are recorded.",
+      "next_gate": "W9 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T24"
+      ]
+    },
+    "CO-SYN-03": {
+      "title": "Honest synthesis outcomes",
+      "requirement_version": "2.0",
+      "text": "Solution, demonstrated no-solution under the posed query, unknown, timeout and execution failure MUST remain distinct. Acceptance: a resource limit cannot become a claim that no admissible function exists.",
+      "owner": "rewrite/solver maintainers",
+      "work_package": "W9",
+      "dependencies": [
+        "CO-SYN-01",
+        "CO-EVID-01"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "a resource limit cannot become a claim that no admissible function exists.",
+      "next_gate": "W9 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T24"
+      ]
+    },
+    "CO-SYN-04": {
+      "title": "Bounded artifact admission",
+      "requirement_version": "2.0",
+      "text": "Generated artifacts MUST enter the same registry, resource and effect boundaries as other executors. Acceptance: synthesis cannot grant a function new imports, network access or authority; the saved artifact declares its applicability conditions.",
+      "owner": "rewrite/solver maintainers",
+      "work_package": "W9",
+      "dependencies": [
+        "CO-SYN-02",
+        "CO-POLY-05",
+        "CO-POLY-06"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "synthesis cannot grant a function new imports, network access or authority; the saved artifact declares its applicability conditions.",
+      "next_gate": "W9 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T24"
+      ]
+    },
+    "CO-SYN-05": {
+      "title": "Revalidation and invalidation",
+      "requirement_version": "2.0",
+      "text": "Source-interpretation, specification, grammar or backend changes MUST invalidate incompatible synthesized artifacts. Acceptance: a later task reuses a function only when its contract matches; changing an entity mapping or unit cannot reuse an old validation result.",
+      "owner": "rewrite/solver maintainers",
+      "work_package": "W9",
+      "dependencies": [
+        "CO-SYN-02",
+        "CO-CACHE-03"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "a later task reuses a function only when its contract matches; changing an entity mapping or unit cannot reuse an old validation result.",
+      "next_gate": "W9 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T24"
+      ]
+    },
+    "CO-INC-01": {
+      "title": "Fresh-evaluation equivalence",
+      "requirement_version": "2.0",
+      "text": "At a completed revision, an incremental view MUST agree with fresh evaluation for its advertised semantics. Acceptance: insert/delete/correction fixtures compare the full output and relevant assurance, not just counts.",
+      "owner": "corpus/maintenance maintainers",
+      "work_package": "W10",
+      "dependencies": [
+        "CO-DATA-02",
+        "CO-POLY-03"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "insert/delete/correction fixtures compare the full output and relevant assurance, not just counts.",
+      "next_gate": "W10 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T25"
+      ]
+    },
+    "CO-INC-02": {
+      "title": "Alternative-support retention",
+      "requirement_version": "2.0",
+      "text": "Maintenance MUST preserve valid alternative derivations and invalidate affected artifacts. Acceptance: deleting one of two independent supporting paths retains the conclusion; deleting the final path retracts it and invalidates dependent context.",
+      "owner": "corpus/maintenance maintainers",
+      "work_package": "W10",
+      "dependencies": [
+        "CO-INC-01",
+        "CO-CACHE-03"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "deleting one of two independent supporting paths retains the conclusion; deleting the final path retracts it and invalidates dependent context.",
+      "next_gate": "W10 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T25"
+      ]
+    },
+    "CO-INC-03": {
+      "title": "Stable updates and recovery",
+      "requirement_version": "2.0",
+      "text": "Update IDs, revision order and checkpoints MUST prevent duplicate application after delivery retries or restart. Acceptance: duplicate and out-of-order changes follow a documented policy and converge to the same supported snapshot.",
+      "owner": "corpus/maintenance maintainers",
+      "work_package": "W10",
+      "dependencies": [
+        "CO-DATA-02",
+        "CO-RUN-02"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "duplicate and out-of-order changes follow a documented policy and converge to the same supported snapshot.",
+      "next_gate": "W10 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T25"
+      ]
+    },
+    "CO-INC-04": {
+      "title": "Explicit completeness",
+      "requirement_version": "2.0",
+      "text": "Results MUST identify the source revision through which processing is complete. Acceptance: a pending frontier cannot be reported as current; a consumer requiring a later revision waits or receives an explicit incomplete outcome.",
+      "owner": "corpus/maintenance maintainers",
+      "work_package": "W10",
+      "dependencies": [
+        "CO-INC-03",
+        "CO-EVID-03"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "a pending frontier cannot be reported as current; a consumer requiring a later revision waits or receives an explicit incomplete outcome.",
+      "next_gate": "W10 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T25"
+      ]
+    },
+    "CO-INC-05": {
+      "title": "Durable historical evidence",
+      "requirement_version": "2.0",
+      "text": "Compaction and cache eviction MUST preserve historical receipts and their resolvable evidence obligations. Acceptance: an old answer remains inspectable after live state is compacted, without pretending the current view is the historical one.",
+      "owner": "corpus/maintenance maintainers",
+      "work_package": "W10",
+      "dependencies": [
+        "CO-INC-03",
+        "CO-DATA-02"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "an old answer remains inspectable after live state is compacted, without pretending the current view is the historical one.",
+      "next_gate": "W10 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T26"
+      ]
+    },
+    "CO-INC-06": {
+      "title": "Negation and semantic changes",
+      "requirement_version": "2.0",
+      "text": "Negative facts, aggregates and learned judgments MUST retain their scope and update rules. Acceptance: incomplete lower strata cannot support negation; unsupported semantic updates trigger invalidation/recomputation rather than a fabricated incremental answer.",
+      "owner": "corpus/maintenance maintainers",
+      "work_package": "W10",
+      "dependencies": [
+        "CO-INC-01",
+        "CO-EVID-03"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "incomplete lower strata cannot support negation; unsupported semantic updates trigger invalidation/recomputation rather than a fabricated incremental answer.",
+      "next_gate": "W10 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T25"
+      ]
+    },
+    "CO-VER-01": {
+      "title": "Separate status axes",
+      "requirement_version": "2.0",
+      "text": "Results MUST distinguish invocation lifecycle, domain outcome, assurance and coverage. Acceptance: a completed solve returning UNSAT is not a transport failure; a timeout, unsupported claim and false predicate cannot collapse into one Boolean.",
+      "owner": "verification/controller owners",
+      "work_package": "W11",
+      "dependencies": [
+        "CO-CAP-02",
+        "CO-POLY-01"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "a completed solve returning UNSAT is not a transport failure; a timeout, unsupported claim and false predicate cannot collapse into one Boolean.",
+      "next_gate": "W11 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T27",
+        "T34",
+        "T35"
+      ]
+    },
+    "CO-VER-02": {
+      "title": "Actionable feedback",
+      "requirement_version": "2.0",
+      "text": "A checker MUST return supported machine-grounded diagnostics and their scope, or explicitly state that only a coarse outcome is available. Acceptance: a repair loop can locate a violated obligation without relying on the model to invent why the checker failed.",
+      "owner": "verification/controller owners",
+      "work_package": "W11",
+      "dependencies": [
+        "CO-VER-01",
+        "CO-EVID-01"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "a repair loop can locate a violated obligation without relying on the model to invent why the checker failed.",
+      "next_gate": "W11 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T27",
+        "T34"
+      ]
+    },
+    "CO-VER-03": {
+      "title": "Fixed acceptance conditions",
+      "requirement_version": "2.0",
+      "text": "Candidate repair MUST preserve the task's acceptance conditions and checker inputs unless a new interpretation is recorded. Acceptance: weakening an assertion, changing a theorem or dropping evidence cannot silently satisfy the previous task.",
+      "owner": "verification/controller owners",
+      "work_package": "W11",
+      "dependencies": [
+        "CO-VER-01",
+        "CO-CAP-02"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "weakening an assertion, changing a theorem or dropping evidence cannot silently satisfy the previous task.",
+      "next_gate": "W11 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T22",
+        "T27",
+        "T34",
+        "T35"
+      ]
+    },
+    "CO-VER-04": {
+      "title": "Bounded search and repair",
+      "requirement_version": "2.0",
+      "text": "The controller MUST budget candidate generation, checking and retries together, retain attempt identity and detect repeated equivalent failures. Acceptance: child calls cannot reset limits; exhausted search returns the best admissible result or a scoped unresolved outcome.",
+      "owner": "verification/controller owners",
+      "work_package": "W11",
+      "dependencies": [
+        "CO-VER-01",
+        "CO-VER-03",
+        "CO-RUN-04"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "child calls cannot reset limits; exhausted search returns the best admissible result or a scoped unresolved outcome.",
+      "next_gate": "W11 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T27",
+        "T34"
+      ]
+    },
+    "CO-VER-05": {
+      "title": "Evidence-preserving explanations",
+      "requirement_version": "2.0",
+      "text": "Explanations MUST reference actual checked artifacts, sources and assumptions. Acceptance: a generated explanation cannot create a certificate, erase uncertainty or stand in for missing evidence; compact packets retain recovery handles.",
+      "owner": "verification/controller owners",
+      "work_package": "W11",
+      "dependencies": [
+        "CO-VER-01",
+        "CO-EVID-01"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "a generated explanation cannot create a certificate, erase uncertainty or stand in for missing evidence; compact packets retain recovery handles.",
+      "next_gate": "W11 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T27",
+        "T34",
+        "T35"
+      ]
+    },
+    "CO-VER-06": {
+      "title": "Grounded claim repair",
+      "requirement_version": "2.0",
+      "text": "Answer checking MUST distinguish exact checks, textual support, contradiction assessment and retrieval insufficiency. Acceptance: an unsupported claim triggers revision or evidence gathering, and a failed verifier cannot be interpreted as a valid negative observation.",
+      "owner": "verification/controller owners",
+      "work_package": "W11",
+      "dependencies": [
+        "CO-VER-03",
+        "CO-EVID-02"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "an unsupported claim triggers revision or evidence gathering, and a failed verifier cannot be interpreted as a valid negative observation.",
+      "next_gate": "W11 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T28",
+        "T34"
+      ]
+    },
+    "CO-POLY-01": {
+      "title": "Manifest negotiation",
+      "requirement_version": "2.0",
+      "text": "Every executor form MUST negotiate supported contracts and limits before work is admitted. Acceptance: incompatible schema, runtime or theory requirements produce typed unavailable/unsupported results before expenditure.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "dependencies": [
+        "CO-OWN-02",
+        "CO-CAP-04"
+      ],
+      "status": "partial",
+      "implementation": [
+        "src/workers.rs",
+        "spec/SPEC-SEMANTIC-WORKER-v1.md"
+      ],
+      "acceptance_tests": [
+        "tests/semantic_workers.rs::qualifies_the_manifest_and_prices_host_mapped_tokens"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        }
+      ],
+      "remaining": "The filter profile negotiates the protocol, installed backend revision, supported operator and allowed model count before inference. Wider engine contracts, types and platform qualification remain open.",
+      "next_gate": "W8 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T21",
+        "T32"
+      ]
+    },
+    "CO-POLY-02": {
+      "title": "Cross-language semantics",
+      "requirement_version": "2.0",
+      "text": "Adapters MUST preserve declared numeric, temporal, collection and missing-value semantics. Acceptance: conformance covers integers beyond JavaScript's exact-number range, decimal scale, non-finite values, null/missing/false/zero, empty sequences, Unicode, time zones, ordering and ties.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "dependencies": [
+        "CO-CAP-01",
+        "CO-IR-01"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "conformance covers integers beyond JavaScript's exact-number range, decimal scale, non-finite values, null/missing/false/zero, empty sequences, Unicode, time zones, ordering and ties.",
+      "next_gate": "W8 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T21",
+        "T32"
+      ]
+    },
+    "CO-POLY-03": {
+      "title": "Portable persistence",
+      "requirement_version": "2.0",
+      "text": "Cross-process durable state MUST use canonical specifications and scoped artifacts, with backend-specific acceleration artifacts treated as replaceable. Acceptance: a restart never depends on an unversioned live object or arbitrary object deserialization.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "dependencies": [
+        "CO-DATA-04",
+        "CO-RUN-02"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "a restart never depends on an unversioned live object or arbitrary object deserialization.",
+      "next_gate": "W8 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T31"
+      ]
+    },
+    "CO-POLY-04": {
+      "title": "Attempt reconciliation",
+      "requirement_version": "2.0",
+      "text": "Logical operations, attempts and nested provider calls MUST have distinct identities. Active-plan result commitment MUST reject stale revisions and duplicate results, while attempt artifacts, provider outcomes and incurred or uncertain costs remain durably reconciled. Acceptance: late paid work remains accounted for, duplicate cost events are not charged twice, and a crash after dispatch retains uncertain outcome/charge exposure; deduplicated commitment is not advertised as exactly-once external execution.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "dependencies": [
+        "CO-RUN-02",
+        "CO-RUN-06",
+        "CO-PLAN-02"
+      ],
+      "status": "partial",
+      "implementation": [
+        "src/workers.rs",
+        "src/workers/inference.rs"
+      ],
+      "acceptance_tests": [
+        "tests/semantic_workers.rs::rejects_stale_output_unknown_rows_and_repeated_broker_call_ids",
+        "tests/semantic_workers.rs::retains_an_uncertain_provider_charge_without_creating_a_negative_result"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        }
+      ],
+      "remaining": "The filter correlates plan, attempt and nested calls, rejects repeated call IDs and retains unsettled charges in the parent ledger. Durable reconciliation across coordinator restart and superseded runs remains open.",
+      "next_gate": "W8 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T31"
+      ]
+    },
+    "CO-POLY-05": {
+      "title": "Resource and cancellation boundaries",
+      "requirement_version": "2.0",
+      "text": "Each profile MUST separately bound guest/kernel work, host callbacks, external calls and whole-operation time/memory. Acceptance: interrupting a guest does not erase an in-flight host call; cancellation reports what actually stopped.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "dependencies": [
+        "CO-RUN-06",
+        "CO-CAP-04"
+      ],
+      "status": "partial",
+      "implementation": [
+        "src/workers/process.rs",
+        "src/workers/inference.rs"
+      ],
+      "acceptance_tests": [
+        "src/workers/process.rs",
+        "tests/semantic_workers.rs::retains_an_uncertain_provider_charge_without_creating_a_negative_result"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        }
+      ],
+      "remaining": "The supervised child bounds frames, pipe I/O and direct-process lifetime. Inference receives the remaining deadline; external cancellation, guest memory limits and OS sandbox profiles remain open.",
+      "next_gate": "W8 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T31"
+      ]
+    },
+    "CO-POLY-06": {
+      "title": "Enclosing authority",
+      "requirement_version": "2.0",
+      "text": "Delegated workers MUST use the admitted corpus, inference, effect and budget interfaces. Acceptance: helper models and optimizer sampling are accounted to the parent; a worker policy or generated expression cannot grant itself capabilities.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "dependencies": [
+        "CO-OWN-04",
+        "CO-RUN-04",
+        "CO-DATA-04"
+      ],
+      "status": "partial",
+      "implementation": [
+        "src/workers.rs",
+        "src/workers/inference.rs",
+        "workers/_protocol.py"
+      ],
+      "acceptance_tests": [
+        "tests/semantic_workers.rs::pinned_abacus_samples_competing_implementations_through_the_rust_front_door",
+        "tests/semantic_workers.rs::enforces_snapshot_model_and_price_grants_before_spending"
+      ],
+      "evidence": [
+        {
+          "class": "local_real_backend_with_controlled_inference",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        }
+      ],
+      "remaining": "The filter worker receives a bounded host materialization and a fixed inference grant. Nested supported worker calls reserve through the enclosing ledger. OS isolation, external effects, persistent calls and general recursive budgets remain open.",
+      "next_gate": "W8 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T31",
+        "T32"
+      ]
+    },
+    "CO-PERF-01": {
+      "title": "Full-path observations",
+      "requirement_version": "2.0",
+      "text": "Capability evaluation MUST include preparation, transfers, compilation/startup, computation, checking and final synthesis. Acceptance: a faster kernel cannot conceal higher end-to-end latency, unobserved CPU use or duplicated inference.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "dependencies": [
+        "CO-PLAN-02",
+        "CO-POLY-02"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "a faster kernel cannot conceal higher end-to-end latency, unobserved CPU use or duplicated inference.",
+      "next_gate": "W8 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T33"
+      ]
+    },
+    "CO-PERF-02": {
+      "title": "Evidence-based replacement",
+      "requirement_version": "2.0",
+      "text": "A port or backend replacement MUST preserve declared results, failures, assumptions and assurance, with performance measured on relevant workloads. Acceptance: replacing Python syntax with Rust is not treated as evidence of a speedup; direct integration requirements remain independently satisfied.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "dependencies": [
+        "CO-PERF-01",
+        "CO-POLY-01"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "replacing Python syntax with Rust is not treated as evidence of a speedup; direct integration requirements remain independently satisfied.",
+      "next_gate": "W8 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T33"
+      ]
+    },
+    "CO-PERF-03": {
+      "title": "Bounded deployment cost",
+      "requirement_version": "2.0",
+      "text": "Profiles MUST declare startup, memory, concurrency and retained-state behavior and support on-demand activation or a documented shared pool. Acceptance: inactive specialist profiles consume no per-user worker allocation unless explicitly provisioned.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "dependencies": [
+        "CO-CAP-04",
+        "CO-POLY-05"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "inactive specialist profiles consume no per-user worker allocation unless explicitly provisioned.",
+      "next_gate": "W8 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T33"
+      ]
+    },
+    "CO-PERF-04": {
+      "title": "Capability acceptance",
+      "requirement_version": "2.0",
+      "text": "A capability claim MUST be supported by completed tasks with correct interpretation, results and evidence under a declared budget. Acceptance: schema validity, receipt hashes, lower token counts or oracle-supplied operation labels alone cannot establish autonomous capability improvement.",
+      "owner": "verification/controller owners",
+      "work_package": "W11",
+      "dependencies": [
+        "CO-PERF-01",
+        "CO-VER-04",
+        "CO-VAL-03"
+      ],
+      "status": "specified",
+      "implementation": [],
+      "acceptance_tests": [],
+      "evidence": [],
+      "remaining": "schema validity, receipt hashes, lower token counts or oracle-supplied operation labels alone cannot establish autonomous capability improvement.",
+      "next_gate": "W11 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T34"
+      ]
     },
     "CO-MIG-01": {
       "title": "Parity inventory",
@@ -1221,7 +2612,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "every difference is ported, intentionally versioned or retained as an explicit compatibility obligation; Aries is not lost and standalone does not import Theorem-only dependencies.",
-      "next_gate": "W6 acceptance in docs/architecture.md"
+      "next_gate": "W6 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T18"
+      ]
     },
     "CO-MIG-02": {
       "title": "Upstream consumption",
@@ -1238,7 +2632,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "real context and scheduling entry points execute that dependency, including a restart; replacing an import while retaining a duplicate hidden implementation is insufficient.",
-      "next_gate": "W6 acceptance in docs/architecture.md"
+      "next_gate": "W6 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T18"
+      ]
     },
     "CO-MIG-03": {
       "title": "Staged rollout and retirement",
@@ -1255,7 +2652,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "shadow runs compare pure/read-only work or replay recorded effects, without duplicating external actions; rollout identifies the active implementation, rollback uses compatible state, and compatibility shims have a defined retirement condition.",
-      "next_gate": "W6 acceptance in docs/architecture.md"
+      "next_gate": "W6 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T18"
+      ]
     },
     "CO-MIG-04": {
       "title": "Portable domain packs",
@@ -1272,7 +2672,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "a Mott-oriented workload and a second non-funding context or research workload run through the same unmodified core and public protocol.",
-      "next_gate": "W6 acceptance in docs/architecture.md"
+      "next_gate": "W6 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T17"
+      ]
     },
     "CO-MIG-05": {
       "title": "Host independence",
@@ -1289,7 +2692,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "contract conformance and accounting hold outside Theorem; measured quality claims remain scoped to the evaluated providers and workloads.",
-      "next_gate": "W6 acceptance in docs/architecture.md"
+      "next_gate": "W6 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T01"
+      ]
     },
     "CO-VAL-01": {
       "title": "Requirement traceability",
@@ -1309,10 +2715,17 @@
         {
           "class": "static_and_fixture_contract",
           "path": "docs/plans/planner-contracts/RECORD.md"
+        },
+        {
+          "class": "static_ledger_audit",
+          "path": "tests/planner_contracts.rs::architecture_ledger_preserves_every_canonical_requirement"
         }
       ],
       "remaining": "",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T20"
+      ]
     },
     "CO-VAL-02": {
       "title": "Evidence classes",
@@ -1327,16 +2740,30 @@
         "spec/SPEC-PLANNER-CONTRACT-v1.md"
       ],
       "acceptance_tests": [
-        "tests/planner_contracts.rs"
+        "tests/planner_contracts.rs",
+        "tests/durable_runtime.rs::durable_runtime_reopens_real_corpus_and_preserves_progress_when_a_process_dies",
+        "tests/mcp_stdio.rs::durable_mcp_frontier_reopens_and_rejects_wrong_scope_invalid_replies_and_replays",
+        "tests/aries_schedule.rs::standalone_front_doors_preserve_temporal_status_and_evidence"
       ],
       "evidence": [
         {
           "class": "fixture_contract",
           "path": "docs/plans/planner-contracts/RECORD.md"
+        },
+        {
+          "class": "filesystem_restart_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
+        },
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
         }
       ],
-      "remaining": "This slice labels fixture/contract evidence separately; real-backend and evaluated workload evidence remain.",
-      "next_gate": "W1 acceptance in docs/architecture.md"
+      "remaining": "The ledger distinguishes fixture and contract tests, real filesystem/process-restart tests and the real standalone Aries backend. Semantic worker integration, downstream migration and evaluated workload results still require separate evidence.",
+      "next_gate": "W1 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T20"
+      ]
     },
     "CO-VAL-03": {
       "title": "Semantic evaluation",
@@ -1353,7 +2780,11 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "held-out results report sample size, uncertainty, model/corpus versions and failures; candidate recall is measured separately from final supported-answer quality.",
-      "next_gate": "W6 acceptance in docs/architecture.md"
+      "next_gate": "W6 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T17",
+        "T20"
+      ]
     },
     "CO-VAL-04": {
       "title": "Operational conformance",
@@ -1370,7 +2801,10 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "absent backends, worker crashes, cancellation and malformed results produce declared outcomes through the public entry point.",
-      "next_gate": "W6 acceptance in docs/architecture.md"
+      "next_gate": "W6 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T20"
+      ]
     },
     "CO-VAL-05": {
       "title": "No silent scope loss",
@@ -1387,7 +2821,941 @@
       "acceptance_tests": [],
       "evidence": [],
       "remaining": "each release reports fulfilled, remaining and intentionally changed requirements; tests and documentation cannot imply broader capability than the evidence supports.",
-      "next_gate": "W6 acceptance in docs/architecture.md"
+      "next_gate": "W6 acceptance in docs/architecture.md",
+      "acceptance_cases": [
+        "T20"
+      ]
+    }
+  },
+  "acceptance_cases": {
+    "T01": {
+      "title": "Contract parity",
+      "required_evidence": "Equivalent public library and MCP requests; version rejection; typed error and result parity.",
+      "principal_requirements": [
+        "CO-OWN-01",
+        "CO-OWN-02",
+        "CO-OWN-03",
+        "CO-IR-01",
+        "CO-MIG-05"
+      ]
+    },
+    "T02": {
+      "title": "Mixed bindings",
+      "required_evidence": "Exact and neural parents, nested/array values, false/zero/null, forced injection/truncation and persisted resume.",
+      "principal_requirements": [
+        "CO-IR-02",
+        "CO-RUN-02",
+        "CO-CTX-01"
+      ]
+    },
+    "T03": {
+      "title": "Quality enforcement",
+      "required_evidence": "No qualifying candidate; explicit degraded policy; raw confidence kept separate from observed outcome.",
+      "principal_requirements": [
+        "CO-PLAN-01",
+        "CO-EVID-01",
+        "CO-EVID-04"
+      ]
+    },
+    "T04": {
+      "title": "Cache correctness",
+      "required_evidence": "Changed source/prompt/model/schema/scope, uncertain hit, partial negative and corrected entity merge.",
+      "principal_requirements": [
+        "CO-DATA-02",
+        "CO-DATA-05",
+        "CO-CACHE-01",
+        "CO-CACHE-02",
+        "CO-CACHE-03",
+        "CO-CACHE-04"
+      ]
+    },
+    "T05": {
+      "title": "Runtime restart",
+      "required_evidence": "Real registered native, corpus and semantic services after persist/process restart; pending result validation.",
+      "principal_requirements": [
+        "CO-RUN-01",
+        "CO-RUN-02",
+        "CO-RUN-06",
+        "CO-SEM-06"
+      ]
+    },
+    "T06": {
+      "title": "Corpus scale and coverage",
+      "required_evidence": "Corpus beyond prompt capacity; bounded reads; stable citations; raw evidence absent from graph; denied/stale handles.",
+      "principal_requirements": [
+        "CO-DATA-01",
+        "CO-DATA-02",
+        "CO-DATA-03",
+        "CO-DATA-04",
+        "CO-DATA-05",
+        "CO-EVID-02",
+        "CO-EVID-03"
+      ]
+    },
+    "T07": {
+      "title": "LOTUS front door",
+      "required_evidence": "Real pinned library, supported lazy fragment, lineage, scoped settings and paid calibration accounting.",
+      "principal_requirements": [
+        "CO-SEM-01",
+        "CO-SEM-03",
+        "CO-SEM-04",
+        "CO-SEM-07",
+        "CO-PLAN-02",
+        "CO-PLAN-06"
+      ]
+    },
+    "T08": {
+      "title": "Abacus front door",
+      "required_evidence": "Real competing implementations, honored configuration, sampling expense, selected plan and held-out measurements.",
+      "principal_requirements": [
+        "CO-SEM-02",
+        "CO-SEM-03",
+        "CO-SEM-04",
+        "CO-PLAN-02",
+        "CO-PLAN-06"
+      ]
+    },
+    "T09": {
+      "title": "Worker failure semantics",
+      "required_evidence": "Provider outage, invalid JSON/schema, partial extraction and thread/config isolation; failure never becomes false relevance.",
+      "principal_requirements": [
+        "CO-SEM-04",
+        "CO-SEM-05",
+        "CO-SEM-07",
+        "CO-EVID-03"
+      ]
+    },
+    "T10": {
+      "title": "Budget and cancellation",
+      "required_evidence": "Concurrent reservations, helper/judge/embedding calls, paid endpoint pricing, cancellation and unresolved in-flight cost.",
+      "principal_requirements": [
+        "CO-PLAN-02",
+        "CO-PLAN-03",
+        "CO-RUN-04",
+        "CO-RUN-06"
+      ]
+    },
+    "T11": {
+      "title": "Aries parity",
+      "required_evidence": "Existing constraints, disabled feature, exhaustive small oracle, independent schedule validation and all solver statuses.",
+      "principal_requirements": [
+        "CO-ARI-01",
+        "CO-ARI-02",
+        "CO-ARI-03",
+        "CO-ARI-04",
+        "CO-ARI-06"
+      ]
+    },
+    "T12": {
+      "title": "Live resources and replan",
+      "required_evidence": "Actual leases, varied durations, pinned accepted work, unit checks, stale plan rejection and no repeated effects.",
+      "principal_requirements": [
+        "CO-ARI-05",
+        "CO-PLAN-04",
+        "CO-RUN-03",
+        "CO-IR-05"
+      ]
+    },
+    "T13": {
+      "title": "Actual batch and fusion",
+      "required_evidence": "Invocation-level correlation, correct result routing and no double billing; unimplemented fusion labeled estimated.",
+      "principal_requirements": [
+        "CO-PLAN-05",
+        "CO-OWN-04"
+      ]
+    },
+    "T14": {
+      "title": "Context integrity",
+      "required_evidence": "Actual tokenizer limit, mandatory bundles, contradictions, support dependencies, omitted handles and stable prefix.",
+      "principal_requirements": [
+        "CO-CTX-02",
+        "CO-CTX-03",
+        "CO-CTX-04",
+        "CO-CTX-05",
+        "CO-CTX-06",
+        "CO-EVID-02",
+        "CO-EVID-03"
+      ]
+    },
+    "T15": {
+      "title": "Recursive inquiry",
+      "required_evidence": "New fragment from intermediate evidence; narrowed child scope; shared limits; bounded tool/code execution.",
+      "principal_requirements": [
+        "CO-RUN-03",
+        "CO-RUN-04",
+        "CO-RUN-05",
+        "CO-RUN-06",
+        "CO-RUN-07",
+        "CO-IR-04",
+        "CO-IR-05"
+      ]
+    },
+    "T16": {
+      "title": "Global semantic operations",
+      "required_evidence": "Join/candidate scope, partitioned top-k/aggregate, duplicate IDs, one-to-many lineage and unsupported semantics.",
+      "principal_requirements": [
+        "CO-IR-03",
+        "CO-SEM-07"
+      ]
+    },
+    "T17": {
+      "title": "End-to-end research",
+      "required_evidence": "Common task across direct, retrieval, exact preparation, LOTUS and Abacus routes where supported; full cost and latency.",
+      "principal_requirements": [
+        "CO-PLAN-06",
+        "CO-MIG-04",
+        "CO-VAL-03"
+      ]
+    },
+    "T18": {
+      "title": "Theorem cutover",
+      "required_evidence": "Real scheduling and context paths use standalone; shadow comparison, restart, rollback and legacy retirement.",
+      "principal_requirements": [
+        "CO-MIG-01",
+        "CO-MIG-02",
+        "CO-MIG-03",
+        "CO-OWN-01"
+      ]
+    },
+    "T19": {
+      "title": "Learning compatibility",
+      "required_evidence": "Versioned episodes, bounded policy actions, external trainer interface and grounding gate for promotion.",
+      "principal_requirements": [
+        "CO-LEARN-01",
+        "CO-LEARN-02",
+        "CO-LEARN-03",
+        "CO-CTX-06"
+      ]
+    },
+    "T20": {
+      "title": "Scope and release audit",
+      "required_evidence": "Every canonical ID maps to code/evidence or an explicit remaining obligation; locks and feature profiles verified.",
+      "principal_requirements": [
+        "CO-VAL-01",
+        "CO-VAL-02",
+        "CO-VAL-03",
+        "CO-VAL-04",
+        "CO-VAL-05"
+      ]
+    },
+    "T21": {
+      "title": "Polyglot conformance",
+      "required_evidence": "Equivalent supported operations through two implementation languages; large integers, units, decimals, missing/null and collection semantics.",
+      "principal_requirements": [
+        "CO-CAP-01",
+        "CO-CAP-04",
+        "CO-POLY-01",
+        "CO-POLY-02"
+      ]
+    },
+    "T22": {
+      "title": "Problem interpretation",
+      "required_evidence": "Source-to-field/constraint mapping, conflicting records, incomplete CUE values, explicit defaults and revised problem identity.",
+      "principal_requirements": [
+        "CO-CAP-02",
+        "CO-CAP-03",
+        "CO-NUM-01",
+        "CO-VER-03"
+      ]
+    },
+    "T23": {
+      "title": "Equality integration",
+      "required_evidence": "Existing engine through public entry point, supported query/expression lowering, replay, stale snapshots, effect refusal and bounded stop reasons.",
+      "principal_requirements": [
+        "CO-EQ-01",
+        "CO-EQ-02",
+        "CO-EQ-03",
+        "CO-EQ-04"
+      ]
+    },
+    "T24": {
+      "title": "Synthesis and reuse",
+      "required_evidence": "Fixed grammar/specification; wrong-grammar candidate; universal counterexample; unknown vs no-solution; dependency invalidation.",
+      "principal_requirements": [
+        "CO-SYN-01",
+        "CO-SYN-02",
+        "CO-SYN-03",
+        "CO-SYN-04",
+        "CO-SYN-05"
+      ]
+    },
+    "T25": {
+      "title": "Incremental maintenance",
+      "required_evidence": "Insertions, deletions, corrections, cycles, alternative supports, duplicate/out-of-order updates and restart compared with fresh evaluation.",
+      "principal_requirements": [
+        "CO-INC-01",
+        "CO-INC-02",
+        "CO-INC-03",
+        "CO-INC-04",
+        "CO-INC-06"
+      ]
+    },
+    "T26": {
+      "title": "Historical evidence",
+      "required_evidence": "Inspect an old answer after compaction, changed extraction and corrected entity identity.",
+      "principal_requirements": [
+        "CO-INC-05",
+        "CO-DATA-02",
+        "CO-DATA-05",
+        "CO-CACHE-03",
+        "CO-CACHE-04"
+      ]
+    },
+    "T27": {
+      "title": "Check-and-repair",
+      "required_evidence": "Actual failed obligation and counterexample drive revision without changing acceptance; repeated attempts stop under one budget.",
+      "principal_requirements": [
+        "CO-VER-01",
+        "CO-VER-02",
+        "CO-VER-03",
+        "CO-VER-04",
+        "CO-VER-05"
+      ]
+    },
+    "T28": {
+      "title": "Grounded answer checking",
+      "required_evidence": "Exact claim mismatch, unsupported textual claim, missing retrieval, contradictory source and verifier outage remain distinct.",
+      "principal_requirements": [
+        "CO-VER-06",
+        "CO-EVID-01",
+        "CO-EVID-02",
+        "CO-EVID-03",
+        "CO-EVID-04"
+      ]
+    },
+    "T29": {
+      "title": "Numerical fidelity",
+      "required_evidence": "Feasible-at-timeout vs optimal, domain conditions, residuals, unit mismatch and containment-preserving interval serialization.",
+      "principal_requirements": [
+        "CO-NUM-01",
+        "CO-NUM-02",
+        "CO-NUM-03",
+        "CO-NUM-04"
+      ]
+    },
+    "T30": {
+      "title": "Statistical/scientific profiles",
+      "required_evidence": "Conditional probabilities, correlated sources, diagnostic failure, numerical vs statistical uncertainty and unresolved causal queries.",
+      "principal_requirements": [
+        "CO-STAT-01",
+        "CO-STAT-02",
+        "CO-STAT-03",
+        "CO-STAT-04"
+      ]
+    },
+    "T31": {
+      "title": "Execution/recovery",
+      "required_evidence": "Worker crash after paid call, late superseded result, trap vs yield, host-call cancellation and preserved uncertain exposure.",
+      "principal_requirements": [
+        "CO-POLY-03",
+        "CO-POLY-04",
+        "CO-POLY-05",
+        "CO-POLY-06",
+        "CO-RUN-01",
+        "CO-RUN-02",
+        "CO-RUN-06",
+        "CO-RUN-07"
+      ]
+    },
+    "T32": {
+      "title": "Transfer and relational lowering",
+      "required_evidence": "Arrow types/lineage/scope; unsupported Substrait extension; no implicit conversion of an overall operation graph into relational IR.",
+      "principal_requirements": [
+        "CO-POLY-01",
+        "CO-POLY-02",
+        "CO-POLY-06",
+        "CO-IR-03",
+        "CO-IR-04"
+      ]
+    },
+    "T33": {
+      "title": "Performance and deployment",
+      "required_evidence": "Cold/warm startup, compilation, transfer, kernel, checking and final response; optional runtime activation and measured port parity.",
+      "principal_requirements": [
+        "CO-PERF-01",
+        "CO-PERF-02",
+        "CO-PERF-03"
+      ]
+    },
+    "T34": {
+      "title": "General-purpose capability",
+      "required_evidence": "Non-programming task completed through interpretation, engine selection, checking and final answer; cost includes failed attempts.",
+      "principal_requirements": [
+        "CO-CAP-01",
+        "CO-CAP-02",
+        "CO-CAP-03",
+        "CO-CAP-04",
+        "CO-VER-01",
+        "CO-VER-02",
+        "CO-VER-03",
+        "CO-VER-04",
+        "CO-VER-05",
+        "CO-VER-06",
+        "CO-PERF-04"
+      ]
+    },
+    "T35": {
+      "title": "Specialist boundaries",
+      "required_evidence": "Lean statement/axiom identity; a language-agent verifier is optional; a rule profile preserves its declared closed/open-scope and alternative-solution semantics.",
+      "principal_requirements": [
+        "CO-CAP-02",
+        "CO-CAP-04",
+        "CO-VER-01",
+        "CO-VER-03",
+        "CO-VER-05",
+        "CO-STAT-01",
+        "CO-STAT-02"
+      ]
+    }
+  },
+  "work_packages": {
+    "W1": {
+      "title": "Contracts and correctness",
+      "dependencies": [],
+      "exit_gate": "Establish canonical schemas; close mixed binding, quality, cache-inflation and evidence-label blockers. Start the bidirectional inventory."
+    },
+    "W2": {
+      "title": "Corpus and durable runtime",
+      "dependencies": [
+        "W1"
+      ],
+      "exit_gate": "W1 contracts. Prove bounded source access, persistence/restart, scoped handles and effect-safe recovery."
+    },
+    "W3": {
+      "title": "Native Aries parity",
+      "dependencies": [
+        "W1"
+      ],
+      "exit_gate": "W1 contracts; coordinated with W2 recovery. Port and validate the existing scheduler before retiring the embedded path."
+    },
+    "W4": {
+      "title": "Direct semantic workers",
+      "dependencies": [
+        "W1",
+        "W2"
+      ],
+      "exit_gate": "W1 budget/evidence; W2 handles and services. Both real upstream libraries execute through the public interface."
+    },
+    "W5": {
+      "title": "Planning and context",
+      "dependencies": [
+        "W2",
+        "W3",
+        "W4"
+      ],
+      "exit_gate": "W2 observations and worker capabilities. Demonstrate actual replan/fusion where advertised and source-preserving context construction."
+    },
+    "W6": {
+      "title": "Downstream cutover",
+      "dependencies": [
+        "W2",
+        "W3",
+        "W4",
+        "W5"
+      ],
+      "exit_gate": "Relevant W2–W5 gates. Run both demonstrations, independent-host conformance, rollout/rollback and duplicate retirement."
+    },
+    "W7": {
+      "title": "Learning and refinement",
+      "dependencies": [
+        "W1",
+        "W6"
+      ],
+      "exit_gate": "Versioned receipts from W1 onward; promotion depends on W6 evaluation. Retain reusable procedures and bounded learned selection in the full delivery scope."
+    },
+    "W8": {
+      "title": "Polyglot and problem contracts",
+      "dependencies": [
+        "W1",
+        "W2"
+      ],
+      "exit_gate": "W1/W2 services and schemas; manifest negotiation, cross-language value fidelity, attempt reconciliation and on-demand profiles."
+    },
+    "W9": {
+      "title": "Equality and synthesis",
+      "dependencies": [
+        "W8"
+      ],
+      "exit_gate": "W8 contracts; reuse current Rusty Red APIs, validate lowering/explanations and cvc5 candidate grammar/specification."
+    },
+    "W10": {
+      "title": "Incremental evidence",
+      "dependencies": [
+        "W2",
+        "W8"
+      ],
+      "exit_gate": "W2 durable snapshots and W8 identities; backend selection gate, retractions, alternative supports, completeness and historical evidence."
+    },
+    "W11": {
+      "title": "Verification and repair",
+      "dependencies": [
+        "W8"
+      ],
+      "exit_gate": "W8 contracts plus installed engines; fixed acceptance conditions, useful counterexamples, bounded repair and claim support."
+    },
+    "W12": {
+      "title": "General mathematical and specialist profiles",
+      "dependencies": [
+        "W8",
+        "W11"
+      ],
+      "exit_gate": "W8/W11 boundaries. Qualify selected initial adapters; retain optional scientific/statistical/formal profiles with explicit activation and evaluation gates."
+    }
+  },
+  "capability_catalog": {
+    "semantic_workers": {
+      "title": "Semantic corpus operations: extract, compare, join and rank evidence",
+      "implementation_options": "Actual LOTUS and Palimpzest with Abacus",
+      "disposition": "committed",
+      "boundary": "Committed, separate adapters and locked environments; retain CO-SEM-01–07.",
+      "owner": "semantic adapter maintainers",
+      "work_package": "W4",
+      "acceptance_cases": [
+        "T07",
+        "T08",
+        "T09",
+        "T16"
+      ],
+      "next_gate": "Qualify additional operators, provider-backed evaluation and durable worker accounting beyond the locally exercised text filters.",
+      "evidence": [
+        {
+          "class": "local_real_backend_with_controlled_inference",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        }
+      ]
+    },
+    "temporal_scheduling": {
+      "title": "Temporal/resource scheduling",
+      "implementation_options": "Migrate the existing Aries adapter; retain Pumpkin templates",
+      "disposition": "committed",
+      "boundary": "Committed; fixed-task scheduling first, higher-level action planning remains EXT-03.",
+      "owner": "native backend and Theorem host maintainers",
+      "work_package": "W3",
+      "acceptance_cases": [
+        "T11",
+        "T12",
+        "T18"
+      ],
+      "next_gate": "Qualify native Aries parity and measured host rollout. Existing Pumpkin templates remain available under their current contract.",
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md"
+        }
+      ]
+    },
+    "exact_graph_sets_rules": {
+      "title": "Exact graph, set and rule queries",
+      "implementation_options": "Existing Rusty Red Datalog, graph and set executors",
+      "disposition": "existing",
+      "boundary": "Existing; reuse witness and closure semantics rather than duplicate them.",
+      "owner": "core maintainer",
+      "work_package": "W1",
+      "acceptance_cases": [
+        "T01",
+        "T06"
+      ],
+      "next_gate": "Qualify current graph, set and Datalog routes over scoped corpus handles and preserve witness semantics.",
+      "evidence": [
+        {
+          "class": "source_inspection",
+          "path": "docs/architecture.md#2-verified-implementation-baseline"
+        }
+      ]
+    },
+    "equality_rewriting": {
+      "title": "Equivalent expression and query rewriting",
+      "implementation_options": "Existing rustyred-egraph and rustyred-query-saturate",
+      "disposition": "selected",
+      "boundary": "Selected integration work; different IRs and assurance boundaries, Section 13.",
+      "owner": "rewrite/solver maintainers",
+      "work_package": "W9",
+      "acceptance_cases": [
+        "T23"
+      ],
+      "next_gate": "Qualify both existing rewrite APIs through the public entry point with their separately declared semantics and assurance.",
+      "evidence": []
+    },
+    "incremental_views": {
+      "title": "Incremental derived views",
+      "implementation_options": "Differential Dataflow prototype; DBSP/Feldera alternative",
+      "disposition": "selected",
+      "boundary": "Selected maintenance capability; one initial backend after a recorded selection gate, Section 14.",
+      "owner": "corpus/maintenance maintainers",
+      "work_package": "W10",
+      "acceptance_cases": [
+        "T25",
+        "T26"
+      ],
+      "next_gate": "Compare Differential Dataflow with extending existing maintenance and adopt one qualified backend. Retain DBSP/Feldera as an alternative.",
+      "evidence": []
+    },
+    "function_synthesis": {
+      "title": "Small function/predicate synthesis",
+      "implementation_options": "cvc5 SyGuS",
+      "disposition": "selected",
+      "boundary": "Selected; immutable specification, grammar checks and verification, Section 13.",
+      "owner": "rewrite/solver maintainers",
+      "work_package": "W9",
+      "acceptance_cases": [
+        "T24"
+      ],
+      "next_gate": "Qualify cvc5 with immutable specification identity, separate grammar checks and semantic validation.",
+      "evidence": []
+    },
+    "structured_problem_validation": {
+      "title": "Incomplete structured problem validation",
+      "implementation_options": "CUE worker or adapter",
+      "disposition": "selected",
+      "boundary": "Selected; distinguish incomplete, conflicting and concrete values.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "acceptance_cases": [
+        "T22"
+      ],
+      "next_gate": "Qualify CUE against incomplete, conflicting and concrete values with traceable defaults.",
+      "evidence": []
+    },
+    "predicates_and_json": {
+      "title": "Portable predicates and JSON transformation",
+      "implementation_options": "CEL; JSONata when nested JSON workloads justify it",
+      "disposition": "alternative",
+      "boundary": "Alternatives to extending existing typed operations, not mandatory parallel evaluators.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "acceptance_cases": [
+        "T21",
+        "T22"
+      ],
+      "next_gate": "Adopt CEL or JSONata only when evaluated workloads expose gaps in the typed operation vocabulary.",
+      "evidence": []
+    },
+    "relational_queries": {
+      "title": "Relational queries over corpus tables",
+      "implementation_options": "DataFusion adapter; DuckDB as an alternative",
+      "disposition": "selected",
+      "boundary": "Selected relational capability; use existing storage and exact input/lineage semantics.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "acceptance_cases": [
+        "T32",
+        "T33"
+      ],
+      "next_gate": "Qualify DataFusion with exact input, scope and lineage preservation. Compare alternatives when requirements justify them.",
+      "evidence": []
+    },
+    "numerical_optimization": {
+      "title": "Numerical allocation and optimization",
+      "implementation_options": "HiGHS; JuMP where Julia modeling is useful",
+      "disposition": "selected",
+      "boundary": "Selected LP/MIP/supported convex-QP profile; retain numerical tolerances and solution status.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "acceptance_cases": [
+        "T29"
+      ],
+      "next_gate": "Qualify HiGHS for declared LP/MIP/QP problem classes with distinct status, candidate validity and residuals.",
+      "evidence": []
+    },
+    "symbolic_formulas_and_units": {
+      "title": "Symbolic formulas and units",
+      "implementation_options": "SymPy and Numbat or an equivalent typed-unit adapter",
+      "disposition": "selected",
+      "boundary": "Selected mathematical profile; explicit domains, assumptions and unresolved conditions.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "acceptance_cases": [
+        "T22",
+        "T29"
+      ],
+      "next_gate": "Qualify SymPy and a dimension-aware calculation adapter with explicit units, domains and unresolved conditions.",
+      "evidence": []
+    },
+    "validated_numerics": {
+      "title": "Validated numerical computation",
+      "implementation_options": "FLINT/Arb",
+      "disposition": "specialist",
+      "boundary": "Specialist; enclosure semantics and containment-preserving serialization.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "acceptance_cases": [
+        "T29"
+      ],
+      "next_gate": "Activate FLINT/Arb for workloads requiring rigorous containment and verify bound preservation across the public protocol.",
+      "evidence": []
+    },
+    "equation_preparation_and_simulation": {
+      "title": "Equation preparation and simulation",
+      "implementation_options": "Julia Symbolics, ModelingToolkit and appropriate SciML solvers",
+      "disposition": "specialist",
+      "boundary": "Specialist; compilation and simulation are measured, assumptions remain explicit.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "acceptance_cases": [
+        "T30",
+        "T33"
+      ],
+      "next_gate": "Activate Julia for target equation/simulation workloads after validating compilation, solver execution and supported diagnostics.",
+      "evidence": []
+    },
+    "probabilistic_logic": {
+      "title": "Uncertain logical propositions",
+      "implementation_options": "ProbLog; Scallop where its provenance semantics fit",
+      "disposition": "selected",
+      "boundary": "Selected uncertainty profile; dependency-aware inputs, not automatic confidence multiplication.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "acceptance_cases": [
+        "T30"
+      ],
+      "next_gate": "Evaluate dependency-aware inference over uncertain logical facts and use a backend whose semantics meet the workload.",
+      "evidence": []
+    },
+    "statistical_inference_and_prediction": {
+      "title": "Statistical inference and prediction",
+      "implementation_options": "Stan/CmdStan; R fable or bnlearn for matching workloads",
+      "disposition": "specialist",
+      "boundary": "Specialist; reviewed model templates, diagnostic and uncertainty semantics.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "acceptance_cases": [
+        "T30",
+        "T33"
+      ],
+      "next_gate": "Qualify workload-specific Stan or R profiles and document model assumptions, diagnostics and allocation.",
+      "evidence": []
+    },
+    "formal_theorem_checking": {
+      "title": "Formal theorem checking",
+      "implementation_options": "Lean with a versioned interaction adapter",
+      "disposition": "specialist",
+      "boundary": "Specialist general formal capability; no claim that a proof establishes source truth.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "acceptance_cases": [
+        "T35"
+      ],
+      "next_gate": "Qualify Lean statement identity, axiom policies and versioned proof-checking for a formal workload.",
+      "evidence": []
+    },
+    "textual_support_and_repair": {
+      "title": "Textual support and answer repair",
+      "implementation_options": "MiniCheck plus evidence retrieval and exact claim checks",
+      "disposition": "selected",
+      "boundary": "Selected learned verification profile; unsupported does not imply contradicted.",
+      "owner": "verification/controller owners",
+      "work_package": "W11",
+      "acceptance_cases": [
+        "T27",
+        "T28",
+        "T34"
+      ],
+      "next_gate": "Qualify MiniCheck and source retrieval with separate unsupported, contradicted and failed verification outcomes.",
+      "evidence": []
+    },
+    "causal_scenarios": {
+      "title": "Causal scenarios",
+      "implementation_options": "DoWhy",
+      "disposition": "specialist",
+      "boundary": "Specialist; identifiable queries, declared causal assumptions and model evaluation.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "acceptance_cases": [
+        "T30"
+      ],
+      "next_gate": "Activate DoWhy only for identifiable tasks with declared causal assumptions and adequacy evidence.",
+      "evidence": []
+    },
+    "portable_bounded_computation": {
+      "title": "Portable bounded computation",
+      "implementation_options": "Wasmtime/WASI profile; QuickJS or native workers when appropriate",
+      "disposition": "selected",
+      "boundary": "Selected general execution capability; profiles advertise supported languages/imports.",
+      "owner": "runtime/adapter maintainers",
+      "work_package": "W8",
+      "acceptance_cases": [
+        "T15",
+        "T31",
+        "T33"
+      ],
+      "next_gate": "Qualify Wasmtime/WASI under a declared import, resource and cancellation profile. Evaluate alternatives when required by the workload.",
+      "evidence": []
+    },
+    "answer_set_programming": {
+      "title": "Defaults, exceptions and alternative rule-consistent solutions",
+      "implementation_options": "clingo answer-set programming",
+      "disposition": "specialist",
+      "boundary": "Specialist candidate for rule packs requiring these semantics; no silent closed-world assumption.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "acceptance_cases": [
+        "T35"
+      ],
+      "next_gate": "Activate clingo for an exceptions or alternative-solutions workload with declared semantics and completeness.",
+      "evidence": []
+    },
+    "other_rule_query_backends": {
+      "title": "Additional rule/query backends",
+      "implementation_options": "Soufflé, SWI-Prolog, Apache Calcite",
+      "disposition": "alternative",
+      "boundary": "Retained alternatives requiring workload evidence; reuse current Datalog/query machinery first.",
+      "owner": "adapter/domain maintainers",
+      "work_package": "W12",
+      "acceptance_cases": [
+        "T23",
+        "T32",
+        "T35"
+      ],
+      "next_gate": "Document a workload gap in the existing engines and measure the suitability of a proposed replacement before adoption.",
+      "evidence": []
+    },
+    "language_specific_verification": {
+      "title": "Language-specific software verification",
+      "implementation_options": "Kani, Verus and future language-agent tools",
+      "disposition": "specialist",
+      "boundary": "Specialist-agent extensions; not dependencies of the shared general-purpose reasoning profile.",
+      "owner": "language-agent maintainer",
+      "work_package": "W11",
+      "acceptance_cases": [
+        "T35"
+      ],
+      "next_gate": "Enable Kani and Verus for declared workloads under the language agent's recorded verification contract.",
+      "evidence": []
+    }
+  },
+  "retained_extensions": {
+    "EXT-01": {
+      "disposition": "retained",
+      "boundary": "is Abacus selection across LOTUS physical implementations. It requires explicit adapters, shared metrics and evidence that cross-backend selection pays for its overhead. The W4 adapter owner owns the decision after both independent routes pass T07/T08.",
+      "owners": [
+        "semantic adapter maintainers"
+      ],
+      "work_packages": [
+        "W4"
+      ],
+      "acceptance_cases": [
+        "T07",
+        "T08"
+      ],
+      "next_gate": "Compare independent worker routes and qualify explicit cross-backend adapters only when selection pays for its overhead.",
+      "evidence": []
+    },
+    "EXT-02": {
+      "disposition": "retained",
+      "boundary": "is joint choice of semantic implementations and temporal placement. The present Aries model takes fixed tasks and a makespan objective. Optional alternatives, placement-dependent costs/durations and combined objectives require a new model, validation and comparative workloads. The W3/W5 owners evaluate this after scheduling and plan-selection measurements exist.",
+      "owners": [
+        "native backend and Theorem host maintainers",
+        "planner and context maintainers"
+      ],
+      "work_packages": [
+        "W3",
+        "W5"
+      ],
+      "acceptance_cases": [
+        "T11",
+        "T12"
+      ],
+      "next_gate": "Measure scheduling and plan selection before evaluating a validated joint model.",
+      "evidence": []
+    },
+    "EXT-03": {
+      "disposition": "retained",
+      "boundary": "is higher-level action or hierarchical planning through Aries-related planning components. It requires action/method/precondition/effect semantics and independent maturity evaluation. It must not be advertised as delivered by migrating the existing solver. The native backend owner retains this decision after a concrete workflow demonstrates need.",
+      "owners": [
+        "native backend and Theorem host maintainers"
+      ],
+      "work_packages": [
+        "W3"
+      ],
+      "acceptance_cases": [
+        "T11"
+      ],
+      "next_gate": "Show a workflow that requires action/HTN planning and qualify that distinct model.",
+      "evidence": []
+    },
+    "EXT-04": {
+      "disposition": "retained",
+      "boundary": "is richer context optimization with coverage quotas, support implications, diversity and non-additive utilities. Bundle-based packing is a valid initial implementation. The context owner must keep unsupported constraints visible and evaluate extensions against T14 and the context workload.",
+      "owners": [
+        "planner and context maintainers"
+      ],
+      "work_packages": [
+        "W5"
+      ],
+      "acceptance_cases": [
+        "T14"
+      ],
+      "next_gate": "Evaluate additional packing constraints on the context workload.",
+      "evidence": []
+    },
+    "EXT-05": {
+      "disposition": "retained",
+      "boundary": "is automatic incremental maintenance of learned semantic judgments and automatically learned procedure promotion. Versioned exact-view maintenance is now required capability scope in Section 14, with its own backend gate. Updates to arbitrary semantic judgments still require validated rules or recomputation; automatic promotion requires grounding evidence. W7/W10/W11 retain this extension.",
+      "owners": [
+        "policy/encoder owner with core maintainer",
+        "corpus/maintenance maintainers",
+        "verification/controller owners"
+      ],
+      "work_packages": [
+        "W7",
+        "W10",
+        "W11"
+      ],
+      "acceptance_cases": [
+        "T19",
+        "T25",
+        "T27"
+      ],
+      "next_gate": "Require validated update rules for semantic judgments and grounding evidence for automatic promotion.",
+      "evidence": []
+    },
+    "EXT-06": {
+      "disposition": "retained",
+      "boundary": "is a specialist rule-language profile using clingo, Soufflé or SWI-Prolog where existing Datalog is insufficient. It requires an explicit semantics for negation/defaults, search/enumeration completeness, admissible predicates and explanations. A clingo profile must distinguish consequences supported by some stable models from those supported by all relevant models; interrupted enumeration cannot establish an exhaustive claim. The W12 owner evaluates a concrete exception/alternative-solution workload. [S56, S57]",
+      "owners": [
+        "adapter/domain maintainers"
+      ],
+      "work_packages": [
+        "W12"
+      ],
+      "acceptance_cases": [
+        "T35"
+      ],
+      "next_gate": "Qualify declared negation, enumeration and explanation semantics against a concrete specialist workload.",
+      "evidence": []
+    },
+    "EXT-07": {
+      "disposition": "retained",
+      "boundary": "is alternative relational compilation or remote data-plane deployment through Calcite, DuckDB, Arrow Flight or Substrait extensions. Each is accepted for a defined fragment or deployment need, with one owner per optimization decision and measured transfer/operational cost. W8/W12 retain the gate. [S39, S52, S53, S58]",
+      "owners": [
+        "runtime/adapter maintainers",
+        "adapter/domain maintainers"
+      ],
+      "work_packages": [
+        "W8",
+        "W12"
+      ],
+      "acceptance_cases": [
+        "T32",
+        "T33"
+      ],
+      "next_gate": "Show measured transfer or operational benefits for a defined fragment or deployment.",
+      "evidence": []
+    },
+    "EXT-08": {
+      "disposition": "retained",
+      "boundary": "is language-agent-specific verification, including Kani and Verus. These adapters consume the same result and evidence contract but are not prerequisites for general user tasks. The language-agent owner defines the language/toolchain-specific proof/test obligations. [S61]",
+      "owners": [
+        "language-agent maintainer"
+      ],
+      "work_packages": [
+        "W11"
+      ],
+      "acceptance_cases": [
+        "T35"
+      ],
+      "next_gate": "The language-agent owner defines and qualifies language/toolchain-specific proof and test obligations.",
+      "evidence": []
     }
   }
 }

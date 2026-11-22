@@ -12,6 +12,7 @@ mod validate;
 
 pub use identity::*;
 pub use model::*;
+pub(crate) use validate::compile_schema;
 pub use validate::{validate_json, validate_request, ValidatedPlan};
 
 use schemars::JsonSchema;

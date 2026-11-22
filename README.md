@@ -154,14 +154,23 @@ The default `cp` feature adds typed Pumpkin optimization templates (`pack`,
 checkers, so you need a C/C++ toolchain unless you set `NO_CHECKERS=true` or use
 `--no-default-features`.
 
+Build with `cargo build --locked --features aries` to enable joint scheduling
+and assignment. Use `kind: "constraint_optimize"` and `input_key.template:
+"temporal"` through `execute_operations` or MCP `execute_plan`. Aries minimizes
+makespan across eligible agents, calendars, precedences, pins, and shared
+capacities. The receipt records solver status and independently validates any
+returned schedule. Feasible incumbents require explicit host admission. Builds
+without `aries` return a typed `unavailable` result for this template.
+See the [temporal request and result contract](spec/decompose-contract.md#kinds).
+
 ## How it fits together
 
 The expanded architecture starts with a separate [version 1 planner contract](spec/SPEC-PLANNER-CONTRACT-v1.md).
 It provides extensible operator descriptors, generated JSON schemas, typed
 identities, immutable relation/source references, fragment boundaries and result
 lineage validation. Use `cargo run --example planner_contract` or the MCP
-`validate_plan_v1` tool to exercise this boundary. These validate declarations;
-the real LOTUS/Palimpzest workers and Aries migration remain tracked in the
+`validate_plan_v1` tool to exercise this boundary. Additional semantic
+operators and the downstream Theorem cutover remain tracked in the
 [architecture](docs/architecture.md) and [requirements ledger](docs/requirements.json).
 The existing execution API below remains v0.
 
@@ -173,11 +182,49 @@ The existing execution API below remains v0.
   when installed, and Pumpkin optimization.
 - [`src/resumable.rs`](src/resumable.rs): pauses a plan at a model step and resumes
   it from content-addressed state.
+- [`src/corpus.rs`](src/corpus.rs): publishes immutable filesystem snapshots and
+  resolves bounded source reads through host-issued grants.
 - [`src/costs.rs`](src/costs.rs) and [`src/feedback.rs`](src/feedback.rs): replace
   estimates with observed costs and calibrate from outcomes.
 - [`spec/`](spec): the [receipt format](spec/SPEC-OFFLOAD-RECEIPT-v0.md), the
   [binding format](spec/SPEC-OFFLOAD-BINDING-v0.md), and the
   [contract](spec/decompose-contract.md) a model follows to emit an operation graph.
+
+## Durable continuation
+
+In Rust, save a pending synthesis frontier with
+`resumable::checkpoint::FileCheckpointStore::save`. Reopen the same host-owned
+directory after restart and call `resume` with the scoped handle, replies,
+executor registry, and planner. The store serializes advances per run, validates
+replies before further dispatch, and rejects a consumed revision. Use `status`
+to recover the current frontier or a finished run. If the process stops during
+dispatch, status returns the committed progress as `interrupted` and the
+checkpoint refuses automatic replay.
+
+For trusted stdio clients, start `offload-mcp` with `OFFLOAD_CHECKPOINT_DIR` set to
+a directory owned by the launcher. Pass the same `session_id` to `execute_plan`, `resume_plan`,
+and `checkpoint_status` when using a named session. Each record is capped at
+16 MiB. Keep large source bodies behind a `corpus::FileCorpus` handle and reissue
+the scope grant from host policy when reopening it. Checkpoint directories
+contain plans, prompts, and result data and inherit the host's retention policy.
+
+Set `interpretation.synthesis_output_schema` on a synthesis operation to validate
+its reply with an offline JSON Schema Draft 2020-12 validator. The legacy MCP
+tool validates `results[].output`. Native MCP retry validates the corresponding
+sampling response object.
+
+## Semantic workers
+
+The public Rust `workers::execute_semantic_filter` entry point runs text
+filters through pinned LOTUS LazyFrame or Palimpzest with Abacus. The host
+supplies an authorized row materialization, an installed worker profile,
+and the inference transport. Each model call is admitted and recorded in the
+parent budget ledger, and retained rows carry their original source lineage.
+Abacus reports measured candidate comparisons and the selected route.
+
+Install the worker you want in its own locked Python environment. The
+[worker protocol](spec/SPEC-SEMANTIC-WORKER-v1.md) documents setup, the input
+contract, and the installed-engine checks.
 
 ## Design decisions
 

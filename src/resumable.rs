@@ -1,5 +1,7 @@
 //! Protocol-agnostic resumable execution at synthesis boundaries.
 
+pub mod checkpoint;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -49,6 +51,10 @@ pub enum ExecutionError {
         operation_id: String,
         error: BudgetError,
     },
+    InvalidSynthesisSchema {
+        operation_id: String,
+        error: crate::contracts::ContractError,
+    },
 }
 
 /// A step refused before dispatch by its declared quality policy.
@@ -80,6 +86,8 @@ pub struct SynthesisRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_policy: Option<QualityPolicy>,
     pub model_preferences: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -116,6 +124,10 @@ pub enum ResumeError {
         operation_id: String,
         reason: String,
     },
+    InvalidOutput {
+        operation_id: String,
+        reason: String,
+    },
     QualityPolicy {
         operation_id: String,
         reason: String,
@@ -143,6 +155,10 @@ impl fmt::Display for ResumeError {
                 f,
                 "invalid synthesis telemetry for '{operation_id}': {reason}"
             ),
+            Self::InvalidOutput {
+                operation_id,
+                reason,
+            } => write!(f, "invalid synthesis output for '{operation_id}': {reason}"),
             Self::QualityPolicy {
                 operation_id,
                 reason,
@@ -242,25 +258,46 @@ pub fn execute_until_synthesis_with(
     let mut ledger = OffloadLedger::default();
     ledger.record_plan(&plan);
     let budget = config.budget.clone().map(BudgetLedger::new);
-    advance(
-        ResumeState {
-            version: 1,
-            operations,
-            snapshot,
-            config,
-            plan,
-            receipts: Vec::new(),
-            resolved_inputs: BTreeMap::new(),
-            ledger,
-            calibration_samples: Vec::new(),
-            pending_operation_ids: Vec::new(),
-            budget: None,
-            pending_reservations: Vec::new(),
-        },
-        registry,
-        budget.as_ref(),
-        planner,
-    )
+    let state = ResumeState {
+        version: 1,
+        operations,
+        snapshot,
+        config,
+        plan,
+        receipts: Vec::new(),
+        resolved_inputs: BTreeMap::new(),
+        ledger,
+        calibration_samples: Vec::new(),
+        pending_operation_ids: Vec::new(),
+        budget: None,
+        pending_reservations: Vec::new(),
+    };
+    if let Some(error) = invalid_synthesis_schema(&state.plan) {
+        return ExecutionOutcome::Failed(ExecutionFailure {
+            error,
+            run: state.into_run(budget.as_ref()),
+        });
+    }
+    advance(state, registry, budget.as_ref(), planner)
+}
+
+fn synthesis_schema(operation: &Operation) -> Option<&Value> {
+    operation.interpretation.get("synthesis_output_schema")
+}
+
+fn invalid_synthesis_schema(plan: &OffloadPlan) -> Option<ExecutionError> {
+    plan.steps.iter().find_map(|step| {
+        let operation = &step.operation;
+        if operation.kind != OperationKind::NeuralSynthesis {
+            return None;
+        }
+        crate::contracts::compile_schema(synthesis_schema(operation)?, "synthesis_output_schema")
+            .err()
+            .map(|error| ExecutionError::InvalidSynthesisSchema {
+                operation_id: operation.operation_id.clone(),
+                error,
+            })
+    })
 }
 
 /// Resume an opaque state with the client-provided synthesis results.
@@ -286,18 +323,40 @@ pub fn resume_plan_with(
     registry: &ExecutorRegistry,
     planner: &OperationPlanner,
 ) -> Result<ExecutionOutcome, ResumeError> {
+    let (state, budget) = prepare_resume(request_state, results)?;
+    Ok(continue_execution(
+        state,
+        budget.as_ref(),
+        registry,
+        planner,
+    ))
+}
+
+fn prepare_resume(
+    request_state: &str,
+    results: Vec<SynthesisResult>,
+) -> Result<(ResumeState, Option<BudgetLedger>), ResumeError> {
     let mut state = decode_state(request_state)?;
     let budget = restore_budget(&mut state)?;
+    let by_id = correlate_results(&state.pending_operation_ids, results)?;
+    accept_replies(&mut state, by_id, budget.as_ref())?;
+    state.pending_operation_ids.clear();
+    state.pending_reservations.clear();
+    Ok((state, budget))
+}
+
+fn continue_execution(
+    state: ResumeState,
+    budget: Option<&BudgetLedger>,
+    registry: &ExecutorRegistry,
+    planner: &OperationPlanner,
+) -> ExecutionOutcome {
     let planner = OperationPlanner {
         config: state.config.clone(),
         cache: planner.cache.clone(),
         runtime: planner.runtime.clone(),
     };
-    let by_id = correlate_results(&state.pending_operation_ids, results)?;
-    accept_replies(&mut state, by_id, budget.as_ref())?;
-    state.pending_operation_ids.clear();
-    state.pending_reservations.clear();
-    Ok(advance(state, registry, budget.as_ref(), &planner))
+    advance(state, registry, budget, &planner)
 }
 
 fn restore_budget(state: &mut ResumeState) -> Result<Option<BudgetLedger>, ResumeError> {
@@ -379,6 +438,18 @@ fn synthesis_receipt(
     operation_id: &str,
     result: SynthesisResult,
 ) -> Result<ExecutionReceipt, ResumeError> {
+    crate::budget::validate_estimate(result.cost).map_err(|error| {
+        ResumeError::InvalidTelemetry {
+            operation_id: operation_id.to_string(),
+            reason: error.to_string(),
+        }
+    })?;
+    crate::contracts::UnitInterval::try_from(result.cost.quality).map_err(|error| {
+        ResumeError::InvalidTelemetry {
+            operation_id: operation_id.to_string(),
+            reason: error.to_string(),
+        }
+    })?;
     let reports = match result.raw_confidence {
         Some(raw_confidence) => vec![crate::contracts::QualityEvidence::RawConfidence {
             value: crate::contracts::UnitInterval::try_from(raw_confidence).map_err(|error| {
@@ -396,6 +467,16 @@ fn synthesis_receipt(
         .iter()
         .find(|step| step.operation.operation_id == operation_id)
         .expect("pending operation belongs to plan");
+    if let Some(schema) = synthesis_schema(&step.operation) {
+        let fail = |reason| ResumeError::InvalidOutput {
+            operation_id: operation_id.to_string(),
+            reason,
+        };
+        crate::contracts::compile_schema(schema, "synthesis_output_schema")
+            .map_err(|error| fail(error.to_string()))?
+            .validate(&result.output)
+            .map_err(|error| fail(error.to_string()))?;
+    }
     let executor = match step.selected.executor {
         ExecutorKind::ExpensiveModel => ExecutorKind::ExpensiveModel,
         _ => ExecutorKind::CheapModel,
@@ -792,6 +873,7 @@ fn synthesis_request(
         value => value.to_string(),
     };
     SynthesisRequest {
+        output_schema: synthesis_schema(&operation).cloned(),
         operation_id: operation.operation_id,
         prompt,
         quality_floor: operation.quality_floor,
@@ -824,6 +906,11 @@ fn run_ready_step(
     state
         .resolved_inputs
         .insert(operation.operation_id.clone(), operation.input_key.clone());
+    if let Some(receipt) = crate::executors::temporal_admission(&operation) {
+        state.ledger.record_measured(&receipt);
+        state.receipts.push(receipt);
+        return Ok(());
+    }
     let reservation = match reserve_for(budget, &operation, &step) {
         Ok(reservation) => reservation,
         Err(error) => {
@@ -854,6 +941,10 @@ fn execute_ready_step(
     context: &ExecutionContext,
     planner: &OperationPlanner,
 ) -> ExecutionReceipt {
+    if crate::executors::temporal::requested(operation) {
+        return crate::executors::dispatch_registered(operation, step, registry, context)
+            .expect("temporal dispatch produces a receipt");
+    }
     if matches!(step.selected.executor, ExecutorKind::Cache) {
         if let Some(entry) = planner
             .cache

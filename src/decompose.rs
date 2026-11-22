@@ -63,8 +63,10 @@ Kinds:
   limit or pin the seed; executable paths and process arguments are forbidden.
   User set-option and query commands are forbidden because the executor owns
   limits and the solver dialogue.
-- constraint_optimize: exact discrete optimization. input_key must select one
-  typed template: pack, schedule, or assign. For pack use
+- constraint_optimize: discrete optimization. input_key must select one typed
+  template: pack, schedule, assign, or temporal. Temporal requires the Aries
+  profile and takes tasks, agents with availability windows, a finite relative
+  horizon, and optional shared resource capacities. For pack use
   {"template":"pack","budget":u64,"items":[{"id":"...","cost":u64,
   "value_scaled":u64,"pinned":bool,"excludes":["..."]}]}.
 - graph_page_rank, graph_community, graph_shortest_path: exact graph algorithms.

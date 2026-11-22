@@ -1,0 +1,322 @@
+//! Filesystem continuation at synthesis frontiers. The host owns the storage
+//! directory and supplies the authenticated scope and live runtime services.
+
+use std::fmt;
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tempfile::{Builder, NamedTempFile};
+
+use crate::executors::{ExecutionRun, ExecutorRegistry};
+use crate::OperationPlanner;
+
+use super::{
+    continue_execution, decode_state, prepare_resume, ExecutionOutcome, PendingSynthesis,
+    ResumeError, SynthesisResult,
+};
+
+const VERSION: u32 = 1;
+const TOKEN_PREFIX: &str = "offload-checkpoint:";
+const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+const RUN_ID_LENGTH: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "value", rename_all = "snake_case")]
+pub enum CheckpointStatus {
+    Pending(Box<PendingSynthesis>),
+    Finished(Box<ExecutionOutcome>),
+    /// The reply batch and its accounting were committed. An executor could
+    /// have been dispatched before process loss, so continuation is refused.
+    Interrupted(Box<ExecutionRun>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "code", content = "detail", rename_all = "snake_case")]
+pub enum CheckpointError {
+    InvalidHandle,
+    NotFound,
+    ScopeMismatch,
+    Busy,
+    Stale,
+    Interrupted,
+    InvalidRecord(String),
+    Storage(String),
+    Reply(ResumeError),
+}
+
+impl fmt::Display for CheckpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidHandle => f.write_str("invalid or unsupported checkpoint handle"),
+            Self::NotFound => f.write_str("checkpoint not found"),
+            Self::ScopeMismatch => f.write_str("checkpoint belongs to another session"),
+            Self::Busy => f.write_str("checkpoint is being advanced"),
+            Self::Stale => f.write_str("checkpoint revision has already been superseded"),
+            Self::Interrupted => f.write_str("checkpoint was interrupted after dispatch admission"),
+            Self::InvalidRecord(error) => write!(f, "invalid checkpoint record: {error}"),
+            Self::Storage(error) => write!(f, "checkpoint storage: {error}"),
+            Self::Reply(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CheckpointError {}
+
+impl From<io::Error> for CheckpointError {
+    fn from(error: io::Error) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FileCheckpointStore {
+    root: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    version: u32,
+    scope: String,
+    revision: u64,
+    status: CheckpointStatus,
+}
+
+impl FileCheckpointStore {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, CheckpointError> {
+        create_private_root(root.as_ref())?;
+        Ok(Self {
+            root: root.as_ref().canonicalize()?,
+        })
+    }
+
+    /// Replace a host-generated portable request state with a scoped reference.
+    /// Only trusted hosts should call this method. Portable state is data with
+    /// an integrity digest, with no credential or authority of its own.
+    pub fn save(
+        &self,
+        scope: &str,
+        pending: PendingSynthesis,
+    ) -> Result<PendingSynthesis, CheckpointError> {
+        decode_state(&pending.request_state).map_err(CheckpointError::Reply)?;
+        let mut builder = Builder::new();
+        builder.prefix("").rand_bytes(RUN_ID_LENGTH);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder.tempdir_in(&self.root)?;
+        let run = directory
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(CheckpointError::InvalidHandle)?
+            .to_owned();
+        let record = Record {
+            version: VERSION,
+            scope: scope.to_owned(),
+            revision: 0,
+            status: CheckpointStatus::Pending(Box::new(pending)),
+        };
+        RunDirectory {
+            path: directory.path().to_owned(),
+        }
+        .write(&record)?;
+        drop(directory.keep());
+        sync_directory(&self.root)?;
+        match record.into_status(&run) {
+            CheckpointStatus::Pending(pending) => Ok(*pending),
+            _ => unreachable!("the newly saved record is pending"),
+        }
+    }
+
+    /// Inspect the latest state using any issued revision of this run. This
+    /// also recovers a pending or final response lost after a successful commit.
+    pub fn status(&self, scope: &str, handle: &str) -> Result<CheckpointStatus, CheckpointError> {
+        let token = Token::parse(handle)?;
+        let directory = self.run_directory(token.run);
+        let _lock = directory.lock()?;
+        let record = directory.read(scope)?;
+        if token.revision > record.revision {
+            return Err(CheckpointError::Stale);
+        }
+        Ok(record.into_status(token.run))
+    }
+
+    /// Commit one reply batch for the current revision before admitting any
+    /// further executor work. A stale revision can never dispatch a second time.
+    pub fn resume(
+        &self,
+        scope: &str,
+        handle: &str,
+        results: Vec<SynthesisResult>,
+        registry: &ExecutorRegistry,
+        planner: &OperationPlanner,
+    ) -> Result<ExecutionOutcome, CheckpointError> {
+        let token = Token::parse(handle)?;
+        let directory = self.run_directory(token.run);
+        let _lock = directory.lock()?;
+        let mut record = directory.read(scope)?;
+        let pending = record.pending(token.revision)?;
+        let (state, budget) =
+            prepare_resume(&pending.request_state, results).map_err(CheckpointError::Reply)?;
+
+        record.status =
+            CheckpointStatus::Interrupted(Box::new(state.clone().into_run(budget.as_ref())));
+        directory.write(&record)?;
+        let outcome = continue_execution(state, budget.as_ref(), registry, planner);
+        record.revision += 1;
+        record.status = match outcome {
+            ExecutionOutcome::PendingSynthesis(pending) => {
+                CheckpointStatus::Pending(Box::new(pending))
+            }
+            terminal => CheckpointStatus::Finished(Box::new(terminal)),
+        };
+        directory.write(&record)?;
+        match record.into_status(token.run) {
+            CheckpointStatus::Pending(pending) => Ok(ExecutionOutcome::PendingSynthesis(*pending)),
+            CheckpointStatus::Finished(outcome) => Ok(*outcome),
+            CheckpointStatus::Interrupted(_) => unreachable!("the execution boundary was reached"),
+        }
+    }
+
+    fn run_directory(&self, run: &str) -> RunDirectory {
+        RunDirectory {
+            path: self.root.join(run),
+        }
+    }
+}
+
+impl Record {
+    fn pending(&self, revision: u64) -> Result<&PendingSynthesis, CheckpointError> {
+        if revision != self.revision || revision == u64::MAX {
+            return Err(CheckpointError::Stale);
+        }
+        match &self.status {
+            CheckpointStatus::Pending(pending) => Ok(pending),
+            CheckpointStatus::Interrupted(_) => Err(CheckpointError::Interrupted),
+            CheckpointStatus::Finished(_) => Err(CheckpointError::Stale),
+        }
+    }
+
+    fn into_status(mut self, run: &str) -> CheckpointStatus {
+        if let CheckpointStatus::Pending(pending) = &mut self.status {
+            pending.request_state = format!("{TOKEN_PREFIX}{VERSION}:{run}:{}", self.revision);
+        }
+        self.status
+    }
+}
+
+struct Token<'a> {
+    run: &'a str,
+    revision: u64,
+}
+
+impl<'a> Token<'a> {
+    fn parse(handle: &'a str) -> Result<Self, CheckpointError> {
+        let Some((version, run, revision)) = handle.strip_prefix(TOKEN_PREFIX).and_then(|handle| {
+            let (version, rest) = handle.split_once(':')?;
+            let (run, revision) = rest.split_once(':')?;
+            Some((version, run, revision))
+        }) else {
+            return Err(CheckpointError::InvalidHandle);
+        };
+        if version.parse::<u32>().ok() != Some(VERSION)
+            || run.len() != RUN_ID_LENGTH
+            || !run.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            return Err(CheckpointError::InvalidHandle);
+        }
+        let revision = revision
+            .parse()
+            .map_err(|_| CheckpointError::InvalidHandle)?;
+        Ok(Self { run, revision })
+    }
+}
+
+struct RunDirectory {
+    path: PathBuf,
+}
+
+impl RunDirectory {
+    fn lock(&self) -> Result<File, CheckpointError> {
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.path.join("lock"))
+            .map_err(not_found)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(TryLockError::WouldBlock) => Err(CheckpointError::Busy),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    fn read(&self, scope: &str) -> Result<Record, CheckpointError> {
+        let file = File::open(self.path.join("record.json")).map_err(not_found)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(CheckpointError::InvalidRecord("record is oversized".into()));
+        }
+        let record: Record = serde_json::from_slice(&bytes)
+            .map_err(|error| CheckpointError::InvalidRecord(error.to_string()))?;
+        if record.version != VERSION {
+            return Err(CheckpointError::InvalidRecord(format!(
+                "unsupported version {}",
+                record.version
+            )));
+        }
+        if record.scope != scope {
+            return Err(CheckpointError::ScopeMismatch);
+        }
+        Ok(record)
+    }
+
+    fn write(&self, record: &Record) -> Result<(), CheckpointError> {
+        let bytes = serde_json::to_vec(record)
+            .map_err(|error| CheckpointError::InvalidRecord(error.to_string()))?;
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(CheckpointError::InvalidRecord("record is oversized".into()));
+        }
+        let mut file = NamedTempFile::new_in(&self.path)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(self.path.join("record.json"))
+            .map_err(|error| error.error)?;
+        sync_directory(&self.path)?;
+        Ok(())
+    }
+}
+
+fn not_found(error: io::Error) -> CheckpointError {
+    match error.kind() {
+        io::ErrorKind::NotFound => CheckpointError::NotFound,
+        _ => error.into(),
+    }
+}
+
+fn create_private_root(path: &Path) -> io::Result<()> {
+    let mut directory = DirBuilder::new();
+    directory.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(path)
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_: &Path) -> io::Result<()> {
+    Ok(())
+}

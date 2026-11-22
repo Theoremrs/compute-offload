@@ -1,0 +1,263 @@
+//! Real Aries execution through both standalone entry points and disabled-profile refusal.
+
+use std::collections::BTreeMap;
+
+use compute_offload::contracts::{EvidenceClass, OperatorName, QualityPolicy, UnitInterval};
+use compute_offload::executors::temporal::{self, TemporalAssignment, TemporalProblem};
+use compute_offload::executors::{
+    execute_operations, execute_operations_with_planner, ExecutionReceipt, ExecutorRegistry,
+    ObservationAvailability,
+};
+use compute_offload::resumable::{
+    execute_until_synthesis, execute_until_synthesis_with, ExecutionOutcome,
+};
+use compute_offload::{
+    CostEstimate, ExecutorKind, InMemoryComputationCache, Operation, OperationKind,
+    OperationPlanner, PhysicalCandidate, PlannerConfig,
+};
+use serde_json::{json, Value};
+
+fn problem() -> Value {
+    json!({
+        "tasks": [
+            {"id":"prepare","duration":2,"eligible_agents":["alpha","beta"],"pinned_agent":"beta",
+             "pinned_start":3,"resources":{"gpu":1}},
+            {"id":"check","duration":1,"eligible_agents":["alpha"],"precedences":["prepare"],
+             "latest_start":5,"resources":{"gpu":1}}
+        ],
+        "agents": [
+            {"id":"alpha","capacity":1,"availability":[{"start":0,"end":8}]},
+            {"id":"beta","capacity":1,"availability":[{"start":3,"end":6}]}
+        ],
+        "resources":{"gpu":1},
+        "horizon":8
+    })
+}
+
+fn operation(input: Value) -> Operation {
+    let mut operation = Operation::new("schedule", OperationKind::ConstraintOptimize);
+    operation.input_key = input;
+    operation.input_key["template"] = json!("temporal");
+    operation
+}
+
+fn receipt(input: Value) -> ExecutionReceipt {
+    execute_operations(vec![operation(input)], None, PlannerConfig::default())
+        .receipts
+        .remove(0)
+}
+
+#[test]
+fn standalone_front_doors_preserve_temporal_status_and_evidence() {
+    let one_shot = receipt(problem());
+    let ExecutionOutcome::Complete(resumed) =
+        execute_until_synthesis(vec![operation(problem())], None, PlannerConfig::default())
+    else {
+        panic!("temporal execution should produce a terminal receipt");
+    };
+    let resumable = &resumed.receipts[0];
+    assert_eq!(resumable.output, one_shot.output);
+    assert_eq!(resumable.evidence, one_shot.evidence);
+    assert!(one_shot.verify_hash());
+    assert!(resumable.verify_hash());
+    assert_eq!(one_shot.output["backend"]["id"], "aries");
+    assert_eq!(
+        one_shot.output["backend"]["version"],
+        temporal::ARIES_REVISION
+    );
+    assert_eq!(
+        one_shot.cpu_time_observation,
+        ObservationAvailability::Unobserved
+    );
+    assert_eq!(one_shot.cost.quality, 0.0);
+    assert!(one_shot.quality_reports.is_empty());
+    assert!(one_shot.output["proof"].is_null());
+    if temporal::ARIES_AVAILABLE {
+        assert_eq!(one_shot.output["status"], "optimal");
+        assert_eq!(one_shot.output["time_unit"], "relative");
+        assert_eq!(one_shot.output["objective"], json!({"makespan":6}));
+        assert_eq!(
+            one_shot.output["solution"]["tasks"]["prepare"]["agent_id"],
+            "beta"
+        );
+        assert_eq!(one_shot.output["solution"]["tasks"]["check"]["start"], 5);
+        assert_eq!(
+            one_shot.output["constraint_slack"]["schedule_validation"],
+            "passed"
+        );
+        assert_eq!(
+            one_shot.output["constraint_slack"]["optimality"],
+            "reported_by_solver"
+        );
+        assert_eq!(
+            one_shot.output["constraint_slack"]["mathematical_proof_checked"],
+            false
+        );
+        assert_eq!(
+            one_shot.evidence,
+            vec![
+                EvidenceClass::SolverResult,
+                EvidenceClass::StructuralValidation
+            ]
+        );
+    } else {
+        assert_eq!(one_shot.output["status"], "unavailable");
+        assert_eq!(one_shot.output["error"]["code"], "backend_unavailable");
+        assert_eq!(one_shot.evidence, vec![EvidenceClass::Unresolved]);
+    }
+}
+
+#[test]
+fn independent_validator_rejects_invalid_solver_outputs() {
+    let mut problem: TemporalProblem = serde_json::from_value(problem()).unwrap();
+    let mut assignments = BTreeMap::from([
+        (
+            "prepare".into(),
+            TemporalAssignment {
+                agent_id: "beta".into(),
+                start: 3,
+                end: 5,
+            },
+        ),
+        (
+            "check".into(),
+            TemporalAssignment {
+                agent_id: "alpha".into(),
+                start: 5,
+                end: 6,
+            },
+        ),
+    ]);
+    temporal::validate_schedule(&problem, &assignments, 6).unwrap();
+
+    // Wrong incumbent objective, unknown identities, and fabricated lengths.
+    assert!(temporal::validate_schedule(&problem, &assignments, 7).is_err());
+    let phantom = assignments.remove("check").unwrap();
+    assignments.insert("phantom".into(), phantom);
+    assert!(temporal::validate_schedule(&problem, &assignments, 6).is_err());
+    let mut check = assignments.remove("phantom").unwrap();
+    check.end = 7;
+    assignments.insert("check".into(), check);
+    assert!(temporal::validate_schedule(&problem, &assignments, 7).is_err());
+
+    // Two different agents still contend for the one shared GPU.
+    problem.tasks[1].schedule.precedences.clear();
+    let check = assignments.get_mut("check").unwrap();
+    check.start = 4;
+    check.end = 5;
+    let violation = temporal::validate_schedule(&problem, &assignments, 5).unwrap_err();
+    assert!(violation.message.contains("gpu"));
+    problem.resources.insert("gpu".into(), 2);
+    temporal::validate_schedule(&problem, &assignments, 5).unwrap();
+}
+
+#[test]
+fn caller_selected_arms_and_legacy_cache_cannot_replace_aries() {
+    let registry = ExecutorRegistry::with_default_cpu_arms();
+    let config = PlannerConfig::default();
+    for bound in [false, true] {
+        let mut schedule = operation(problem());
+        schedule.candidates = vec![PhysicalCandidate::model(
+            ExecutorKind::CheapModel,
+            "wrong-backend",
+            CostEstimate {
+                quality: 1.0,
+                ..CostEstimate::default()
+            },
+        )];
+        let mut operations = Vec::new();
+        if bound {
+            let mut selector = Operation::new("select", OperationKind::PredicateFilter);
+            selector.input_key = json!({
+                "rows":[{"allowed":1,"template":"temporal"}],
+                "predicate":{"op":"==","value":1,"field":"/allowed"}
+            });
+            operations.push(selector);
+            schedule.input_key["template"] = json!({"$from":"select","path":"/kept/0/template"});
+        }
+        let mut cache = InMemoryComputationCache::default();
+        cache.put(
+            &schedule,
+            config.graph_version,
+            json!({"status":"fake-cache"}),
+            json!({}),
+        );
+        let planner = OperationPlanner::new(config.clone()).with_cache(cache);
+        operations.push(schedule);
+        let run = execute_operations_with_planner(operations.clone(), None, &planner, &registry);
+        let ExecutionOutcome::Complete(resumable) =
+            execute_until_synthesis_with(operations, None, config.clone(), &registry, &planner)
+        else {
+            panic!("temporal runtime should produce a receipt");
+        };
+        for run in [run, resumable] {
+            let output = &run.receipts.last().unwrap().output;
+            assert_eq!(output["backend"]["id"], "aries");
+            assert_eq!(
+                output["status"],
+                if temporal::ARIES_AVAILABLE {
+                    "optimal"
+                } else {
+                    "unavailable"
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_profile_remains_typed_under_a_strict_quality_policy() {
+    let mut schedule = operation(problem());
+    schedule.quality_policy = Some(QualityPolicy::Require {
+        metric: OperatorName::new("observed_accuracy").unwrap(),
+        minimum: UnitInterval::try_from(0.5).unwrap(),
+    });
+    let run = execute_operations(vec![schedule], None, PlannerConfig::default());
+    let output = &run.receipts[0].output;
+    if temporal::ARIES_AVAILABLE {
+        assert_eq!(output["blocked"]["metric"], "observed_accuracy");
+    } else {
+        assert_eq!(output["status"], "unavailable");
+    }
+}
+
+#[cfg(feature = "aries")]
+#[test]
+fn unsupported_inputs_and_unknown_have_distinct_public_outcomes() {
+    use compute_offload::executors::cp::{ConstraintOptimizeExecutor, PumpkinBackend};
+    use compute_offload::executors::{execute_operations_with_registry, ExecutorRegistry};
+
+    let mut unsupported = problem();
+    unsupported["objective"] = json!("combined_cost");
+    assert_eq!(receipt(unsupported).output["status"], "invalid");
+    let mut unsupported = problem();
+    unsupported["tasks"][0]["alternative_implementations"] = json!(["ignored"]);
+    assert_eq!(receipt(unsupported).output["status"], "invalid");
+
+    let mut oversize = problem();
+    oversize["horizon"] = json!(temporal::LIMITS.max_integer + 1);
+    let refused = receipt(oversize);
+    assert_eq!(refused.output["status"], "invalid");
+    assert_eq!(refused.output["error"]["field"], "horizon");
+    let mut impossible = problem();
+    impossible["tasks"][1]["eligible_agents"] = json!([]);
+    let infeasible = receipt(impossible);
+    assert_eq!(infeasible.output["status"], "infeasible");
+    assert_eq!(infeasible.output["solution"], json!({}));
+
+    let mut registry = ExecutorRegistry::new();
+    registry.register(Box::new(ConstraintOptimizeExecutor::with_backend(
+        PumpkinBackend::with_time_limit_ms(0),
+    )));
+    let run = execute_operations_with_registry(
+        vec![operation(problem())],
+        None,
+        PlannerConfig::default(),
+        &registry,
+    );
+    let unknown = &run.receipts[0];
+    assert_eq!(unknown.output["status"], "unknown");
+    assert_eq!(unknown.output["solution"], json!({}));
+    assert!(unknown.output["objective"].is_null());
+    assert_eq!(unknown.evidence.first(), Some(&EvidenceClass::Unresolved));
+}
