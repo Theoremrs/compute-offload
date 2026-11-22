@@ -2919,11 +2919,15 @@
         "CO-PLAN-02",
         "CO-POLY-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a faster kernel cannot conceal higher end-to-end latency, unobserved CPU use or duplicated inference.",
+      "status": "partial",
+      "implementation": ["bench/src/main.rs", "bench/src/report.rs"],
+      "acceptance_tests": [
+        "bench/src/main.rs::the_mixed_bound_plan_evaluates_once_and_calls_the_provider_once",
+        "bench/src/main.rs::a_mixed_query_costs_one_provider_call_per_config",
+        "bench/src/main.rs::wall_clock_basis_is_disclosed_additively_and_legacy_files_render_unchanged"
+      ],
+      "evidence": [{"class": "fixture_contract", "path": "docs/plans/w5-measured-planning/RECORD.md#mixed-benchmark-timing"}],
+      "remaining": "The mixed benchmark measures each observed host path once, including binding and resume, and does not claim unmeasured CPU. It records provider usage only for ungraded synthesis; measured workload outcomes, startup and transfer breakdowns, and production-provider comparisons remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T33"

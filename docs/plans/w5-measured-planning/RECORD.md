@@ -150,3 +150,15 @@ and entity-check execution is also not CPU time. These paths mark CPU time
 unobserved; receipts from hosts with a real meter still update the ledger.
 MCP `route_ledger` sums only observed CPU and labels the result as complete,
 partial, or unobserved, so an unmetered route does not report a measured zero.
+
+## Mixed benchmark timing
+
+The benchmark's mixed route evaluates Datalog once, calls the provider with
+the bound prompt once, and resumes that same plan. Correctness for the exact
+leg comes from the completed run and an independent oracle. Elapsed time is
+measured at the host across each route, rather than added up from receipts.
+New artifacts state their timing basis; historical tables retain their
+original numbers and rendering. The mock verifies call counts, bindings and
+unobserved CPU reporting. Synthesis is not graded and its reply records usage
+only. Neither the mock timings nor the completed runtime status establish
+end-to-end answer quality.
