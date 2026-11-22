@@ -247,6 +247,9 @@ pub struct ViewBudget {
     /// "forget and re-apply".
     pub max_accepted_updates: usize,
     pub max_context_refs: usize,
+    /// Logical worklist events and support visits, not measured CPU or a
+    /// wall-clock deadline. Retained-state cloning is bounded separately by
+    /// the limits on the size of the view.
     pub max_work_per_revision: u64,
 }
 
@@ -622,6 +625,14 @@ struct Delta {
 }
 
 impl Delta {
+    fn charge(&mut self, limit: u64) -> Result<(), Attempt> {
+        if self.work >= limit {
+            return Err(Attempt::Over(IncompleteReason::WorkCeiling { limit }));
+        }
+        self.work += 1;
+        Ok(())
+    }
+
     fn maintenance(
         &self,
         before: &BTreeMap<Pair, BTreeSet<Support>>,
@@ -866,32 +877,46 @@ impl IncrementalView {
 
     /// Deliver one revision. Every [`UpdateOutcome`] variant is a documented policy.
     pub fn apply(&mut self, update: &Update) -> Result<UpdateOutcome, ViewError> {
-        // Committed exact payloads still replay under lowered ceilings. Check
-        // their original shape before serializing a purported duplicate.
         if let Some(accepted) = self.applied.get(&update.id) {
-            if accepted.sequence == update.sequence
-                && update.semantic.is_empty()
-                && accepted.changes == update.changes.len()
-                && accepted.digest == exact_update_digest(update)
-            {
-                return Ok(UpdateOutcome::Duplicate {
-                    revision: accepted.sequence,
-                    frontier: self.frontier,
-                });
-            }
-            return Err(ViewError::UpdateIdentityConflict {
-                slot: accepted.sequence,
-                claimed: update.id.clone(),
-            });
-        }
-        let size = update.changes.len().saturating_add(update.semantic.len());
-        if size > self.budgets.max_changes_per_update {
-            return Err(ViewError::limit(
-                "changes_per_update",
-                self.budgets.max_changes_per_update as u64,
-            ));
+            return self.replay(update, accepted);
         }
         self.admit(update)?;
+        self.check_slot(update)?;
+        // A semantic update is declined before it can enter the exact queue.
+        if !update.semantic.is_empty() {
+            return Ok(self.decline(update));
+        }
+        if update.sequence != self.frontier + 1 {
+            return self.defer(update);
+        }
+        self.apply_contiguous(update)
+    }
+
+    fn replay(
+        &self,
+        update: &Update,
+        accepted: &AcceptedUpdate,
+    ) -> Result<UpdateOutcome, ViewError> {
+        // Committed exact payloads still replay under lowered ceilings. Check
+        // their original shape before serializing a purported duplicate.
+        if accepted.sequence == update.sequence
+            && update.semantic.is_empty()
+            && accepted.changes == update.changes.len()
+            && accepted.digest == exact_update_digest(update)
+        {
+            Ok(UpdateOutcome::Duplicate {
+                revision: accepted.sequence,
+                frontier: self.frontier,
+            })
+        } else {
+            Err(ViewError::UpdateIdentityConflict {
+                slot: accepted.sequence,
+                claimed: update.id.clone(),
+            })
+        }
+    }
+
+    fn check_slot(&self, update: &Update) -> Result<(), ViewError> {
         if update.sequence <= self.frontier {
             // The slot is committed under another identity; a late arrival cannot rewrite a
             // frontier the view already reported as complete.
@@ -910,31 +935,22 @@ impl IncrementalView {
                 claimed: update.id.clone(),
             });
         }
-        let contiguous = update.sequence == self.frontier + 1;
-        let held_update = self.pending.get(&update.sequence);
-        if let Some(held) = held_update {
-            if held != update {
-                return Err(ViewError::UpdateIdentityConflict {
-                    slot: update.sequence,
-                    claimed: held.id.clone(),
-                });
-            }
+        if let Some(held) = self
+            .pending
+            .get(&update.sequence)
+            .filter(|held| *held != update)
+        {
+            return Err(ViewError::UpdateIdentityConflict {
+                slot: update.sequence,
+                claimed: held.id.clone(),
+            });
         }
-        // A semantic update is declined before it can enter the exact queue.
-        if !update.semantic.is_empty() {
-            return Ok(self.decline(update));
-        }
-        if held_update.is_some() {
-            if !contiguous {
-                // Already held; a re-delivery reports the same gap rather than applying out of
-                // order.
-                return Ok(UpdateOutcome::Deferred {
-                    revision: update.sequence,
-                    frontier: self.frontier,
-                    waiting: self.pending(),
-                });
-            }
-        } else if !contiguous {
+        Ok(())
+    }
+
+    fn defer(&mut self, update: &Update) -> Result<UpdateOutcome, ViewError> {
+        // An exact redelivery reports the same gap without claiming a new slot.
+        if !self.pending.contains_key(&update.sequence) {
             if self.pending.len() >= self.budgets.max_pending_updates {
                 return Err(ViewError::limit(
                     "pending_updates",
@@ -942,12 +958,15 @@ impl IncrementalView {
                 ));
             }
             self.pending.insert(update.sequence, update.clone());
-            return Ok(UpdateOutcome::Deferred {
-                revision: update.sequence,
-                frontier: self.frontier,
-                waiting: self.pending(),
-            });
         }
+        Ok(UpdateOutcome::Deferred {
+            revision: update.sequence,
+            frontier: self.frontier,
+            waiting: self.pending(),
+        })
+    }
+
+    fn apply_contiguous(&mut self, update: &Update) -> Result<UpdateOutcome, ViewError> {
         // The slot is contiguous and its payload is settled: consume any held copy so a retry
         // after a raised ceiling applies exactly what was delivered. Every entry in `pending` is
         // an exact update, because a semantic one was declined above before it could be queued.
@@ -974,37 +993,7 @@ impl IncrementalView {
             Err(Attempt::Bad(error)) => return Err(error),
         };
         self.commit(update);
-        let mut drained = Vec::new();
-        while let Some(held) = self.pending.get(&(self.frontier + 1)) {
-            // Recheck delivery ceilings before attempting a held revision: the
-            // host may have lowered them while this revision waited for a gap.
-            if self.applied.len() >= self.budgets.max_accepted_updates
-                || held.changes.len() > self.budgets.max_changes_per_update
-            {
-                break;
-            }
-            let held = held.clone();
-            match self.attempt(&held) {
-                Ok(more) => {
-                    let next = held.sequence;
-                    self.pending.remove(&next);
-                    self.commit(&held);
-                    delta.absorb(more);
-                    drained.push(next);
-                }
-                // Over a ceiling: the revision is still deliverable later, so it stays held and
-                // the frontier stops at the last revision the view completed.
-                Err(Attempt::Over(_)) => break,
-                // Definitively invalid: the payload names something the view does not hold, so it
-                // can never apply and must not keep blocking the slot. Dropping it leaves a hole
-                // the host fills with a corrected identity, which `snapshot_at` reports as pending
-                // rather than letting a current view paper over.
-                Err(Attempt::Bad(_)) => {
-                    self.pending.remove(&held.sequence);
-                    break;
-                }
-            }
-        }
+        let drained = self.drain(&mut delta);
         self.last = delta.maintenance(&before, &self.state);
         Ok(UpdateOutcome::Applied(Box::new(Applied {
             revision: update.sequence,
@@ -1040,9 +1029,43 @@ impl IncrementalView {
         })))
     }
 
+    fn drain(&mut self, delta: &mut Delta) -> Vec<u64> {
+        let mut drained = Vec::new();
+        while let Some(held) = self.pending.get(&(self.frontier + 1)) {
+            // Recheck delivery ceilings, which may have been lowered while
+            // this revision waited for a gap.
+            if self.admit(held).is_err() {
+                break;
+            }
+            let held = held.clone();
+            match self.attempt(&held) {
+                Ok(more) => {
+                    self.pending.remove(&held.sequence);
+                    self.commit(&held);
+                    delta.absorb(more);
+                    drained.push(held.sequence);
+                }
+                Err(Attempt::Over(_)) => break,
+                Err(Attempt::Bad(_)) => {
+                    // Leave the slot open for a corrected delivery.
+                    self.pending.remove(&held.sequence);
+                    break;
+                }
+            }
+        }
+        drained
+    }
+
     /// Structural admission only: a delivery that cannot even be considered is refused before it
     /// touches state, and stays available for an honest retry.
     fn admit(&self, update: &Update) -> Result<(), ViewError> {
+        let size = update.changes.len().saturating_add(update.semantic.len());
+        if size > self.budgets.max_changes_per_update {
+            return Err(ViewError::limit(
+                "changes_per_update",
+                self.budgets.max_changes_per_update as u64,
+            ));
+        }
         // The replay identity of every accepted revision is retained for the life of the view,
         // which is what makes a retry a duplicate rather than a second application. That history
         // is therefore bounded in total rather than left to grow without a ceiling: once the cap
@@ -1261,12 +1284,7 @@ impl IncrementalView {
         delta: &mut Delta,
         queue: &mut VecDeque<Event>,
     ) -> Result<(), Attempt> {
-        delta.work += 1;
-        if delta.work > self.budgets.max_work_per_revision {
-            return Err(Attempt::Over(IncompleteReason::WorkCeiling {
-                limit: self.budgets.max_work_per_revision,
-            }));
-        }
+        delta.charge(self.budgets.max_work_per_revision)?;
         let created = !self.state.paths.contains_key(&key);
         if created && self.state.paths.len() + 1 > self.budgets.max_derived_facts {
             return Err(Attempt::Over(IncompleteReason::DerivedCeiling {
@@ -1360,12 +1378,7 @@ impl IncrementalView {
             if region.contains_key(&key) {
                 continue;
             }
-            delta.work += 1;
-            if delta.work > self.budgets.max_work_per_revision {
-                return Err(Attempt::Over(IncompleteReason::WorkCeiling {
-                    limit: self.budgets.max_work_per_revision,
-                }));
-            }
+            delta.charge(self.budgets.max_work_per_revision)?;
             let Some(supports) = self.state.paths.remove(&key) else {
                 continue;
             };
@@ -1375,6 +1388,7 @@ impl IncrementalView {
             delta.examined.insert(key.clone());
             delta.moved.insert(key.clone());
             for support in &supports {
+                delta.charge(self.budgets.max_work_per_revision)?;
                 self.unlink(&key, support);
             }
             if let Some(targets) = self.state.paths_out_of.get_mut(&key.0) {
@@ -1395,6 +1409,7 @@ impl IncrementalView {
             .iter()
             .flat_map(|(key, supports)| supports.iter().map(move |support| (key, support)))
         {
+            delta.charge(self.budgets.max_work_per_revision)?;
             let usable = match support {
                 Support::Fact { fact } => self.state.base.contains_key(fact),
                 Support::Join { via, edge } => {
@@ -1452,12 +1467,7 @@ impl IncrementalView {
     /// the pinned program.
     fn saturate(&mut self, delta: &mut Delta, queue: &mut VecDeque<Event>) -> Result<(), Attempt> {
         while let Some(event) = queue.pop_front() {
-            delta.work += 1;
-            if delta.work > self.budgets.max_work_per_revision {
-                return Err(Attempt::Over(IncompleteReason::WorkCeiling {
-                    limit: self.budgets.max_work_per_revision,
-                }));
-            }
+            delta.charge(self.budgets.max_work_per_revision)?;
             match event {
                 Event::Edge(fact, (src, dst)) => {
                     self.add_support(

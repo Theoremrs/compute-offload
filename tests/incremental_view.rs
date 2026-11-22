@@ -1563,6 +1563,32 @@ fn a_definitively_invalid_pending_payload_releases_its_slot() {
 }
 
 #[test]
+fn a_retraction_charges_visits_to_the_supports_it_removes() {
+    let mut view = view();
+    view.apply(&update(1, "u1", vec![insert("loop", "a", "a")]))
+        .unwrap();
+    let removal = update(2, "u2", vec![retract("loop")]);
+    view.set_budgets(ViewBudget {
+        max_work_per_revision: 1,
+        ..ViewBudget::default()
+    });
+    assert!(matches!(
+        view.apply(&removal).unwrap(),
+        UpdateOutcome::Incomplete {
+            reason: IncompleteReason::WorkCeiling { limit: 1 },
+            ..
+        }
+    ));
+    assert_eq!(view.frontier(), 1);
+    assert_eq!(live(&view), BTreeSet::from([("a".into(), "a".into())]));
+
+    view.set_budgets(ViewBudget::default());
+    view.apply(&removal).unwrap();
+    assert_eq!(view.frontier(), 2);
+    assert!(live(&view).is_empty());
+}
+
+#[test]
 fn a_lowered_change_ceiling_holds_pending_work_but_recognizes_committed_replays() {
     let mut view = view();
     let first = update(

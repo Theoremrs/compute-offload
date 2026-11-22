@@ -14,6 +14,11 @@ deliveries do not advance over gaps. Ceiling violations do not publish a
 partial snapshot. Changes to learned or interpretive state are declined rather
 than applied to the exact view.
 
+The per-revision work budget counts worklist events and support visits,
+including unlinking supports and checking whether their premises remain.
+It is not a CPU or wall-time measurement; the separate shape limits bound
+the retained maps the view copies for rollback.
+
 `incremental_view` compares complete outputs and rule/fact identity against
 fresh Datalog across inserts, corrections, retractions and cyclic graphs.
 It exercises affected support, dependent context handles, duplicate and
