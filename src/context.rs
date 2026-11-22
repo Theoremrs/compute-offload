@@ -1252,7 +1252,7 @@ impl StrictBasis {
 /// [`PromptPolicy::Legacy`] is the v0 behavior and the default: the prompt is
 /// handed over unchecked, priced only by the chars/4 estimate over raw fact
 /// lines, which is not a limit check. A host that needs the limit to hold opts
-/// in with [`PromptPolicy::strict`]; nothing about the default wire changes.
+/// in with [`Self::strict`]; nothing about the default wire changes.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "policy")]
 pub enum PromptPolicy {
@@ -1266,34 +1266,105 @@ pub enum PromptPolicy {
         basis: StrictBasis,
         #[serde(default)]
         envelope: PromptEnvelope,
+        /// Whether the output schema instruction is part of the counted prompt.
+        /// Skip-serialized when false, so a policy that does not project writes
+        /// the same key set it always did.
+        #[serde(default, skip_serializing_if = "is_omitted")]
+        schema_projection: bool,
     },
 }
 
+/// The encoding of an absent opt-in flag: never on the wire unless it is set.
+fn is_omitted(flag: &bool) -> bool {
+    !*flag
+}
+
 impl PromptPolicy {
-    /// A strict policy with no host framing declared. A host that bills a stable
-    /// prefix, tool overhead or reserved output must add them with
-    /// [`Self::with_envelope`], or the check under-states the real request.
+    /// A strict policy with no host framing declared and no schema projection.
+    /// A host that bills a stable prefix, tool overhead or reserved output must
+    /// add them with [`Self::with_envelope`], or the check under-states the real
+    /// request.
     #[must_use]
     pub fn strict(limit: u64, basis: StrictBasis) -> Self {
         Self::Strict {
             limit,
             basis,
             envelope: PromptEnvelope::default(),
+            schema_projection: false,
         }
     }
 
     /// Charge the host's stable prefix, tool overhead and reserved output inside
-    /// the same limit.
+    /// the same limit. Keeps whatever schema projection the policy already had:
+    /// the envelope is the host's own framing, the projection is the
+    /// dispatcher's, and the two are independent declarations.
     #[must_use]
     pub fn with_envelope(self, envelope: PromptEnvelope) -> Self {
         match self {
             // Legacy checks nothing, so there is no framing to charge.
             Self::Legacy => Self::Legacy,
-            Self::Strict { limit, basis, .. } => Self::Strict {
+            Self::Strict {
+                limit,
+                basis,
+                schema_projection,
+                ..
+            } => Self::Strict {
                 limit,
                 basis,
                 envelope,
+                schema_projection,
             },
+        }
+    }
+
+    /// Count the output schema instruction as part of the prompt, rather than
+    /// as framing.
+    ///
+    /// A dispatcher that appends a schema instruction to the prompt it hands the
+    /// host would otherwise admit bytes it never counted, so a host with no
+    /// access to the emitted text could not honestly charge them. Under this
+    /// flag the counted prompt *is* the message that reaches the host, and the
+    /// instruction is inside it exactly once: never also in the envelope.
+    ///
+    /// Only a dispatcher that appends the instruction should set it. It is a
+    /// per-declaration flag, not a per-operation one, because it describes what
+    /// the transport does, and the same run may be resumed by a client whose
+    /// message does not carry it — see the fallback note on
+    /// [`Self::projects_schema`].
+    #[must_use]
+    pub fn with_schema_projection(self) -> Self {
+        match self {
+            // Legacy checks nothing, so there is nothing to project into a check.
+            Self::Legacy => Self::Legacy,
+            Self::Strict {
+                limit,
+                basis,
+                envelope,
+                ..
+            } => Self::Strict {
+                limit,
+                basis,
+                envelope,
+                schema_projection: true,
+            },
+        }
+    }
+
+    /// Whether this policy counts the schema instruction inside the prompt.
+    ///
+    /// `false` never counts it, so a dispatcher that appends one under a
+    /// non-projecting policy is charging the host nothing it can measure. A
+    /// pre-native-transport reply is admitted against the projected message all
+    /// the same when the flag is set: the longer count is the safe direction for
+    /// a run that may be resumed by a transport that does send it, and it never
+    /// changes the shorter string that transport is handed.
+    #[must_use]
+    pub const fn projects_schema(&self) -> bool {
+        match self {
+            Self::Legacy => false,
+            Self::Strict {
+                schema_projection, ..
+            } => *schema_projection,
         }
     }
 
@@ -1313,6 +1384,7 @@ impl PromptPolicy {
             limit,
             basis,
             envelope,
+            ..
         } = self
         else {
             return Admission::Unchecked;

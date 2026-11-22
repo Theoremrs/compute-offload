@@ -98,6 +98,26 @@ pub struct SynthesisRequest {
     pub output_schema: Option<Value>,
 }
 
+impl SynthesisRequest {
+    /// The message a native sampling transport sends for this request: the
+    /// admitted prompt, plus the output schema instruction when one is declared.
+    ///
+    /// [`SynthesisRequest::prompt`] stays the bare rendering the planner and the
+    /// reply contract work with, so a non-native reply and a persisted request are
+    /// unchanged; this is the transport view of the same text. Both come from one
+    /// formatter, so when the policy projected the instruction the host is handed
+    /// exactly what admission counted, and when it did not this still appends the
+    /// instruction v0 has always appended — framing the host was told to charge in
+    /// its envelope.
+    #[must_use]
+    pub fn sampling_prompt(&self) -> String {
+        match &self.output_schema {
+            Some(schema) => crate::executors::schema_message(&self.prompt, schema),
+            None => self.prompt.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SynthesisResult {
     pub operation_id: String,
@@ -308,7 +328,10 @@ pub fn execute_until_synthesis_with(
     advance(state, registry, budget.as_ref(), planner)
 }
 
-fn synthesis_schema(operation: &Operation) -> Option<&Value> {
+/// The output schema a synthesis operation declares, if any. The same read
+/// serves reply validation and the counted prompt projection, so a request can
+/// never be admitted against bytes a different schema was used for.
+pub(crate) fn synthesis_schema(operation: &Operation) -> Option<&Value> {
     operation.interpretation.get("synthesis_output_schema")
 }
 

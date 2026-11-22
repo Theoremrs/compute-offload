@@ -255,15 +255,25 @@ exposure.
 
 Your provider framing has to match the declaration: every normalization,
 chat-template marker and framing token you are billed for must sit inside the
-counted prompt or inside the envelope you charged. A schema-constrained request
-appends the schema instruction to its sampling message, so charge that overhead in
-`tool_overhead_tokens`. A `token_limit` without the attestation, or any present but
-unusable token option, is a typed tool error raised before the operations run —
-reverting to unchecked dispatch would be the silent downgrade the limit exists to
-prevent. The policy is data rather than a host closure, so it persists with the
-checkpoint: `resume_plan` and native retries admit every later frontier under the
-same declaration, and token options on a resume call are refused instead of being
-silently widened or downgraded.
+counted prompt or inside the envelope you charged. This server's own output-schema
+instruction is not yours to price: a request that declares
+`interpretation.synthesis_output_schema` is admitted against exactly the message
+native sampling sends, instruction included, so it is counted once as prompt and
+never also as your framing. `reserved_output_tokens` reserves room for output
+inside the limit as your attested policy — the server does not enforce it, and the
+sampling message carries its own fixed output ceiling, so hold that line yourself
+rather than reading the declaration as a hard cap.
+
+A `token_limit` without the attestation, or any present but unusable token option,
+is a typed tool error raised before the operations run — reverting to unchecked
+dispatch would be the silent downgrade the limit exists to prevent. The policy is
+data rather than a host closure, so it persists with the checkpoint: every later
+frontier is admitted under the same declaration. `resume_plan` refuses token
+options outright instead of being silently widened or downgraded, and a native
+retry — which replays the original arguments because the protocol requires it —
+has those options ignored. A pre-2026-07-28 reply is admitted against the
+projected message while being handed the unchanged v0 string, so opting in
+protects a later transport upgrade.
 
 ## Semantic workers
 
