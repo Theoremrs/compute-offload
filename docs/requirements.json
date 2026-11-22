@@ -3815,7 +3815,10 @@
         "T26"
       ],
       "next_gate": "Compare Differential Dataflow with extending existing maintenance and adopt one qualified backend. Retain DBSP/Feldera as an alternative.",
-      "evidence": []
+      "evidence": [{
+        "class": "local_runtime_tests",
+        "path": "docs/plans/w10-incremental/RECORD.md"
+      }]
     },
     "function_synthesis": {
       "title": "Small function/predicate synthesis",
@@ -3827,7 +3830,7 @@
       "acceptance_cases": [
         "T24"
       ],
-      "next_gate": "Wire the qualified unary integer Rust profile into the capability registry and durable artifact admission.",
+      "next_gate": "Qualify durable artifact admission and reuse for the unary integer profile exposed by Rust and MCP.",
       "evidence": [
         {
           "class": "real_native_backend_integration",
@@ -3845,8 +3848,11 @@
       "acceptance_cases": [
         "T22"
       ],
-      "next_gate": "Qualify CUE against incomplete, conflicting and concrete values with traceable defaults.",
-      "evidence": []
+      "next_gate": "Qualify additional CUE problem shapes and host integration beyond bounded record preparation.",
+      "evidence": [{
+        "class": "real_native_backend_integration",
+        "path": "docs/plans/offload-v2-runtime/RECORD.md#typed-cue-record-preparation"
+      }]
     },
     "predicates_and_json": {
       "title": "Portable predicates and JSON transformation",
@@ -3900,8 +3906,11 @@
         "T22",
         "T29"
       ],
-      "next_gate": "Qualify SymPy and a dimension-aware calculation adapter with explicit units, domains and unresolved conditions.",
-      "evidence": []
+      "next_gate": "Qualify symbolic formulas and unresolved conditions beyond the initial exact rational unit-calculation profile.",
+      "evidence": [{
+        "class": "fixture_contract",
+        "path": "docs/plans/w12-numeric/RECORD.md"
+      }]
     },
     "validated_numerics": {
       "title": "Validated numerical computation",
