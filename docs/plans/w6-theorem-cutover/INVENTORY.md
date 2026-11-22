@@ -14,6 +14,22 @@ revision and the architecture's historical `0b6e97d…` pin.
 | Recovery | The host persists schedule inputs and receipts, not solver state. Its [`execute_resumable_job`](https://github.com/Travis-Gilbert/Theorem/blob/f2ebcef858f25ff65b1b1c674cbcbac01abe1364/rustyredcore_THG/crates/theorem-receiver/src/offload.rs#L153) moves the pending state through a job payload and calls resume. | The [checkpoint store](../../../src/resumable/checkpoint.rs) distinguishes pending, finished and interrupted frontiers. Qualify resume/rollback with the actual host job state and scoped checkpoint handles. Do not replay unknown external effects. |
 | Package ownership | The API and harness use an embedded crate by path; it uses local `theorem-datalog`. | Standalone uses pinned RustyRedDB packages. Prefer a pinned git dependency for initial host qualification. Crates.io `aries-solver 0.6.0` has different source provenance (`a3f6fff…`) from the tested pin (`fd5d0d4…`); requalify before substituting it. |
 
+## Current standalone boundaries and required host evidence
+
+The original pins above identify the source audit. They are not a
+recommendation to integrate that standalone revision. Use the following
+boundaries when choosing an actual consumer pin.
+
+| Gate | Standalone behavior to preserve | Evidence to capture from Theorem |
+| --- | --- | --- |
+| `CO-ARI-05`: admission and replanning | [`temporal::validate_schedule`](../../../src/executors/temporal.rs) checks constraints in relative schedule units. A feasible incumbent is not dispatch permission. Scoped [checkpoint append](../../../src/resumable/adaptive.rs) preserves existing operation decisions; it does not own admitted schedule tasks or live leases. | Trace a shadow schedule from the plan-substrate call to the host's admission, lease and attempt records. Delay one admitted task past its estimate, confirm protected capacity stays held, and replan with started and accepted work pinned. Show that completed effects are not replayed and measured milliseconds are not substituted for relative units. Confirm ownership in the host's `admission.rs`, `process_lease.rs` and `plan_substrate/attempts.rs`. |
+| `CO-CTX-06`: prompt and policy compatibility | [`ResolvedContext` and `StrictPacket`](../../../src/context.rs) can carry cited source ranges and count dynamic context with a separately charged host envelope. `route_operation` packs its own receipts; it does not ingest arbitrary preassembled source evidence. | Exercise the connector and the turn assembly in `theorem-prompt`, `sampling_boundary.rs` and `context_window_cascade.rs`. Record unchanged prefix bytes and provider cache behavior, changed dynamic evidence, and unchanged advisory policy. A matching packet or token count alone does not show a cache hit. |
+| `CO-MIG-02`/`03`: consumption and rollback | Use a retrievable immutable standalone revision with the `aries` feature explicit. The [checkpoint APIs](../../../src/resumable/checkpoint.rs) persist versioned progress, not host service instances. | Run the real scheduling and context entry points and the receiver across restart using that same pin. Record which backend ran, what committed work survived and which checkpoint versions rollback accepts. During shadowing, compare pure/read-only work or replay recorded outcomes; never duplicate external actions. Do not retire the embedded paths until the live comparison and rollback pass. |
+
+These gates need an attached Theorem checkout, its build dependencies and a
+scratch host tenant/checkpoint directory. A standalone fixture is not a
+substitute for a host lease, provider cache observation or receiver restart.
+
 ## Evidence and next gates
 
 - A read-only source audit traced the call sites above and compared the
