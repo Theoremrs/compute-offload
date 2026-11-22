@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::contracts::MAX_CONTROL_BYTES;
 
@@ -40,6 +40,15 @@ impl WorkerCommand {
     pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
         self.args.push(arg.into());
         self
+    }
+
+    pub(super) fn identity(&self) -> String {
+        let arguments: Vec<_> = self
+            .args
+            .iter()
+            .map(|argument| argument.as_encoded_bytes())
+            .collect();
+        crate::graph::stable_hash((self.program.as_os_str().as_encoded_bytes(), arguments))
     }
 
     pub(super) fn start(&self, timeout: Duration) -> Result<WorkerProcess, TransportError> {
@@ -72,14 +81,14 @@ impl WorkerCommand {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "code", content = "detail", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum TransportError {
     InvalidCommand,
     Timeout,
     Spawn(String),
-    Io { stage: &'static str, reason: String },
+    Io { stage: String, reason: String },
     FrameTooLarge,
     TruncatedFrame,
     InvalidFrame(String),
@@ -126,7 +135,10 @@ impl WorkerProcess {
 
     pub(super) fn send<T: Serialize>(&mut self, frame: &T) -> WorkerResult<()> {
         self.remaining()?;
-        let frame = encode(frame)?;
+        self.send_encoded(encode(frame)?)
+    }
+
+    pub(super) fn send_encoded(&mut self, frame: Vec<u8>) -> WorkerResult<()> {
         self.remaining()?;
         let (completion, written) = mpsc::channel();
         self.writer
@@ -138,8 +150,11 @@ impl WorkerProcess {
     }
 
     pub(super) fn receive<T: DeserializeOwned>(&mut self) -> WorkerResult<T> {
-        let bytes =
-            await_event(&self.reader, self.deadline)??.ok_or(TransportError::UnexpectedEof)?;
+        let Some(bytes) = await_event(&self.reader, self.deadline)?? else {
+            drop(self.writer.take());
+            self.wait_for_clean_exit()?;
+            return Err(TransportError::UnexpectedEof);
+        };
         serde_json::from_slice(&bytes).map_err(|error| {
             TransportError::InvalidFrame(format!(
                 "JSON could not be decoded at column {}",
@@ -155,6 +170,10 @@ impl WorkerProcess {
         if await_event(&self.reader, self.deadline)??.is_some() {
             return Err(TransportError::UnexpectedOutput);
         }
+        self.wait_for_clean_exit()
+    }
+
+    fn wait_for_clean_exit(&mut self) -> WorkerResult<()> {
         let status = wait_for_exit(&mut self.child.0, self.deadline)?;
         if status.success() {
             Ok(())
@@ -212,7 +231,7 @@ fn wait_for_exit(child: &mut Child, deadline: Instant) -> WorkerResult<ExitStatu
 
 fn transport_io(stage: &'static str, error: io::Error) -> TransportError {
     TransportError::Io {
-        stage,
+        stage: stage.into(),
         reason: error.to_string(),
     }
 }
@@ -279,7 +298,7 @@ fn read_frame(reader: &mut impl BufRead) -> WorkerResult<Option<Vec<u8>>> {
     }
 }
 
-fn encode(frame: &impl Serialize) -> WorkerResult<Vec<u8>> {
+pub(super) fn encode(frame: &impl Serialize) -> WorkerResult<Vec<u8>> {
     let mut output = FrameBuffer::default();
     serde_json::to_writer(&mut output, frame).map_err(|_| {
         if output.overflow {

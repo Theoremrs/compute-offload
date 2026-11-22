@@ -68,6 +68,28 @@ report retains call receipts and unresolved reservations on failure. The
 coordinator supervises the direct child process. The launcher owns OS
 permissions and the separately dispatched provider call.
 
+## Durable attempts
+
+Use `execute_semantic_filter_durable` with a `FileWorkerAttemptStore` when
+the host needs recovery across coordinator processes. The caller supplies a
+stable authenticated run scope and a host-private filesystem directory.
+Within that scope, the plan identity, fragment and invocation identify the
+attempt. The store binds the attempt to the validated plan, row
+materialization, worker command, backend revision, model grant and timeout.
+
+The coordinator synchronizes each reservation to disk before contacting the
+provider. When usage is reported, it persists the receipt before responding
+to the worker. Lost responses can be recovered from a committed result.
+A concurrent retry is refused while the attempt holds its lock. Following
+process loss, the same identity cannot dispatch again. The store reports
+previous receipts and any reservations whose outcome is uncertain.
+
+The host enforces active plan revisions and restores run-wide accounting
+before starting a distinct attempt. The store returns accounting evidence
+and does not automatically apply it to a new budget or settle late provider
+charges. Stored results can contain authorized row text and diagnostics.
+Worker and host diagnostics must be safe to persist.
+
 ## Installed profiles
 
 Use Python 3.12 and independent environments for the two lockfiles.

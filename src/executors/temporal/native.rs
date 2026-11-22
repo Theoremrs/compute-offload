@@ -54,7 +54,18 @@ pub(super) fn solve(
         Err(_) => CpStatus::Unknown,
     };
     let best = best
-        .map(|(objective, solution)| decode(problem, &starts, &choices, &solution, objective))
+        .map(|(objective, solution)| {
+            let decoded = decode(problem, &starts, &choices, &solution)?;
+            // The callback objective is an upper bound on an incumbent's
+            // last task end. At optimality the bound must be exact.
+            if status == CpStatus::Optimal && u64::try_from(objective).ok() != Some(decoded.0) {
+                return Err(CpError::backend(
+                    "solution",
+                    "optimal objective does not match the assigned task ends",
+                ));
+            }
+            Ok(decoded)
+        })
         .transpose()?;
     finish(
         problem,
@@ -71,9 +82,8 @@ fn decode(
     starts: &[Var],
     choices: &Choices<'_>,
     solution: &Solution,
-    makespan: IntCst,
 ) -> Result<(u64, Assignments), CpError> {
-    let assignments = problem
+    let assignments: Assignments = problem
         .tasks
         .iter()
         .enumerate()
@@ -97,8 +107,11 @@ fn decode(
             Ok((task.schedule.id.clone(), assignment))
         })
         .collect::<Result<_, _>>()?;
-    let makespan =
-        u64::try_from(makespan).map_err(|_| CpError::backend("solution", "invalid makespan"))?;
+    let makespan = assignments
+        .values()
+        .map(|assignment| assignment.end)
+        .max()
+        .unwrap_or(0);
     Ok((makespan, assignments))
 }
 
@@ -316,6 +329,34 @@ mod tests {
             false
         );
     }
+    #[test]
+    fn feasible_incumbent_uses_assigned_end_when_callback_objective_has_slack() {
+        let problem = problem();
+        let domain = Domain::validate(&problem).unwrap();
+        let SolverModel {
+            mut model,
+            makespan,
+            starts,
+            choices,
+        } = lower(&problem, &domain);
+        model.enforce(eq(makespan, int(problem.horizon)));
+        let mut solver = Solver::new(model);
+        let mut best = None;
+        solver
+            .minimize_with_callback(
+                makespan,
+                |objective, solution| best = Some((objective, solution.clone())),
+                SearchLimit::None,
+            )
+            .unwrap();
+        let (objective, solution) = best.unwrap();
+        assert_eq!(objective, 10);
+        let best = decode(&problem, &starts, &choices, &solution).unwrap();
+        let result = finish(&problem, &domain, CpStatus::Feasible, Some(best), 0, 1).unwrap();
+        assert_eq!(result.status, CpStatus::Feasible);
+        assert_eq!(result.objective, Some(json!({"makespan":8})));
+    }
+
     #[test]
     fn aggregate_capacity_cannot_hide_ineligible_assignment() {
         let mut p = problem();

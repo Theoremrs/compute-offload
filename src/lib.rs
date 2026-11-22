@@ -23,6 +23,7 @@ pub mod feedback;
 pub mod graph;
 pub mod replan;
 pub mod resumable;
+mod storage;
 pub mod workers;
 
 pub use executors::learned::{
@@ -824,10 +825,10 @@ impl OperationPlanner {
         cache_lookup: &CacheLookup,
         row_factor: f64,
     ) -> PhysicalCandidate {
-        // A temporal request names the native backend. Route and cache claims
-        // from the generic planner cannot substitute for a solver invocation.
+        // Normalization supplies the only permissible route for this request
+        // and cost observation can refine it before selection.
         if executors::temporal::requested(operation) {
-            return temporal_candidate(operation);
+            return operation.candidates[0].clone();
         }
         let mut candidates = self.eligible_declared_candidates(operation);
         candidates.extend(self.learned_candidates(operation, &candidates));
@@ -1565,6 +1566,10 @@ pub fn plan_from_json(
 }
 
 fn apply_observed_costs(operation: &mut Operation, store: &costs::ObservedCostStore) {
+    let temporal = executors::temporal::requested(operation);
+    if temporal && !executors::temporal::ARIES_AVAILABLE {
+        return;
+    }
     for candidate in &mut operation.candidates {
         if let Some(observed) = store.estimate_with_fallback(
             &operation.kind,
@@ -1572,7 +1577,14 @@ fn apply_observed_costs(operation: &mut Operation, store: &costs::ObservedCostSt
             candidate.model_id.as_deref(),
             candidate.cost,
         ) {
-            candidate.cost = observed;
+            if temporal {
+                // The cost bucket can contain other constraint backends.
+                // Timing observations do not establish scheduling quality.
+                candidate.cost.cpu_ms = observed.cpu_ms;
+                candidate.cost.latency_ms = observed.latency_ms;
+            } else {
+                candidate.cost = observed;
+            }
             if !candidate
                 .notes
                 .iter()

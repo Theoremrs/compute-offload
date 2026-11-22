@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use compute_offload::contracts::{EvidenceClass, OperatorName, QualityPolicy, UnitInterval};
+use compute_offload::costs::ObservedCostStore;
 use compute_offload::executors::temporal::{self, TemporalAssignment, TemporalProblem};
 use compute_offload::executors::{
     execute_operations, execute_operations_with_planner, ExecutionReceipt, ExecutorRegistry,
@@ -12,7 +13,7 @@ use compute_offload::resumable::{
     execute_until_synthesis, execute_until_synthesis_with, ExecutionOutcome,
 };
 use compute_offload::{
-    CostEstimate, ExecutorKind, InMemoryComputationCache, Operation, OperationKind,
+    CostEstimate, CostSource, ExecutorKind, InMemoryComputationCache, Operation, OperationKind,
     OperationPlanner, PhysicalCandidate, PlannerConfig,
 };
 use serde_json::{json, Value};
@@ -149,6 +150,93 @@ fn independent_validator_rejects_invalid_solver_outputs() {
     assert!(violation.message.contains("gpu"));
     problem.resources.insert("gpu".into(), 2);
     temporal::validate_schedule(&problem, &assignments, 5).unwrap();
+}
+
+#[test]
+fn independent_validator_accepts_a_schedule_above_the_solver_model_limit() {
+    let eligible_agents: Vec<_> = (0..32).map(|i| format!("agent{i}")).collect();
+    let agents: Vec<_> = eligible_agents
+        .iter()
+        .map(|id| json!({"id":id,"capacity":2,"availability":[{"start":0,"end":1}]}))
+        .collect();
+    let tasks: Vec<_> = (0..64)
+        .map(|i| json!({"id":format!("task{i}"),"duration":1,"eligible_agents":eligible_agents}))
+        .collect();
+    let problem: TemporalProblem =
+        serde_json::from_value(json!({"tasks":tasks,"agents":agents,"horizon":1})).unwrap();
+    let assignments = problem
+        .tasks
+        .iter()
+        .zip(eligible_agents.iter().cycle())
+        .map(|(task, agent)| {
+            (
+                task.schedule.id.clone(),
+                TemporalAssignment {
+                    agent_id: agent.clone(),
+                    start: 0,
+                    end: 1,
+                },
+            )
+        })
+        .collect();
+
+    temporal::validate_schedule(&problem, &assignments, 1).unwrap();
+    #[cfg(feature = "aries")]
+    assert_eq!(
+        temporal::solve(&problem, 1000).unwrap_err().field,
+        "model_terms"
+    );
+}
+
+#[test]
+fn planner_keeps_temporal_timings_without_inheriting_unverified_quality() {
+    let mut schedule = operation(problem());
+    schedule.quality_policy = Some(QualityPolicy::Require {
+        metric: OperatorName::new("observed_accuracy").unwrap(),
+        minimum: UnitInterval::try_from(0.5).unwrap(),
+    });
+    let observed = CostEstimate {
+        prompt_tokens: 10.0,
+        completion_tokens: 4.0,
+        gpu_seconds: 1.0,
+        cpu_ms: 17.0,
+        latency_ms: 40.0,
+        quality: 0.9,
+    };
+    let mut costs = ObservedCostStore {
+        min_samples: 1,
+        ..ObservedCostStore::default()
+    };
+    costs.record(&ExecutionReceipt::finalize_with_model(
+        &schedule,
+        ExecutorKind::CpuAffordance,
+        None,
+        observed,
+        json!({}),
+    ));
+
+    let plan = OperationPlanner::new(PlannerConfig {
+        observed_costs: Some(costs),
+        ..PlannerConfig::default()
+    })
+    .plan(vec![schedule]);
+    let step = &plan.steps[0];
+    if temporal::ARIES_AVAILABLE {
+        assert_eq!(step.ledger_entry.cost_source, CostSource::Observed);
+        assert_eq!(
+            step.selected.cost,
+            CostEstimate {
+                cpu_ms: 17.0,
+                latency_ms: 40.0,
+                ..CostEstimate::default()
+            }
+        );
+        assert!(step.blocked.is_some());
+    } else {
+        assert_eq!(step.ledger_entry.cost_source, CostSource::StaticDefault);
+        assert_eq!(step.selected.cost, CostEstimate::default());
+        assert_eq!(step.operation.candidates[0].cost, CostEstimate::default());
+    }
 }
 
 #[test]

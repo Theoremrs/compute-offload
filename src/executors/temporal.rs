@@ -1,6 +1,8 @@
 //! Joint temporal scheduling and assignment through the pinned Aries solver.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(feature = "aries")]
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -100,6 +102,7 @@ pub fn solve(problem: &TemporalProblem, time_limit_ms: u64) -> Result<CpOutcome,
         ));
     }
     let domain = Domain::validate(problem)?;
+    domain.check_model_size(problem)?;
     native::solve(problem, &domain, time_limit_ms)
 }
 
@@ -139,7 +142,6 @@ impl<'a> Domain<'a> {
         validate_resources(problem)?;
         let domain = Self { tasks, agents };
         domain.validate_tasks(problem)?;
-        domain.check_model_size(problem)?;
         Ok(domain)
     }
 
@@ -200,6 +202,7 @@ impl<'a> Domain<'a> {
         Ok(())
     }
 
+    #[cfg(feature = "aries")]
     fn check_model_size(&self, problem: &TemporalProblem) -> Result<(), CpError> {
         let mut agents = vec![0_usize; problem.agents.len()];
         let mut shared = BTreeMap::<&str, usize>::new();

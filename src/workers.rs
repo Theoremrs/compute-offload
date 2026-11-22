@@ -4,6 +4,7 @@
 //! owns inference, token estimates and pricing. Executables are trusted
 //! installed adapters. The stdio boundary carries data and brokered calls.
 
+mod attempt;
 mod inference;
 mod process;
 
@@ -14,6 +15,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub use attempt::{FileWorkerAttemptStore, WorkerAttemptStatus};
 pub use inference::{
     ChatMessage, ChatRole, CompletionRequest, WorkerCall, WorkerInference, WorkerModel,
 };
@@ -23,8 +25,9 @@ use crate::budget::{BudgetError, BudgetLedger};
 use crate::contracts::*;
 use crate::graph::stable_hash;
 
+use attempt::LockedAttempt;
 use inference::{InferenceRun, Purpose};
-use process::WorkerProcess;
+use process::{encode, WorkerProcess};
 
 const PROTOCOL: u8 = 1;
 const FILTER: &str = "semantic_filter";
@@ -73,7 +76,7 @@ pub struct FilterRequest {
     pub rows: Vec<FilterRow>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct FilterExecution {
     pub result: ResultEnvelope,
     pub manifest: Option<WorkerManifest>,
@@ -83,7 +86,7 @@ pub struct FilterExecution {
     pub error: Option<WorkerError>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "code", content = "detail", rename_all = "snake_case")]
 pub enum WorkerError {
     InvalidInput(String),
@@ -98,6 +101,10 @@ pub enum WorkerError {
     Budget(BudgetError),
     InvalidOutput(String),
     EngineFailed(String),
+    AttemptBusy,
+    AttemptConflict,
+    AttemptInterrupted,
+    AttemptStorage(String),
 }
 
 impl fmt::Display for WorkerError {
@@ -119,6 +126,12 @@ impl fmt::Display for WorkerError {
             Self::Budget(error) => error.fmt(f),
             Self::InvalidOutput(detail) => write!(f, "invalid worker output: {detail}"),
             Self::EngineFailed(detail) => write!(f, "semantic worker failed: {detail}"),
+            Self::AttemptBusy => f.write_str("semantic worker attempt is already running"),
+            Self::AttemptConflict => f.write_str("semantic worker attempt has a different binding"),
+            Self::AttemptInterrupted => {
+                f.write_str("semantic worker attempt stopped before commitment")
+            }
+            Self::AttemptStorage(detail) => write!(f, "semantic worker attempt storage: {detail}"),
         }
     }
 }
@@ -155,16 +168,38 @@ pub fn execute_semantic_filter(
 ) -> Result<FilterExecution, WorkerError> {
     let filter = AdmittedFilter::new(plan, request, profile)?;
     let attempt = stable_hash((filter.identity, &filter.operation.id, &request.invocation));
-    let mut calls = InferenceRun::new(
-        budget,
-        inference,
-        &profile.models,
-        &attempt,
-        filter.operation.id.as_str(),
-    );
-    let mut manifest = None;
-    let outcome = filter.invoke(profile, &mut manifest, &mut calls);
-    Ok(filter.report(plan, manifest, calls.calls, outcome))
+    filter.execute(plan, profile, budget, inference, &attempt, None)
+}
+
+/// Execute through a host-private attempt store. After a committed response
+/// is lost, an identical retry returns that response without dispatch. An
+/// interrupted attempt requires the host to inspect its calls and decide how
+/// to reconcile exposure before admitting a distinct retry. Replayed calls
+/// are evidence for host reconciliation and do not mutate the supplied ledger.
+pub fn execute_semantic_filter_durable(
+    store: &FileWorkerAttemptStore,
+    scope: &str,
+    plan: &ValidatedPlan,
+    request: &FilterRequest,
+    profile: &WorkerProfile,
+    budget: &BudgetLedger,
+    inference: &dyn WorkerInference,
+) -> Result<FilterExecution, WorkerError> {
+    let filter = AdmittedFilter::new(plan, request, profile)?;
+    let journal = store.lock(scope, plan, request)?;
+    if let Some(execution) = journal.admit(plan, request, profile)? {
+        return Ok(execution);
+    }
+    let attempt = stable_hash((
+        scope,
+        filter.identity,
+        &filter.operation.id,
+        &request.invocation,
+    ));
+    let execution = filter.execute(plan, profile, budget, inference, &attempt, Some(&journal))?;
+    plan.validate_result(&execution.result)?;
+    journal.commit(&execution)?;
+    Ok(execution)
 }
 
 #[derive(Deserialize)]
@@ -179,6 +214,7 @@ struct AdmittedFilter<'a> {
     identity: &'a PlanIdentity,
     backend: &'a BackendRef,
     predicate: String,
+    run_frame: Vec<u8>,
 }
 
 impl<'a> AdmittedFilter<'a> {
@@ -217,18 +253,51 @@ impl<'a> AdmittedFilter<'a> {
                 "filter predicate is empty or oversized".into(),
             ));
         }
+        let run_frame = encode(&RunFrame::new(
+            request,
+            &parameters.predicate,
+            &profile.models,
+        ))?;
         Ok(Self {
             request,
             operation,
             identity: &logical.identity,
             backend: &fragment.backend,
             predicate: parameters.predicate,
+            run_frame,
         })
+    }
+
+    fn execute(
+        mut self,
+        plan: &ValidatedPlan,
+        profile: &WorkerProfile,
+        budget: &BudgetLedger,
+        inference: &dyn WorkerInference,
+        attempt: &str,
+        journal: Option<&LockedAttempt>,
+    ) -> Result<FilterExecution, WorkerError> {
+        let mut calls = InferenceRun::new(
+            budget,
+            inference,
+            &profile.models,
+            attempt,
+            self.operation.id.as_str(),
+            journal,
+        );
+        let mut manifest = None;
+        let run_frame = std::mem::take(&mut self.run_frame);
+        let outcome = self.invoke(profile, run_frame, &mut manifest, &mut calls);
+        if let Err(error @ WorkerError::AttemptStorage(_)) = outcome {
+            return Err(error);
+        }
+        Ok(self.report(plan, manifest, calls.calls, outcome))
     }
 
     fn invoke(
         &self,
         profile: &WorkerProfile,
+        run_frame: Vec<u8>,
         manifest: &mut Option<WorkerManifest>,
         calls: &mut InferenceRun<'_>,
     ) -> Result<WorkerResult, WorkerError> {
@@ -236,12 +305,12 @@ impl<'a> AdmittedFilter<'a> {
             .command
             .start(profile.timeout)
             .map_err(startup_error)?;
-        let hello = worker.receive::<Hello>().map_err(startup_error)?;
+        let hello = worker.receive::<Hello>()?;
         if hello.kind != "hello" || !hello.manifest.matches(profile) {
             return Err(WorkerError::IncompatibleManifest);
         }
         *manifest = Some(hello.manifest);
-        worker.send(&RunFrame::new(self, &profile.models))?;
+        worker.send_encoded(run_frame)?;
         self.receive_output(worker, calls)
     }
 
@@ -452,15 +521,14 @@ struct RunFrame<'a> {
 }
 
 impl<'a> RunFrame<'a> {
-    fn new(filter: &'a AdmittedFilter<'_>, models: &'a [WorkerModel]) -> Self {
+    fn new(request: &'a FilterRequest, predicate: &'a str, models: &'a [WorkerModel]) -> Self {
         Self {
             kind: "run",
             protocol: PROTOCOL,
-            invocation: &filter.request.invocation,
+            invocation: &request.invocation,
             operator: FILTER,
-            predicate: &filter.predicate,
-            rows: filter
-                .request
+            predicate,
+            rows: request
                 .rows
                 .iter()
                 .map(|row| WireRow {
@@ -521,9 +589,7 @@ fn broker_call(
 
 fn startup_error(error: TransportError) -> WorkerError {
     match error {
-        TransportError::Spawn(_) | TransportError::UnexpectedEof | TransportError::Exit(_) => {
-            WorkerError::Unavailable(error)
-        }
+        TransportError::Spawn(_) => WorkerError::Unavailable(error),
         other => WorkerError::Transport(other),
     }
 }

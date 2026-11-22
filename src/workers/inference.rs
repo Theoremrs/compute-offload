@@ -10,10 +10,11 @@ use crate::executors::ExecutionReceipt;
 use crate::graph::stable_hash;
 use crate::{CostEstimate, ExecutorKind, Operation, OperationKind};
 
+use super::attempt::LockedAttempt;
 use super::WorkerError;
 
 const MAX_COMPLETION_TOKENS: u64 = 2_048;
-const MAX_CALLS: usize = 1_024;
+pub(super) const MAX_CALLS: usize = 1_024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -50,7 +51,8 @@ pub enum ChatRole {
 }
 
 /// Host-owned completion transport. Estimates must bound allowed provider
-/// use on limited axes, without spending to produce the estimate. Dispatch
+/// use on limited axes, without spending to produce the estimate. Return
+/// credential-free error messages for both methods. Dispatch
 /// must apply the supplied time limit and completion cap to the provider.
 pub trait WorkerInference {
     fn estimate(
@@ -61,6 +63,7 @@ pub trait WorkerInference {
 
     /// Return a chat-completion JSON object with provider-observed prompt and
     /// completion token usage. An error leaves the reservation unresolved.
+    /// Error text may appear in host-visible reports and durable results.
     fn complete(
         &self,
         model: &WorkerModel,
@@ -89,7 +92,7 @@ impl From<Purpose> for SpendKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct WorkerCall {
     pub alias: String,
     pub model_id: String,
@@ -105,6 +108,7 @@ pub(super) struct InferenceRun<'a> {
     pub(super) attempt: &'a str,
     pub(super) operation: &'a str,
     pub(super) calls: Vec<WorkerCall>,
+    journal: Option<&'a LockedAttempt>,
     seen: BTreeSet<String>,
 }
 
@@ -115,6 +119,7 @@ impl<'a> InferenceRun<'a> {
         models: &'a [WorkerModel],
         attempt: &'a str,
         operation: &'a str,
+        journal: Option<&'a LockedAttempt>,
     ) -> Self {
         Self {
             budget,
@@ -123,6 +128,7 @@ impl<'a> InferenceRun<'a> {
             attempt,
             operation,
             calls: Vec::new(),
+            journal,
             seen: BTreeSet::new(),
         }
     }
@@ -134,6 +140,26 @@ impl<'a> InferenceRun<'a> {
         payload: Value,
         remaining: Duration,
     ) -> Result<Value, WorkerError> {
+        self.register_call_id(id)?;
+        let deadline = Instant::now() + remaining;
+        let request: CompletionRequest = serde_json::from_value(payload)
+            .map_err(|error| WorkerError::InvalidCall(error.to_string()))?;
+        let model = self.model_for(&request)?.clone();
+        let reservation = self.reserve_call(id, purpose, &model, &request, deadline)?;
+        let mut call = WorkerCall {
+            alias: model.alias.clone(),
+            model_id: model.model_id.clone(),
+            reservation,
+            receipt: None,
+        };
+        let remaining = self.prepare_dispatch(&call, deadline)?;
+        let observed = self.observe(&model, &request, remaining);
+        let result = self.finish_call(&mut call, observed, request.max_tokens);
+        self.calls.push(call);
+        result
+    }
+
+    fn register_call_id(&mut self, id: &str) -> Result<(), WorkerError> {
         if id.is_empty() || id.len() > 128 || self.seen.len() >= MAX_CALLS {
             return Err(WorkerError::InvalidCall(
                 "invalid or excess call identity".into(),
@@ -142,33 +168,68 @@ impl<'a> InferenceRun<'a> {
         if !self.seen.insert(id.to_owned()) {
             return Err(WorkerError::InvalidCall("duplicate call identity".into()));
         }
-        let deadline = Instant::now() + remaining;
-        let request: CompletionRequest = serde_json::from_value(payload)
-            .map_err(|error| WorkerError::InvalidCall(error.to_string()))?;
-        let model = self.model_for(&request)?.clone();
+        Ok(())
+    }
+
+    fn reserve_call(
+        &self,
+        id: &str,
+        purpose: Purpose,
+        model: &WorkerModel,
+        request: &CompletionRequest,
+        deadline: Instant,
+    ) -> Result<Reservation, WorkerError> {
         let estimate = self
             .provider
-            .estimate(&model, &request)
+            .estimate(model, request)
             .map_err(WorkerError::InferenceRejected)?;
         if estimate.completion_tokens < request.max_tokens as f64 || estimate.gpu_seconds != 0.0 {
             return Err(WorkerError::InferenceRejected(
                 "host estimate must cover the completion cap and use token metering".into(),
             ));
         }
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(WorkerError::Transport(super::TransportError::Timeout))?;
+        time_left(deadline)?;
 
         let invocation = stable_hash((self.attempt, id));
-        let reservation = self.budget.reserve_invocation(
+        Ok(self.budget.reserve_invocation(
             self.operation,
             &invocation,
             purpose.into(),
             estimate,
             Some(&model.model_id),
-        )?;
-        let observed = self.observe(&model, &request, remaining);
-        self.finish_call(model, reservation, observed)
+        )?)
+    }
+
+    fn prepare_dispatch(
+        &self,
+        call: &WorkerCall,
+        deadline: Instant,
+    ) -> Result<Duration, WorkerError> {
+        if let Err(error) = self.record_call(call) {
+            self.release_undispatched(&call.reservation)?;
+            return Err(error);
+        }
+        let remaining = time_left(deadline);
+        if remaining.is_err() {
+            self.release_undispatched(&call.reservation)?;
+            if let Some(journal) = self.journal {
+                journal.discard_call(self.calls.len())?;
+            }
+        }
+        remaining
+    }
+
+    fn record_call(&self, call: &WorkerCall) -> Result<(), WorkerError> {
+        if let Some(journal) = self.journal {
+            journal.record_call(self.calls.len(), call)?;
+        }
+        Ok(())
+    }
+
+    fn release_undispatched(&self, reservation: &Reservation) -> Result<(), WorkerError> {
+        self.budget.cancel(reservation)?;
+        self.budget.write_off(reservation)?;
+        Ok(())
     }
 
     fn model_for(&self, request: &CompletionRequest) -> Result<&WorkerModel, WorkerError> {
@@ -238,38 +299,39 @@ impl<'a> InferenceRun<'a> {
     }
 
     fn finish_call(
-        &mut self,
-        model: WorkerModel,
-        reservation: Reservation,
+        &self,
+        call: &mut WorkerCall,
         observed: Result<(Value, CostEstimate, String), WorkerError>,
+        max_completion_tokens: u64,
     ) -> Result<Value, WorkerError> {
-        let mut call = WorkerCall {
-            alias: model.alias,
-            model_id: model.model_id,
-            reservation,
-            receipt: None,
-        };
-        let observed = match observed {
-            Ok((response, cost, request_hash)) => {
-                let receipt = self.measure(&call, &response, cost, request_hash)?;
-                call.receipt = Some(receipt);
-                if cost.prompt_tokens > call.reservation.estimated.prompt_tokens
-                    || cost.completion_tokens > call.reservation.estimated.completion_tokens
-                {
-                    Err(WorkerError::InvalidCall(
-                        "provider exceeded its admitted token allowance".into(),
-                    ))
-                } else {
-                    Ok(response)
-                }
-            }
+        let (response, cost, request_hash) = match observed {
+            Ok(observed) => observed,
             Err(error) => {
                 self.budget.cancel(&call.reservation)?;
-                Err(error)
+                return Err(error);
             }
         };
-        self.calls.push(call);
-        observed
+        let receipt = self.measure(call, &response, cost, request_hash);
+        call.receipt = Some(receipt);
+        let persisted = self.record_call(call);
+        self.budget.reconcile(
+            &call.reservation,
+            call.receipt.as_ref().expect("receipt just set"),
+        )?;
+        persisted?;
+        if cost.completion_tokens > max_completion_tokens as f64 {
+            return Err(WorkerError::InvalidCall(
+                "provider exceeded the requested completion cap".into(),
+            ));
+        }
+        if cost.prompt_tokens > call.reservation.estimated.prompt_tokens
+            || cost.completion_tokens > call.reservation.estimated.completion_tokens
+        {
+            return Err(WorkerError::InvalidCall(
+                "provider exceeded its admitted token allowance".into(),
+            ));
+        }
+        Ok(response)
     }
 
     fn measure(
@@ -278,9 +340,9 @@ impl<'a> InferenceRun<'a> {
         response: &Value,
         cost: CostEstimate,
         request_hash: String,
-    ) -> Result<ExecutionReceipt, WorkerError> {
+    ) -> ExecutionReceipt {
         let operation = Operation::new(self.operation, OperationKind::NeuralSynthesis);
-        let receipt = ExecutionReceipt::finalize_with_model(
+        ExecutionReceipt::finalize_with_model(
             &operation,
             ExecutorKind::CheapModel,
             Some(call.model_id.clone()),
@@ -292,8 +354,72 @@ impl<'a> InferenceRun<'a> {
             }),
         )
         .with_unobserved_cpu()
-        .with_evidence(vec![EvidenceClass::StructuralValidation]);
-        self.budget.reconcile(&call.reservation, &receipt)?;
-        Ok(receipt)
+        .with_evidence(vec![EvidenceClass::StructuralValidation])
+    }
+}
+
+fn time_left(deadline: Instant) -> Result<Duration, WorkerError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or(WorkerError::Transport(super::TransportError::Timeout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::BudgetLimits;
+
+    struct OverCap;
+
+    impl WorkerInference for OverCap {
+        fn estimate(&self, _: &WorkerModel, _: &CompletionRequest) -> Result<CostEstimate, String> {
+            Ok(CostEstimate {
+                prompt_tokens: 100.0,
+                completion_tokens: 128.0,
+                ..CostEstimate::default()
+            })
+        }
+
+        fn complete(
+            &self,
+            _: &WorkerModel,
+            _: &CompletionRequest,
+            _: Duration,
+        ) -> Result<Value, String> {
+            Ok(json!({"usage": {"prompt_tokens": 20, "completion_tokens": 80}}))
+        }
+    }
+
+    #[test]
+    fn meters_over_cap_provider_work_before_rejecting_the_reply() {
+        let budget = BudgetLedger::new(BudgetLimits::default());
+        let models = [WorkerModel {
+            alias: "admitted".into(),
+            model_id: "example/admitted".into(),
+        }];
+        let mut run = InferenceRun::new(&budget, &OverCap, &models, "attempt", "filter", None);
+        let request = json!({
+            "model": "admitted",
+            "messages": [{"role": "user", "content": "check"}],
+            "max_tokens": 64,
+        });
+        let result = run.complete(
+            "call",
+            Purpose::SemanticWork,
+            request,
+            Duration::from_secs(1),
+        );
+        assert!(matches!(result, Err(WorkerError::InvalidCall(_))));
+        assert_eq!(budget.totals().observed_completion_tokens, 80.0);
+        assert_eq!(
+            run.calls[0]
+                .receipt
+                .as_ref()
+                .unwrap()
+                .cost
+                .completion_tokens,
+            80.0
+        );
     }
 }

@@ -2,7 +2,7 @@
 //! directory and supplies the authenticated scope and live runtime services.
 
 use std::fmt;
-use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::{Builder, NamedTempFile};
 
 use crate::executors::{ExecutionRun, ExecutorRegistry};
+use crate::storage::{create_private_directory, sync_directory};
 use crate::OperationPlanner;
 
 use super::{
@@ -85,7 +86,7 @@ struct Record {
 
 impl FileCheckpointStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, CheckpointError> {
-        create_private_root(root.as_ref())?;
+        create_private_directory(root.as_ref())?;
         Ok(Self {
             root: root.as_ref().canonicalize()?,
         })
@@ -298,25 +299,4 @@ fn not_found(error: io::Error) -> CheckpointError {
         io::ErrorKind::NotFound => CheckpointError::NotFound,
         _ => error.into(),
     }
-}
-
-fn create_private_root(path: &Path) -> io::Result<()> {
-    let mut directory = DirBuilder::new();
-    directory.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directory.mode(0o700);
-    }
-    directory.create(path)
-}
-
-#[cfg(unix)]
-fn sync_directory(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_directory(_: &Path) -> io::Result<()> {
-    Ok(())
 }

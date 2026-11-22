@@ -251,6 +251,92 @@ fn qualifies_the_manifest_and_prices_host_mapped_tokens() {
 }
 
 #[test]
+fn rejects_an_oversized_encoded_run_before_launch_or_attempt_claim() {
+    use compute_offload::contracts::RowId;
+    use compute_offload::workers::{
+        execute_semantic_filter_durable, FileWorkerAttemptStore, TransportError,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let launched = directory.path().join("launched");
+    let command = WorkerCommand::new("/bin/sh")
+        .arg("-c")
+        .arg("printf 'launched' > \"$1\"")
+        .arg("worker")
+        .arg(launched.as_os_str());
+    let worker = profile("fixture", "local", command, &["accurate"]);
+    let (plan, mut request) = fixture("fixture", "local");
+    let row = request.rows[0].clone();
+    request.rows = (0..17)
+        .map(|index| {
+            let mut row = row.clone();
+            row.id = RowId::new(format!("row-{index}")).unwrap();
+            // Each row fits its text limit. JSON escaping takes the frame over 1 MiB.
+            row.text = "\"".repeat(32_768);
+            row
+        })
+        .collect();
+    let budget = BudgetLedger::new(BudgetLimits::default());
+    let provider = FixtureInference::new(false);
+
+    let run = execute_semantic_filter(&plan, &request, &worker, &budget, &provider);
+    assert!(matches!(
+        run,
+        Err(WorkerError::Transport(TransportError::FrameTooLarge))
+    ));
+
+    let store = FileWorkerAttemptStore::open(directory.path().join("attempts")).unwrap();
+    let run = execute_semantic_filter_durable(
+        &store, "fixture", &plan, &request, &worker, &budget, &provider,
+    );
+    assert!(matches!(
+        run,
+        Err(WorkerError::Transport(TransportError::FrameTooLarge))
+    ));
+    assert!(store.status("fixture", &plan, &request).unwrap().is_none());
+    assert!(!launched.exists());
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn distinguishes_missing_worker_from_early_eof_and_failed_startup() {
+    use compute_offload::workers::TransportError;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (plan, request) = fixture("fixture", "local");
+    let budget = BudgetLedger::new(BudgetLimits::default());
+    let provider = FixtureInference::new(false);
+    let execute = |command| {
+        let worker = profile("fixture", "local", command, &["accurate"]);
+        execute_semantic_filter(&plan, &request, &worker, &budget, &provider).unwrap()
+    };
+
+    let missing = execute(WorkerCommand::new(directory.path().join("not-installed")));
+    assert!(matches!(
+        missing.error,
+        Some(WorkerError::Unavailable(TransportError::Spawn(_)))
+    ));
+    assert!(matches!(
+        missing.result.outcome,
+        ResultOutcome::Blocked { .. }
+    ));
+
+    for (status, expected) in [
+        (0, TransportError::UnexpectedEof),
+        (7, TransportError::Exit(Some(7))),
+    ] {
+        let run = execute(
+            WorkerCommand::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("exit {status}")),
+        );
+        assert_eq!(run.error, Some(WorkerError::Transport(expected)));
+        assert!(matches!(run.result.outcome, ResultOutcome::Failed { .. }));
+    }
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn enforces_snapshot_model_and_price_grants_before_spending() {
     let (plan, mut request) = fixture("fixture", "local");
     let profile = profile(
@@ -399,7 +485,325 @@ fn run_installed(
         max_calls: Some(32),
         ..Default::default()
     });
-    let run = execute_semantic_filter(&plan, &request, &profile, &budget, &provider).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let store = compute_offload::workers::FileWorkerAttemptStore::open(directory.path()).unwrap();
+    let run = compute_offload::workers::execute_semantic_filter_durable(
+        &store,
+        "installed-worker",
+        &plan,
+        &request,
+        &profile,
+        &budget,
+        &provider,
+    )
+    .unwrap();
     assert_success(&plan, &run);
+    let saved = store
+        .status("installed-worker", &plan, &request)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved,
+        compute_offload::workers::WorkerAttemptStatus::Completed(Box::new(run.clone())),
+    );
     run
+}
+
+mod durable_attempts {
+    use super::*;
+    use compute_offload::workers::{
+        execute_semantic_filter_durable, FileWorkerAttemptStore, WorkerAttemptStatus,
+    };
+    use std::{fs, process::Command};
+    use wait_timeout::ChildExt;
+
+    const SCOPE: &str = "fixture";
+    const CHILD_ROOT: &str = "OFFLOAD_WORKER_RECOVERY_TEST_ROOT";
+    const INTERRUPTED_EXIT: i32 = 61;
+
+    #[test]
+    fn reopens_committed_result_without_a_second_provider_call() {
+        let directory = tempfile::tempdir().unwrap();
+        let (plan, request) = fixture("fixture", "local");
+        let worker = profile(
+            "fixture",
+            "local",
+            protocol_fixture(RESULT, "accurate"),
+            &["accurate"],
+        );
+        let provider = FixtureInference::new(false);
+        let budget = BudgetLedger::new(BudgetLimits::default());
+        let committed = {
+            let store = FileWorkerAttemptStore::open(directory.path()).unwrap();
+            execute_semantic_filter_durable(
+                &store, SCOPE, &plan, &request, &worker, &budget, &provider,
+            )
+            .unwrap()
+        };
+        assert_success(&plan, &committed);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+
+        let reopened = FileWorkerAttemptStore::open(directory.path()).unwrap();
+        let WorkerAttemptStatus::Completed(saved) =
+            reopened.status(SCOPE, &plan, &request).unwrap().unwrap()
+        else {
+            panic!("the committed result must survive reopening the store");
+        };
+        assert_eq!(saved.result, committed.result);
+        assert_eq!(saved.calls, committed.calls);
+        assert_eq!(reopened.status("unrelated", &plan, &request).unwrap(), None);
+
+        let replacement_provider = FixtureInference::new(true);
+        let replacement_budget = BudgetLedger::new(BudgetLimits::default());
+        let replayed = execute_semantic_filter_durable(
+            &reopened,
+            SCOPE,
+            &plan,
+            &request,
+            &worker,
+            &replacement_budget,
+            &replacement_provider,
+        )
+        .unwrap();
+        assert_eq!(replayed, committed);
+        assert_eq!(replacement_provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn refuses_a_duplicate_while_the_provider_call_is_active() {
+        use std::sync::mpsc::{channel, Receiver, Sender};
+
+        struct PausedProvider {
+            started: Sender<()>,
+            proceed: Receiver<()>,
+            fixture: FixtureInference,
+        }
+
+        impl WorkerInference for PausedProvider {
+            fn estimate(
+                &self,
+                model: &WorkerModel,
+                request: &CompletionRequest,
+            ) -> Result<CostEstimate, String> {
+                self.fixture.estimate(model, request)
+            }
+
+            fn complete(
+                &self,
+                model: &WorkerModel,
+                request: &CompletionRequest,
+                remaining: Duration,
+            ) -> Result<Value, String> {
+                self.started.send(()).unwrap();
+                self.proceed.recv_timeout(Duration::from_secs(15)).unwrap();
+                self.fixture.complete(model, request, remaining)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = FileWorkerAttemptStore::open(directory.path()).unwrap();
+        let reopened = FileWorkerAttemptStore::open(directory.path()).unwrap();
+        let (plan, request) = fixture("fixture", "local");
+        let worker = profile(
+            "fixture",
+            "local",
+            protocol_fixture(RESULT, "accurate"),
+            &["accurate"],
+        );
+        let budget = BudgetLedger::new(BudgetLimits::default());
+        let replacement = FixtureInference::new(false);
+        let (started, active) = channel();
+        let (resume, proceed) = channel();
+        std::thread::scope(|scope| {
+            let provider = PausedProvider {
+                started,
+                proceed,
+                fixture: FixtureInference::new(false),
+            };
+            let first = scope.spawn({
+                let (store, plan, request, worker, budget) =
+                    (&store, &plan, &request, &worker, &budget);
+                move || {
+                    execute_semantic_filter_durable(
+                        store, SCOPE, plan, request, worker, budget, &provider,
+                    )
+                }
+            });
+            active.recv_timeout(Duration::from_secs(15)).unwrap();
+            let status = reopened.status(SCOPE, &plan, &request);
+            let duplicate = execute_semantic_filter_durable(
+                &reopened,
+                SCOPE,
+                &plan,
+                &request,
+                &worker,
+                &budget,
+                &replacement,
+            );
+            resume.send(()).unwrap();
+            assert!(matches!(status, Err(WorkerError::AttemptBusy)));
+            assert!(matches!(duplicate, Err(WorkerError::AttemptBusy)));
+            assert_eq!(replacement.calls.load(Ordering::SeqCst), 0);
+            assert_success(&plan, &first.join().unwrap().unwrap());
+        });
+    }
+
+    #[test]
+    fn reusing_an_attempt_with_changed_materialization_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FileWorkerAttemptStore::open(directory.path()).unwrap();
+        let (plan, mut request) = fixture("fixture", "local");
+        let worker = profile(
+            "fixture",
+            "local",
+            protocol_fixture(RESULT, "accurate"),
+            &["accurate"],
+        );
+        let provider = FixtureInference::new(false);
+        let budget = BudgetLedger::new(BudgetLimits::default());
+        let original = execute_semantic_filter_durable(
+            &store, SCOPE, &plan, &request, &worker, &budget, &provider,
+        )
+        .unwrap();
+        assert_success(&plan, &original);
+
+        request.rows[0].text = "different but valid input".into();
+        assert!(matches!(
+            execute_semantic_filter_durable(
+                &store, SCOPE, &plan, &request, &worker, &budget, &provider,
+            ),
+            Err(WorkerError::AttemptConflict)
+        ));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn recovers_completed_and_uncertain_calls_after_coordinator_exit() {
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            exit_during_second_provider_call(Path::new(&root));
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "durable_attempts::recovers_completed_and_uncertain_calls_after_coordinator_exit",
+            ])
+            .env(CHILD_ROOT, root)
+            .spawn()
+            .unwrap();
+        let status = child.wait_timeout(Duration::from_secs(20)).unwrap();
+        if status.is_none() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(
+            status.and_then(|status| status.code()),
+            Some(INTERRUPTED_EXIT)
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("provider-dispatch")).unwrap(),
+            "sent"
+        );
+
+        let (plan, request) = fixture("fixture", "local");
+        let store = FileWorkerAttemptStore::open(root.join("attempts")).unwrap();
+        let WorkerAttemptStatus::Interrupted { calls, .. } =
+            store.status(SCOPE, &plan, &request).unwrap().unwrap()
+        else {
+            panic!("a vanished coordinator must leave an interrupted attempt");
+        };
+        assert_eq!(calls.len(), 2);
+        let completed = calls.iter().find(|call| call.receipt.is_some()).unwrap();
+        let receipt = completed.receipt.as_ref().unwrap();
+        assert!(receipt.verify_hash());
+        assert_eq!(receipt.cost.prompt_tokens, 20.0);
+        let uncertain = calls.iter().find(|call| call.receipt.is_none()).unwrap();
+        assert_eq!(uncertain.reservation.kind, SpendKind::SemanticWork);
+        assert_eq!(uncertain.reservation.estimated.prompt_tokens, 3_000.0);
+        assert_ne!(
+            uncertain.reservation.invocation_id,
+            completed.reservation.invocation_id
+        );
+
+        let provider = FixtureInference::new(false);
+        let budget = BudgetLedger::new(BudgetLimits::default());
+        assert!(matches!(
+            execute_semantic_filter_durable(
+                &store,
+                SCOPE,
+                &plan,
+                &request,
+                &two_call_worker(),
+                &budget,
+                &provider,
+            ),
+            Err(WorkerError::AttemptInterrupted)
+        ));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn exit_during_second_provider_call(root: &Path) -> ! {
+        let (plan, request) = fixture("fixture", "local");
+        let store = FileWorkerAttemptStore::open(root.join("attempts")).unwrap();
+        let result = execute_semantic_filter_durable(
+            &store,
+            SCOPE,
+            &plan,
+            &request,
+            &two_call_worker(),
+            &BudgetLedger::new(BudgetLimits::default()),
+            &ExitDuringInference {
+                fixture: FixtureInference::new(false),
+                marker: root.join("provider-dispatch"),
+            },
+        );
+        panic!("expected the provider to exit the process: {result:?}");
+    }
+
+    struct ExitDuringInference {
+        fixture: FixtureInference,
+        marker: PathBuf,
+    }
+
+    impl WorkerInference for ExitDuringInference {
+        fn estimate(
+            &self,
+            model: &WorkerModel,
+            request: &CompletionRequest,
+        ) -> Result<CostEstimate, String> {
+            self.fixture.estimate(model, request)
+        }
+
+        fn complete(
+            &self,
+            model: &WorkerModel,
+            request: &CompletionRequest,
+            remaining: Duration,
+        ) -> Result<Value, String> {
+            if self.fixture.calls.load(Ordering::SeqCst) == 1 {
+                fs::write(&self.marker, "sent").unwrap();
+                std::process::exit(INTERRUPTED_EXIT);
+            }
+            self.fixture.complete(model, request, remaining)
+        }
+    }
+
+    fn two_call_worker() -> WorkerProfile {
+        let script = r#"
+            printf '%s\n' '{"type":"hello","protocol":1,"backend":"fixture","backend_version":"local","adapter_version":"1","library_version":"1.0","min_models":1,"max_models":1,"operators":["semantic_filter"]}'
+            IFS= read -r command || exit 1
+            for id in call-1 call-2; do
+                printf '{"type":"infer","id":"%s","purpose":"semantic_work","request":{"model":"accurate","messages":[{"role":"user","content":"alpha-keep"}],"max_tokens":64}}\n' "$id"
+                IFS= read -r reply || exit 1
+            done
+        "#;
+        profile(
+            "fixture",
+            "local",
+            WorkerCommand::new("/bin/sh").arg("-c").arg(script),
+            &["accurate"],
+        )
+    }
 }
