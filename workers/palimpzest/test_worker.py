@@ -18,8 +18,8 @@ ROWS = [
 ]
 
 
-def receive(stream):
-    if not select.select([stream], [], [], 30)[0]:
+def receive(stream, timeout=30):
+    if not select.select([stream], [], [], timeout)[0]:
         raise TimeoutError("Palimpzest worker produced no protocol frame")
     return json.loads(stream.readline())
 
@@ -86,7 +86,9 @@ class PalimpzestWorkerTest(unittest.TestCase):
                     },
                 )
                 while True:
-                    frame = receive(process.stdout)
+                    # The engine imports its locked dependencies before
+                    # the first callback. Keep subsequent frame waits short.
+                    frame = receive(process.stdout, timeout=30 if calls else 90)
                     if frame["type"] != "infer":
                         self.assertEqual(frame["invocation"], "fixture")
                         self.assertEqual(process.wait(timeout=10), 0)

@@ -135,10 +135,9 @@ public adapter and parity evidence for the standalone runtime.
 
 ## PR #2 continuation on Linux
 
-- Rust 1.96.1 on an x86_64 Sprite passed 242 tests with the Aries profile.
-  The focused worker, MCP and architecture-ledger suites passed under the
-  exact-only profile. The worker and external SMT integration tests use
-  separately installed executables.
+- Rust 1.96.1 on an x86_64 Sprite passed 242 Aries-profile, 234 default-profile
+  and 218 exact-only tests. The seven benchmark tests, Clippy, formatting and
+  the focused mutation check of changed-attempt binding also passed.
 - Native MCP synthesis now decodes schema-constrained values from correlated
   sampling replies. Fresh-process tests cover durable and portable retries,
   malformed JSON, boolean false and object results. Durable fallback
@@ -147,14 +146,22 @@ public adapter and parity evidence for the standalone runtime.
   model-building limit. A real pinned solver fixture exercises an incumbent
   with slack in the callback objective. The planner preserves observed
   timing and retains the native route's declared quality.
-- The locked Linux LOTUS environment passed its three Python process tests
-  with controlled inference. The locked Linux Palimpzest process sent its
-  manifest but timed out during dependency imports before its first
-  inference callback. Full Linux worker qualification and live-provider
-  evaluation remain open.
+- Both locked Linux workers passed the real engine tests through the durable
+  Rust filter API with controlled inference. The CUDA-enabled Palimpzest
+  environment produced cold-import timeouts in its 30-second process fixtures.
+  For x86_64 Linux the lock now uses the CPU PyTorch build. The installed
+  environment fell from 6.3 GiB to 2.0 GiB on the same Sprite. The CPU profile
+  passed the Abacus Rust integration test and both Python process tests with
+  an initial callback deadline matching the Rust fixture. LOTUS passed all
+  three Python process tests. Live-provider evaluation remains open.
 - The prior GitHub stable matrix ran out of disk while compiling the
   benchmark workspace. The test job now disables debug information for test
   artifacts and retains the existing profile and benchmark checks.
+- The follow-up CI exposed an intermittent failure before the SMT version
+  probe deadline. Test fixtures now write executable scripts from a child
+  process to avoid inheriting their writable descriptors during parallel
+  test forks on Linux. The version-probe test checks the timeout reason and
+  prints unexpected errors. [Rust report on executable-file races](https://github.com/rust-lang/rust/issues/114554)
 
 ## Remaining acceptance boundaries
 
