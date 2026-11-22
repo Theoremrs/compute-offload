@@ -1544,13 +1544,15 @@
         "tests/co_context.rs::an_unattested_bound_counts_but_never_verifies",
         "tests/co_context.rs::an_unrepresentable_total_never_reads_as_fitting",
         "tests/co_context.rs::strict_refusal_stops_before_the_host_call_and_the_budget_hold",
-        "tests/co_context.rs::a_restart_reinjects_the_counter_and_admits_the_same_bytes"
+        "tests/co_context.rs::a_restart_reinjects_the_counter_and_admits_the_same_bytes",
+        "tests/mcp_stdio.rs::prompt_admission::native_sampling_sends_exactly_the_admitted_message",
+        "tests/mcp_stdio.rs::prompt_admission::a_pre_mrtr_reply_is_admitted_on_the_projection_but_sent_the_v0_string"
       ],
       "evidence": [{
         "class": "local_runtime_tests",
         "path": "docs/plans/w5-measured-planning/RECORD.md#strict-context-fit"
       }],
-      "remaining": "Rust hosts can enforce strict opt-in prompt admission on new synthesis dispatches, including after restart, and MCP routing reports the counted text. Strict MCP execute_plan and native sampling admission remain open.",
+      "remaining": "Opt-in strict synthesis admission covers Rust and MCP, including the native schema instruction and output allowance. The provider must honor the requested output maximum and the host must attest provider-specific framing. Other inference families and live-provider qualification remain open.",
       "next_gate": "W5 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T14"

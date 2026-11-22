@@ -1510,6 +1510,18 @@ pub(crate) fn dispatch_registered(
     }
 }
 
+/// The one rendering of an output schema instruction, and the only place its
+/// wording exists. A dispatcher that appends it hands the host more bytes than
+/// the bare prompt carries, so it is either counted in the prompt (see
+/// [`crate::context::PromptPolicy::with_schema_projection`]) or it is invisible
+/// to admission. Both the counted projection and the native sampling message go
+/// through here, so they cannot drift apart.
+pub(crate) fn schema_message(prompt: &str, schema: &Value) -> String {
+    format!(
+        "{prompt}\n\nReturn one JSON value matching this schema in a single text block without Markdown fences.\n{schema}"
+    )
+}
+
 /// The prompt bytes a synthesis step hands the host. Both runtime paths take
 /// the prompt from here, so strict admission counts exactly what is dispatched:
 /// a packet render is a string, and any other resolved input is the same
@@ -1518,6 +1530,18 @@ pub(crate) fn synthesis_prompt(op: &Operation) -> String {
     match &op.input_key {
         Value::String(text) => text.clone(),
         value => value.to_string(),
+    }
+}
+
+/// The prompt a synthesis step hands the host once the transport has appended
+/// its output schema instruction — the text a projecting policy counts. An
+/// operation without a schema projects to the same bytes [`synthesis_prompt`]
+/// returns, so projection never invents a charge.
+pub(crate) fn projected_synthesis_prompt(op: &Operation) -> String {
+    let prompt = synthesis_prompt(op);
+    match crate::resumable::synthesis_schema(op) {
+        Some(schema) => schema_message(&prompt, schema),
+        None => prompt,
     }
 }
 
@@ -1539,7 +1563,12 @@ pub(crate) fn admit_synthesis_prompt(
     {
         return None;
     }
-    match policy.admit(counters, &synthesis_prompt(op)) {
+    let prompt = if policy.projects_schema() {
+        projected_synthesis_prompt(op)
+    } else {
+        synthesis_prompt(op)
+    };
+    match policy.admit(counters, &prompt) {
         crate::context::Admission::Unchecked | crate::context::Admission::Fitted { .. } => None,
         crate::context::Admission::Refused(reason) => Some(reason),
     }

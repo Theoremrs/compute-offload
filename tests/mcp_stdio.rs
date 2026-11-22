@@ -889,3 +889,924 @@ fn stdio_call(checkpoint_root: Option<&std::path::Path>, params: Value) -> Value
     assert!(response["result"].is_object(), "{response}");
     response["result"].clone()
 }
+
+/// CO-CTX-02 over MCP: `execute_plan` admits a synthesis prompt against a
+/// host-declared strict limit before it holds budget or hands the prompt to a
+/// client. No target tokenizer can cross JSON, so the limit rides the same
+/// attested one-token-per-original-byte bound, envelope keys and attestation
+/// string `route_operation` already uses, and it is counted by the shared
+/// `PromptPolicy` in `src/context.rs` — the server adds no calculator of its own.
+mod prompt_admission {
+    use std::num::NonZeroU32;
+
+    use compute_offload::context::{
+        byte_bound, Admission, PackBasis, PromptEnvelope, PromptPolicy, StrictBasis, TokenCounters,
+    };
+    use compute_offload::resumable::SynthesisRequest;
+    use serde_json::json;
+
+    use super::{
+        checkpoint_call, checkpoint_rpc, live_call, stdio_call, wait_bounded, BufReader, Command,
+        Stdio, Value,
+    };
+
+    /// The policy the wire declares: the byte bound, attested, with the host
+    /// framing charged inside the limit and this server's schema instruction
+    /// counted as part of the prompt.
+    fn policy(limit: u64, envelope: PromptEnvelope) -> PromptPolicy {
+        PromptPolicy::strict(limit, StrictBasis::bound(NonZeroU32::MIN, true))
+            .with_envelope(envelope)
+            .with_schema_projection()
+    }
+
+    /// The instruction the transport appends to a schema-constrained prompt.
+    /// Spelled out here, rather than borrowed, so this file pins the wire wording
+    /// from outside the library: if the formatter drifts, the arithmetic below
+    /// stops matching what the host is handed.
+    const V0_INSTRUCTION: &str = "\n\nReturn one JSON value matching this schema in a single text block without Markdown fences.\n";
+
+    fn projected(prompt: &str, schema: &Value) -> String {
+        format!("{prompt}{V0_INSTRUCTION}{schema}")
+    }
+
+    /// The whole message a native client is billed for: the projected prompt plus
+    /// the host's own declared framing, which stays in the envelope.
+    fn billed(prompt: &str, schema: &Value, envelope: &PromptEnvelope) -> u64 {
+        let framing = envelope.overhead().expect("no overflow") + envelope.reserved_output_tokens;
+        byte_bound(&projected(prompt, schema)) + framing
+    }
+
+    fn framing() -> PromptEnvelope {
+        PromptEnvelope {
+            stable_prefix_tokens: 120,
+            tool_overhead_tokens: 100,
+            reserved_output_tokens: 200,
+        }
+    }
+
+    /// The token options every strict call carries, matching `framing()`.
+    fn strict_options(limit: u64) -> Value {
+        json!({
+            "token_limit": limit,
+            "stable_prefix_tokens": 120,
+            "tool_overhead_tokens": 100,
+            "reserved_output_tokens": 200,
+            "tokenizer_attestation": "one_token_per_original_byte_with_framing_included"
+        })
+    }
+
+    fn attested_execution(limit: u64, operations: Value) -> Value {
+        let mut arguments = json!({
+            "session_id": "strict-session",
+            "operations": operations
+        });
+        for (key, value) in strict_options(limit).as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        stdio_call(
+            None,
+            json!({"name": "execute_plan", "arguments": arguments}),
+        )
+    }
+
+    /// The same opt-in declaration, on a native 2026-07-28 client, so the answer
+    /// to an admitted frontier is an `input_required` result rather than a
+    /// pending fallback.
+    fn attested_native(limit: u64, operations: Value) -> Value {
+        let mut arguments = json!({
+            "session_id": "native-strict",
+            "budget": {"max_calls": 4},
+            "operations": operations
+        });
+        for (key, value) in strict_options(limit).as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        stdio_call(
+            None,
+            json!({"name": "execute_plan", "_meta": {"protocolVersion": "2026-07-28"},
+                   "arguments": arguments}),
+        )
+    }
+
+    fn synthesis_chain() -> Value {
+        json!([
+            {"operation_id": "reach", "kind": "datalog_derivation",
+             "input_key": {"edges": [["a", "b"], ["b", "c"]]}},
+            {"operation_id": "note", "kind": "neural_synthesis", "dependencies": ["reach"],
+             "input_key": {"instruction": "Name the reachable pair.",
+                           "closure": {"$from": "reach", "path": "/closure"}}}
+        ])
+    }
+
+    /// Below the bound: the frontier pends, the prompt the client is handed is
+    /// the prompt the shared calculator admitted, and the policy travels with
+    /// the resume state as data. Absent options leave the legacy default.
+    #[test]
+    fn execute_plan_admits_a_prompt_that_fits_the_attested_bound() {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_offload-mcp"))
+            .env_remove("OFFLOAD_CHECKPOINT_DIR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn offload-mcp");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+        let _init = live_call(
+            &mut stdin,
+            &mut stdout,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2024-11-05"}}),
+        );
+        let mut arguments = json!({
+            "session_id": "strict-session",
+            "operations": synthesis_chain()
+        });
+        for (key, value) in strict_options(4_000).as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        let pending = live_call(
+            &mut stdin,
+            &mut stdout,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "execute_plan", "arguments": arguments}}),
+        );
+        let structured = &pending["result"]["structuredContent"];
+        assert_eq!(pending["result"]["isError"], false, "{pending}");
+        assert_eq!(structured["status"], "pending_synthesis");
+        let prompt = structured["requests"][0]["prompt"]
+            .as_str()
+            .expect("the synthesis prompt");
+        assert!(prompt.contains("[exact_computation]"), "{prompt}");
+
+        // The client was handed exactly the bytes the shared calculator fitted:
+        // the bound over the prompt plus the declared envelope, inside the limit.
+        assert_eq!(
+            policy(4_000, framing()).admit(&TokenCounters::new(), prompt),
+            Admission::Fitted {
+                tokens: byte_bound(prompt),
+                limit: 4_000,
+                basis: PackBasis::Conservative {
+                    bytes_per_token: NonZeroU32::MIN
+                },
+            },
+            "the admitted prompt is the dispatched prompt"
+        );
+
+        // The policy is data on the resume state, so a restart carries the same
+        // limit, basis and envelope without any host closure crossing JSON.
+        let state: Value =
+            serde_json::from_str(structured["request_state"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            state["state"]["config"]["prompt_policy"],
+            json!({
+                "policy": "strict",
+                "limit": 4_000,
+                "basis": {"basis": "bound", "bytes_per_token": 1, "attested": true},
+                "envelope": {
+                    "stable_prefix_tokens": 120,
+                    "tool_overhead_tokens": 100,
+                    "reserved_output_tokens": 200
+                },
+                "schema_projection": true
+            }),
+            "{}",
+            state["state"]["config"]
+        );
+
+        let resumed = live_call(
+            &mut stdin,
+            &mut stdout,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "resume_plan", "arguments": {
+                "session_id": "strict-session",
+                "request_state": structured["request_state"],
+                "results": [{"operation_id": "note", "output": {"text": "a,c"}}]
+            }}}),
+        );
+        assert_eq!(resumed["result"]["isError"], false, "{resumed}");
+        assert_eq!(
+            resumed["result"]["structuredContent"]["receipts"][1]["operation_id"],
+            "note"
+        );
+
+        // No options is still the legacy default: the config carries no policy
+        // key at all, so an old checkpoint and an old call decode unchanged.
+        let plain = live_call(
+            &mut stdin,
+            &mut stdout,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "execute_plan", "arguments": {
+                "operations": [{"operation_id": "write", "kind": "neural_synthesis",
+                                "input_key": "summarize"}]
+            }}}),
+        );
+        let plain_state: Value = serde_json::from_str(
+            plain["result"]["structuredContent"]["request_state"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            plain_state["state"]["config"]["prompt_policy"].is_null(),
+            "{}",
+            plain_state["state"]["config"]
+        );
+
+        drop(stdin);
+        assert!(wait_bounded(&mut child).success());
+    }
+
+    /// Above the bound: a typed refusal names what the host must change, it
+    /// happens before any dispatch, and the sibling hold this frontier already
+    /// took is released rather than recorded as exposure.
+    #[test]
+    fn execute_plan_refuses_a_prompt_above_the_bound_before_dispatch_or_hold() {
+        // The declared envelope is charged inside the limit, so the limit has to
+        // cover the small request's framing too before it can admit it.
+        let framing = framing();
+        let envelope = framing.overhead().expect("no overflow") + framing.reserved_output_tokens;
+        let short_prompt = json!({"prompt": "one"}).to_string();
+        let long_prompt = json!({"prompt": "x".repeat(400)}).to_string();
+        let limit = byte_bound(&short_prompt) + envelope;
+        let mut arguments = json!({
+            "operations": [
+                {"operation_id": "short", "kind": "neural_synthesis",
+                 "input_key": {"prompt": "one"}},
+                {"operation_id": "long", "kind": "neural_synthesis",
+                 "input_key": {"prompt": "x".repeat(400)}}
+            ],
+            "budget": {"max_calls": 4}
+        });
+        for (key, value) in strict_options(limit).as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        let result = stdio_call(
+            None,
+            json!({"name": "execute_plan", "arguments": arguments}),
+        );
+        assert_eq!(result["isError"], true, "{result}");
+        let failure = &result["structuredContent"];
+        assert_eq!(failure["error"]["error"], "prompt_refused");
+        assert_eq!(failure["error"]["detail"]["operation_id"], "long");
+        assert_eq!(
+            failure["error"]["detail"]["refusal"],
+            json!({
+                "reason": "needs_more_budget",
+                "limit": limit,
+                "shortfall": byte_bound(&long_prompt) - byte_bound(&short_prompt)
+            })
+        );
+
+        let run = &failure["run"];
+        let receipts = run["receipts"].as_array().unwrap();
+        assert_eq!(
+            receipts.len(),
+            1,
+            "only the refusal is recorded: {receipts:?}"
+        );
+        assert_eq!(receipts[0]["operation_id"], "long");
+        assert_eq!(receipts[0]["evidence"], json!(["unresolved"]));
+        assert_eq!(receipts[0]["cost"]["prompt_tokens"], 0.0);
+        assert_eq!(receipts[0]["cost"]["completion_tokens"], 0.0);
+        assert!(
+            run["resolved_inputs"].as_object().unwrap().is_empty(),
+            "no prompt reached a client: {}",
+            run["resolved_inputs"]
+        );
+        assert_eq!(
+            run["budget"]["reservations"].as_array().unwrap().len(),
+            0,
+            "the released sibling hold left the books, so a pre-dispatch refusal is not exposure"
+        );
+        assert_eq!(run["budget"]["limits"]["max_calls"], 4);
+    }
+
+    /// Unusable token options are typed tool errors raised before the
+    /// operations execute — including on a resume call, where the policy belongs
+    /// to the checkpoint and cannot be replaced from the arguments.
+    #[test]
+    fn execute_plan_rejects_invalid_token_options_before_any_operation_runs() {
+        let invalid = [
+            ("token_limit", json!(null)),
+            ("token_limit", json!(-1)),
+            ("token_limit", json!("4000")),
+            ("token_limit", json!(1.5)),
+            ("token_limit", json!([4000])),
+            ("stable_prefix_tokens", json!(null)),
+            ("stable_prefix_tokens", json!(-5)),
+            ("tool_overhead_tokens", json!(1.5)),
+            ("reserved_output_tokens", json!("many")),
+            ("tokenizer_attestation", json!(null)),
+            ("tokenizer_attestation", json!("all_providers_fit")),
+            ("tokenizer_attestation", json!(true)),
+        ];
+        for (field, value) in invalid {
+            // A valid declaration, then one option broken: the rest must not
+            // rescue it, and no operation may run on a half-trusted request.
+            let mut arguments = json!({
+                "operations": [{"operation_id": "reach", "kind": "datalog_derivation",
+                                "input_key": {"edges": [["a", "b"], ["b", "c"]]}}]
+            });
+            for (key, option) in strict_options(4_000).as_object().unwrap() {
+                arguments[key] = option.clone();
+            }
+            arguments[field] = value.clone();
+            let result = stdio_call(
+                None,
+                json!({"name": "execute_plan", "arguments": arguments}),
+            );
+            assert_eq!(result["isError"], true, "{field}={value}");
+            assert!(
+                result["structuredContent"].is_null(),
+                "{field}={value} must fail as a tool error, not a run: {result}"
+            );
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(field), "{text} names {field}");
+        }
+
+        // An attestation with no limit attests a bound nobody asked to check.
+        let orphan = stdio_call(
+            None,
+            json!({"name": "execute_plan", "arguments": {
+                "operations": [],
+                "tokenizer_attestation": "one_token_per_original_byte_with_framing_included"
+            }}),
+        );
+        assert_eq!(orphan["isError"], true);
+        assert!(orphan["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("token_limit"));
+
+        // A limit without attestation asks for a strict limit the transport
+        // cannot verify: refused rather than dispatched unchecked.
+        let unattested = stdio_call(
+            None,
+            json!({"name": "execute_plan", "arguments": {
+                "operations": synthesis_chain(),
+                "token_limit": 4000
+            }}),
+        );
+        assert_eq!(unattested["isError"], true, "{unattested}");
+        assert!(unattested["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("tokenizer_attestation"));
+
+        // On resume the options are not ignored: the policy is the checkpoint's,
+        // so a caller cannot widen, narrow or replace it from the arguments. The
+        // refusal names the option and comes before the store is consulted, so
+        // even an unknown handle reports the option, not the handle.
+        let resume = stdio_call(
+            None,
+            json!({"name": "resume_plan", "arguments": {
+                "session_id": "strict-session",
+                "request_state": "offload-checkpoint:1:not-a-real-run:0",
+                "results": [],
+                "token_limit": 8000,
+                "tokenizer_attestation": "one_token_per_original_byte_with_framing_included"
+            }}),
+        );
+        assert_eq!(resume["isError"], true, "{resume}");
+        let text = resume["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("token_limit"), "{text}");
+        assert!(text.contains("checkpoint"), "{text} says why");
+    }
+
+    /// Native MCP sampling hands the client exactly the bytes admission counted,
+    /// including this server's schema instruction, so a host never has to price a
+    /// string only the transport can measure. The host's own framing stays in the
+    /// envelope it declared, and is charged once.
+    #[test]
+    fn native_sampling_sends_exactly_the_admitted_message() {
+        let plain_text = "Does a reach c?";
+        let schema_text = "Is the graph connected?";
+        let schema = json!({"type": "boolean"});
+        let envelope = framing();
+        let host_framing =
+            envelope.overhead().expect("no overflow") + envelope.reserved_output_tokens;
+        // The limit is set from what the host will actually be billed for.
+        let limit = billed(schema_text, &schema, &envelope);
+        let operations = json!([
+            {"operation_id": "plain", "kind": "neural_synthesis", "input_key": plain_text},
+            {"operation_id": "boolean", "kind": "neural_synthesis",
+             "input_key": schema_text,
+             "interpretation": {"synthesis_output_schema": schema}}
+        ]);
+        let pending = attested_native(limit, operations.clone());
+        assert_eq!(pending["resultType"], "input_required", "{pending}");
+        for operation_id in ["plain", "boolean"] {
+            assert_eq!(
+                pending["inputRequests"][operation_id]["params"]["maxTokens"],
+                envelope.reserved_output_tokens,
+                "the sampling request cannot authorize more output than was reserved"
+            );
+        }
+
+        // The unconstrained message is byte-for-byte the admitted prompt.
+        let plain = pending["inputRequests"]["plain"]["params"]["messages"][0]["content"]["text"]
+            .as_str()
+            .expect("a sampling message");
+        assert_eq!(plain, plain_text);
+        assert_eq!(
+            policy(limit, envelope).admit(&TokenCounters::new(), plain),
+            Admission::Fitted {
+                tokens: byte_bound(plain_text),
+                limit,
+                basis: PackBasis::Conservative {
+                    bytes_per_token: NonZeroU32::MIN
+                }
+            },
+            "a schema-free request is admitted on its own bytes"
+        );
+
+        // The schema message carries the instruction, and the emitted text is
+        // exactly the projection — audited the way a host would, by re-measuring
+        // the bytes it was handed rather than trusting an internal figure.
+        let boolean = pending["inputRequests"]["boolean"]["params"]["messages"][0]["content"]
+            ["text"]
+            .as_str()
+            .expect("a sampling message");
+        assert_eq!(boolean, projected(schema_text, &schema));
+        assert_ne!(
+            boolean, schema_text,
+            "the counted message is the whole message"
+        );
+        assert_eq!(
+            pending["inputRequests"]["boolean"]["params"]["_meta"]["outputSchema"], schema,
+            "the client is still told what its reply is validated against"
+        );
+        assert_eq!(
+            policy(limit, envelope).admit(&TokenCounters::new(), boolean),
+            Admission::Fitted {
+                tokens: byte_bound(boolean),
+                limit,
+                basis: PackBasis::Conservative {
+                    bytes_per_token: NonZeroU32::MIN
+                }
+            },
+            "the emitted message itself fits the declared limit, instruction included"
+        );
+        assert_eq!(
+            byte_bound(boolean) + host_framing,
+            limit,
+            "the instruction is not charged a second time inside the envelope"
+        );
+
+        // One byte less and the same message no longer fits: the refusal lands
+        // before any sampling request is issued at all.
+        let short = attested_native(limit - 1, operations);
+        assert_eq!(short["isError"], true, "{short}");
+        assert_eq!(
+            short["structuredContent"]["error"]["error"],
+            "prompt_refused"
+        );
+        assert_eq!(
+            short["structuredContent"]["error"]["detail"]["refusal"]["reason"],
+            "needs_more_budget"
+        );
+        assert!(
+            short["structuredContent"].get("inputRequests").is_none(),
+            "no message left the admission boundary: {}",
+            short["structuredContent"]
+        );
+        assert!(
+            short["structuredContent"]["run"]["budget"]["reservations"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "the plain sibling's hold was released, not recorded as exposure"
+        );
+    }
+
+    /// The projection is per operation, not a run-wide pad: every figure tracks
+    /// the operation's own schema, and a plain request in the same frontier is
+    /// never charged for another operation's schema bytes.
+    #[test]
+    fn mixed_schemas_are_admitted_per_operation_without_a_run_wide_pad() {
+        let plain_text = "summarize";
+        let plain_prompt = json!({"prompt": plain_text}).to_string();
+        let schema_text = "Is the graph connected?";
+        let small = json!({"type": "boolean"});
+        let wide = json!({
+            "type": "object",
+            "properties": {"note": {"type": "string", "description": "x".repeat(400)}}
+        });
+        let envelope = framing();
+        let host_framing =
+            envelope.overhead().expect("no overflow") + envelope.reserved_output_tokens;
+        // A limit with exactly the plain request's own room: prompt bytes plus the
+        // host framing, nothing borrowed from another operation's schema.
+        let limit = byte_bound(&plain_prompt) + host_framing;
+
+        // A frontier holding one request that fits and one that cannot is refused
+        // on the schema-bearing operation only.
+        let mixed = attested_native(
+            limit,
+            json!([
+                {"operation_id": "plain", "kind": "neural_synthesis",
+                 "input_key": {"prompt": plain_text}},
+                {"operation_id": "wide", "kind": "neural_synthesis",
+                 "input_key": schema_text,
+                 "interpretation": {"synthesis_output_schema": wide}}
+            ]),
+        );
+        assert_eq!(mixed["isError"], true, "{mixed}");
+        let mixed_refusal = &mixed["structuredContent"]["error"]["detail"];
+        assert_eq!(mixed_refusal["operation_id"], "wide", "{mixed_refusal}");
+        assert_eq!(mixed_refusal["refusal"]["reason"], "needs_more_budget");
+
+        // The same operation alone refuses with the identical figure, so the
+        // plain sibling's presence neither padded nor changed it: there is no
+        // run-wide maximum in the count.
+        let alone = attested_native(
+            limit,
+            json!([{"operation_id": "wide", "kind": "neural_synthesis",
+                    "input_key": schema_text,
+                    "interpretation": {"synthesis_output_schema": wide}}]),
+        );
+        assert_eq!(
+            alone["structuredContent"]["error"]["detail"]["refusal"], mixed_refusal["refusal"],
+            "the shortfall belongs to the operation's own schema"
+        );
+
+        // The plain request alone is admissible at that same limit: it pays for
+        // its own bytes and its envelope, never for the wide schema.
+        let plain = attested_native(
+            limit,
+            json!([{"operation_id": "plain", "kind": "neural_synthesis",
+                    "input_key": {"prompt": plain_text}}]),
+        );
+        assert_eq!(plain["resultType"], "input_required", "{plain}");
+        let emitted = plain["inputRequests"]["plain"]["params"]["messages"][0]["content"]["text"]
+            .as_str()
+            .expect("a sampling message");
+        assert_eq!(emitted, plain_prompt);
+        assert_eq!(byte_bound(emitted) + host_framing, limit);
+        assert_eq!(
+            policy(limit, envelope).admit(&TokenCounters::new(), emitted),
+            Admission::Fitted {
+                tokens: byte_bound(&plain_prompt),
+                limit,
+                basis: PackBasis::Conservative {
+                    bytes_per_token: NonZeroU32::MIN
+                }
+            },
+            "the plain request fits the limit it was sized for"
+        );
+
+        // Each schema needs exactly its own room: the difference between two
+        // refusals under one limit is the difference between the two projected
+        // messages, to the byte.
+        let small_refused = attested_native(
+            1,
+            json!([{"operation_id": "boolean", "kind": "neural_synthesis",
+                    "input_key": schema_text,
+                    "interpretation": {"synthesis_output_schema": small}}]),
+        );
+        let wide_refused = attested_native(
+            1,
+            json!([{"operation_id": "boolean", "kind": "neural_synthesis",
+                    "input_key": schema_text,
+                    "interpretation": {"synthesis_output_schema": wide}}]),
+        );
+        let gap = |response: &Value| {
+            response["structuredContent"]["error"]["detail"]["refusal"]["shortfall"]
+                .as_u64()
+                .expect("a shortfall")
+        };
+        assert_eq!(
+            gap(&wide_refused) - gap(&small_refused),
+            byte_bound(&projected(schema_text, &wide))
+                - byte_bound(&projected(schema_text, &small)),
+            "{small_refused} / {wide_refused}"
+        );
+    }
+
+    /// A pre-MRTR client is admitted against the projected message, so opting in
+    /// protects a later transport upgrade, while the string it is handed stays the
+    /// unchanged v0 text.
+    #[test]
+    fn a_pre_mrtr_reply_is_admitted_on_the_projection_but_sent_the_v0_string() {
+        let schema_text = "Is the graph connected?";
+        let schema = json!({"type": "boolean"});
+        let envelope = framing();
+        let host_framing =
+            envelope.overhead().expect("no overflow") + envelope.reserved_output_tokens;
+        let operations = json!([{"operation_id": "boolean", "kind": "neural_synthesis",
+                                 "input_key": schema_text,
+                                 "interpretation": {"synthesis_output_schema": schema}}]);
+
+        // A limit with room for the bare prompt and the host's framing, but not
+        // for the instruction, is refused — even though this transport would have
+        // sent the shorter text: the run guards the upgrade.
+        let bare_room = byte_bound(schema_text) + host_framing;
+        let refused = attested_execution(bare_room, operations.clone());
+        assert_eq!(refused["isError"], true, "{refused}");
+        let refusal = &refused["structuredContent"]["error"]["detail"]["refusal"];
+        assert_eq!(refusal["reason"], "needs_more_budget");
+        assert_eq!(
+            refusal["limit"], bare_room,
+            "the bare-prompt limit is the one that was declared"
+        );
+        assert_eq!(
+            refusal["shortfall"],
+            byte_bound(&projected(schema_text, &schema)) - byte_bound(schema_text),
+            "the gap is exactly the instruction the transport appends"
+        );
+
+        // With the projected room it pends, and the fallback request keeps the
+        // bare prompt plus a separate output_schema, exactly as before.
+        let pending = attested_execution(billed(schema_text, &schema, &envelope), operations);
+        let structured = &pending["structuredContent"];
+        assert_eq!(structured["status"], "pending_synthesis", "{pending}");
+        let request = &structured["requests"][0];
+        assert_eq!(request["prompt"], schema_text, "the v0 string is unchanged");
+        assert_eq!(request["output_schema"], schema);
+        assert_eq!(
+            request["reserved_output_tokens"],
+            envelope.reserved_output_tokens
+        );
+        let decoded: SynthesisRequest =
+            serde_json::from_value(request.clone()).expect("a v0 request decodes");
+        assert_eq!(
+            decoded.sampling_prompt(),
+            projected(schema_text, &schema),
+            "the same formatter produces the native message from these very bytes"
+        );
+    }
+
+    /// A native retry replays the original call's arguments, prompt options
+    /// included. Those options are ignored rather than refused — refusing would
+    /// break every legitimate retry — and the checkpointed limit still governs, so
+    /// a replayed wider limit cannot widen the run. An explicit `resume_plan` call
+    /// is refused instead, and leaves the frontier usable.
+    #[test]
+    fn a_native_retry_replays_its_options_and_still_cannot_widen_the_run() {
+        let directory = tempfile::tempdir().expect("new checkpoint fixture");
+        let root = directory.path();
+        let schema = json!({"type": "boolean"});
+        let first_prompt = "Is the graph connected?";
+        // Sized to the first projected message plus the host framing, and nothing
+        // more, so the second frontier — which carries a 600-byte reply payload —
+        // cannot fit under it.
+        let envelope = framing();
+        let limit = billed(first_prompt, &schema, &envelope);
+        let mut arguments = json!({
+            "session_id": "retry-session",
+            "budget": {"max_calls": 4},
+            "operations": [
+                {"operation_id": "boolean", "kind": "neural_synthesis",
+                 "input_key": first_prompt,
+                 "interpretation": {"synthesis_output_schema": schema}},
+                {"operation_id": "review", "kind": "neural_synthesis",
+                 "dependencies": ["boolean"],
+                 "input_key": {"answer": {"$from": "boolean", "path": ""},
+                               "padding": "z".repeat(600)}}
+            ]
+        });
+        for (key, value) in strict_options(limit).as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        let opened = checkpoint_rpc(
+            root,
+            json!({"name": "execute_plan", "_meta": {"protocolVersion": "2026-07-28"},
+                   "arguments": arguments}),
+        );
+        assert_eq!(opened["resultType"], "input_required", "{opened}");
+        let handle = &opened["requestState"];
+        assert_eq!(
+            opened["inputRequests"]["boolean"]["params"]["messages"][0]["content"]["text"]
+                .as_str()
+                .expect("a sampling message"),
+            projected(first_prompt, &schema)
+        );
+        assert_eq!(
+            policy(limit, envelope).admit(
+                &TokenCounters::new(),
+                projected(first_prompt, &schema).as_str()
+            ),
+            Admission::Fitted {
+                tokens: byte_bound(&projected(first_prompt, &schema)),
+                limit,
+                basis: PackBasis::Conservative {
+                    bytes_per_token: NonZeroU32::MIN
+                }
+            },
+            "the first frontier fits the limit it declared, instruction included"
+        );
+
+        // An explicit resume with prompt options is a typed tool error, raised
+        // before the store is consulted, so it costs no revision.
+        let explicit = checkpoint_call(
+            root,
+            "resume_plan",
+            json!({
+                "session_id": "retry-session", "request_state": handle,
+                "token_limit": 100_000,
+                "results": [{"operation_id": "boolean", "output": true}]
+            }),
+        );
+        assert_eq!(explicit["isError"], true, "{explicit}");
+        assert!(explicit["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("token_limit"));
+        let still_pending = checkpoint_call(
+            root,
+            "checkpoint_status",
+            json!({"session_id": "retry-session", "request_state": handle}),
+        );
+        assert_eq!(
+            still_pending["structuredContent"]["status"], "pending",
+            "the refused attempt left the frontier usable: {still_pending}"
+        );
+
+        // The retry replays the original arguments, widened in hope. A fresh
+        // process stands in for a restart, so the policy has to come back off the
+        // checkpoint rather than off these arguments.
+        let mut replayed = arguments.clone();
+        replayed["token_limit"] = json!(100_000);
+        let retried = checkpoint_rpc(
+            root,
+            json!({
+                "name": "execute_plan",
+                "_meta": {"protocolVersion": "2026-07-28"},
+                "arguments": replayed,
+                "requestState": handle,
+                "inputResponses": {"boolean": {
+                    "model": "test-model", "role": "assistant",
+                    "content": {"type": "text", "text": "true"}
+                }}
+            }),
+        );
+        let failure = &retried["structuredContent"];
+        assert_eq!(retried["isError"], true, "{retried}");
+        assert_eq!(failure["error"]["error"], "prompt_refused", "{failure}");
+        assert_eq!(failure["error"]["detail"]["operation_id"], "review");
+        assert_eq!(
+            failure["error"]["detail"]["refusal"]["limit"], limit,
+            "the checkpointed limit refused the retry, not the 100_000 it replayed"
+        );
+        assert_eq!(
+            failure["error"]["detail"]["refusal"]["reason"],
+            "needs_more_budget"
+        );
+        let reservations = failure["run"]["budget"]["reservations"].as_array().unwrap();
+        assert_eq!(reservations.len(), 1, "{reservations:?}");
+        assert_eq!(
+            reservations[0]["state"], "reconciled",
+            "the answered request was paid"
+        );
+        assert_eq!(reservations[0]["reservation"]["operation_id"], "boolean");
+        assert_eq!(
+            failure["run"]["budget"]["limits"]["max_calls"], 4,
+            "the retry's replayed arguments changed nothing about the run"
+        );
+
+        // The refusal is terminal for the run, and it is recorded as a refusal,
+        // not as a dispatch that produced no value.
+        let stored = checkpoint_call(
+            root,
+            "checkpoint_status",
+            json!({"session_id": "retry-session", "request_state": handle}),
+        );
+        assert_eq!(stored["structuredContent"]["status"], "finished");
+        assert_eq!(
+            stored["structuredContent"]["value"]["value"]["error"]["error"],
+            "prompt_refused"
+        );
+        assert!(
+            stored["structuredContent"]["value"]["value"]["run"]["receipts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|receipt| receipt["output"].get("prompt_refused").is_some())
+                .all(|receipt| receipt["operation_id"] == "review"),
+            "only the refused frontier carries a refusal receipt"
+        );
+    }
+    /// The checkpointed policy governs every later frontier: the reply that
+    /// widens a prompt past the declared limit is refused on resume, before
+    /// dispatch and without exposure, and the run cannot be resumed again past
+    /// that boundary.
+    #[test]
+    fn the_checkpointed_policy_admits_the_resumed_frontier_and_refuses_a_wider_one() {
+        let directory = tempfile::tempdir().expect("new checkpoint fixture");
+        let root = directory.path();
+        let pending = checkpoint_call(
+            root,
+            "execute_plan",
+            json!({
+                "session_id": "strict-durable",
+                "budget": {"max_calls": 4},
+                "token_limit": 64,
+                "tokenizer_attestation": "one_token_per_original_byte_with_framing_included",
+                "reserved_output_tokens": 1,
+                "operations": [
+                    {"operation_id": "write", "kind": "neural_synthesis"},
+                    {"operation_id": "review", "kind": "neural_synthesis",
+                     "dependencies": ["write"],
+                     "input_key": {"first_reply": {"$from": "write", "path": ""}}}
+                ]
+            }),
+        );
+        let pending = &pending["structuredContent"];
+        assert_eq!(pending["requests"][0]["operation_id"], "write");
+        let first_prompt = pending["requests"][0]["prompt"].as_str().unwrap();
+        let envelope = PromptEnvelope {
+            reserved_output_tokens: 1,
+            ..PromptEnvelope::default()
+        };
+        assert_eq!(
+            policy(64, envelope).admit(&TokenCounters::new(), first_prompt),
+            Admission::Fitted {
+                tokens: byte_bound(first_prompt),
+                limit: 64,
+                basis: PackBasis::Conservative {
+                    bytes_per_token: NonZeroU32::MIN
+                }
+            },
+            "the first frontier was admitted under the declared bound"
+        );
+        let handle = &pending["request_state"];
+
+        // A resume cannot swap the checkpointed policy for a wider one, and the
+        // rejected call leaves the frontier usable.
+        let widened = checkpoint_call(
+            root,
+            "resume_plan",
+            json!({
+                "session_id": "strict-durable", "request_state": handle,
+                "token_limit": 100_000,
+                "tokenizer_attestation": "one_token_per_original_byte_with_framing_included",
+                "results": [{"operation_id": "write", "output": {"text": "z".repeat(300)}}]
+            }),
+        );
+        assert_eq!(widened["isError"], true, "{widened}");
+        assert!(widened["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("token_limit"));
+
+        let resumed = checkpoint_call(
+            root,
+            "resume_plan",
+            json!({
+                "session_id": "strict-durable", "request_state": handle,
+                "results": [{"operation_id": "write", "output": {"text": "z".repeat(300)}}]
+            }),
+        );
+        assert_eq!(resumed["isError"], true, "{resumed}");
+        assert_eq!(
+            resumed["structuredContent"]["error"]["error"],
+            "prompt_refused"
+        );
+        assert_eq!(
+            resumed["structuredContent"]["error"]["detail"]["operation_id"],
+            "review"
+        );
+        assert_eq!(
+            resumed["structuredContent"]["error"]["detail"]["refusal"]["reason"],
+            "needs_more_budget",
+            "the persisted limit, not a fresh one, refused the resumed frontier"
+        );
+        let run = &resumed["structuredContent"]["run"];
+        let receipts = run["receipts"].as_array().unwrap();
+        let refusal = receipts
+            .iter()
+            .find(|receipt| receipt["output"].get("prompt_refused").is_some())
+            .expect("a refusal receipt");
+        assert_eq!(refusal["operation_id"], "review");
+        assert_eq!(refusal["evidence"], json!(["unresolved"]));
+        assert_eq!(refusal["cost"]["prompt_tokens"], 0.0);
+        assert_eq!(
+            receipts.len(),
+            2,
+            "the correlated reply plus the refusal, and no further dispatch: {receipts:?}"
+        );
+        let reservations = run["budget"]["reservations"].as_array().unwrap();
+        assert!(
+            reservations
+                .iter()
+                .all(|record| record["reservation"]["operation_id"] == "write"
+                    && record["state"] == "reconciled"),
+            "{reservations:?} the refused frontier took no hold, so it leaves no exposure"
+        );
+
+        // The refusal is terminal for that run: the checkpoint records the
+        // blocked outcome rather than an resumable frontier or a paid dispatch.
+        let stored = checkpoint_call(
+            root,
+            "checkpoint_status",
+            json!({"session_id": "strict-durable", "request_state": handle}),
+        );
+        assert_eq!(stored["structuredContent"]["status"], "finished");
+        assert_eq!(stored["structuredContent"]["value"]["status"], "blocked");
+        assert_eq!(
+            stored["structuredContent"]["value"]["value"]["error"]["error"],
+            "prompt_refused"
+        );
+    }
+}

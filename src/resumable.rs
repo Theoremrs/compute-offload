@@ -97,6 +97,30 @@ pub struct SynthesisRequest {
     pub model_preferences: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
+    /// Output room already counted under the strict prompt policy. Hosts must
+    /// not ask their sampler to generate more than this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_output_tokens: Option<u64>,
+}
+
+impl SynthesisRequest {
+    /// The message a native sampling transport sends for this request: the
+    /// admitted prompt, plus the output schema instruction when one is declared.
+    ///
+    /// [`SynthesisRequest::prompt`] stays the bare rendering the planner and the
+    /// reply contract work with, so a non-native reply and a persisted request are
+    /// unchanged; this is the transport view of the same text. Both come from one
+    /// formatter, so when the policy projected the instruction the host is handed
+    /// exactly what admission counted, and when it did not this still appends the
+    /// instruction v0 has always appended — framing the host was told to charge in
+    /// its envelope.
+    #[must_use]
+    pub fn sampling_prompt(&self) -> String {
+        match &self.output_schema {
+            Some(schema) => crate::executors::schema_message(&self.prompt, schema),
+            None => self.prompt.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -315,7 +339,10 @@ pub fn execute_until_synthesis_with(
     advance(state, registry, budget.as_ref(), planner)
 }
 
-fn synthesis_schema(operation: &Operation) -> Option<&Value> {
+/// The output schema a synthesis operation declares, if any. The same read
+/// serves reply validation and the counted prompt projection, so a request can
+/// never be admitted against bytes a different schema was used for.
+pub(crate) fn synthesis_schema(operation: &Operation) -> Option<&Value> {
     operation.interpretation.get("synthesis_output_schema")
 }
 
@@ -930,7 +957,7 @@ fn pend_synthesis(
         if let Some(reservation) = reservation {
             reservations.push(reservation);
         }
-        let request = synthesis_request(&operation, &step);
+        let request = synthesis_request(&operation, &step, &state.config.prompt_policy);
         inputs.insert(operation.operation_id, operation.input_key);
         requests.push(request);
     }
@@ -969,12 +996,22 @@ fn release_undispatched(budget: Option<&BudgetLedger>, reservations: &[Reservati
     }
 }
 
-fn synthesis_request(operation: &Operation, step: &crate::PlannedOperation) -> SynthesisRequest {
+fn synthesis_request(
+    operation: &Operation,
+    step: &crate::PlannedOperation,
+    policy: &crate::context::PromptPolicy,
+) -> SynthesisRequest {
     // The same rendering strict admission counted, so the prompt the host is
     // handed is the prompt that was admitted.
     let prompt = crate::executors::synthesis_prompt(operation);
     SynthesisRequest {
         output_schema: synthesis_schema(operation).cloned(),
+        reserved_output_tokens: match policy {
+            crate::context::PromptPolicy::Legacy => None,
+            crate::context::PromptPolicy::Strict { envelope, .. } => {
+                Some(envelope.reserved_output_tokens)
+            }
+        },
         operation_id: operation.operation_id.clone(),
         prompt,
         quality_floor: operation.quality_floor,

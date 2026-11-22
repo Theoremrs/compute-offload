@@ -104,9 +104,14 @@ The Rust runtime also offers `PlannerConfig::prompt_policy` for new
 framing before reserving budget. A strict exact policy persists the tokenizer
 identity, not its implementation, and refuses new work after restart unless
 the host re-injects the named counter. Integrations must use those prompt bytes
-and account for any provider-specific framing. MCP `execute_plan` and native
-sampling do not currently expose this opt-in. Rust callers can declare explicit support,
-qualification and disconfirmation links. Overlapping links form one atomic
+and account for any provider-specific framing. MCP `execute_plan` admits native
+sampling under the same opt-in attested bound, counting the actual schema
+instruction before dispatch. Native sampling requests no more output than
+reserved; fallback clients receive the reservation. Retry reads the policy from
+the checkpoint, not from replayed arguments.
+
+Rust callers can declare explicit support, qualification and disconfirmation
+links. Overlapping links form one atomic
 group; dangling or ambiguous references are refused. Tests sweep the token
 limit to check that claims cannot travel without their declared evidence.
 Inferring these links remains a separate acceptance gate.
