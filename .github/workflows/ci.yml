@@ -44,6 +44,7 @@ jobs:
       - run: |
           cargo build --locked --no-default-features --bin offload-mcp
           python3 -B examples/domain_packs/run_domain_packs.py target/debug/offload-mcp
+      - run: cargo test --locked --no-default-features --test polyglot_values -- --ignored
       - run: cargo test --locked --manifest-path bench/Cargo.toml
 
   query-rewrite:

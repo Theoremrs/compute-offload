@@ -48,3 +48,16 @@ intervals; a zero-crossing or zero-touching interval cannot establish strict
 positivity, and a divisor containing zero is refused. Overflow is a refusal,
 not an approximation. This does not qualify floating or transcendental
 enclosures, linked-operand tightening, or a planner/MCP route.
+
+## Cross-language value fixture
+
+Run `cargo test --locked --no-default-features --test polyglot_values -- --ignored`
+to exercise a Python stdlib host against the public Rust numeric and neutral
+result contracts. Python independently checks a large integer and rational
+result, and verifies the scale and residual of a bounded decimal report. The
+Rust validator receives Python-authored envelopes that preserve explicit
+null, omitted fields, false, exact zero, empty output and Unicode. A generic
+JSON number is refused where the fixture schema declares exact text.
+
+The test is opt-in so the normal Rust test run needs no interpreter. It
+does not establish time-zone, non-finite, tie, or adapter-wide semantics.

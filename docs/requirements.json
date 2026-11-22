@@ -2764,11 +2764,14 @@
         "CO-CAP-01",
         "CO-IR-01"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "conformance covers integers beyond JavaScript's exact-number range, decimal scale, non-finite values, null/missing/false/zero, empty sequences, Unicode, time zones, ordering and ties.",
+      "status": "partial",
+      "implementation": ["src/numeric.rs", "src/contracts/result.rs"],
+      "acceptance_tests": [
+        "tests/polyglot_values.rs::a_python_host_checks_exact_values_and_authors_a_neutral_result",
+        "tests/polyglot_value_host.py"
+      ],
+      "evidence": [{"class": "fixture_contract", "path": "docs/plans/w12-numeric/RECORD.md#cross-language-value-fixture"}],
+      "remaining": "A separate Python host checks exact numeric text and fixed-scale reports, then authors neutral results that preserve null, omission, false, zero, empty collections and Unicode. Temporal values, non-finite representations, ordering/ties and engine-wide conformance remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T21",
