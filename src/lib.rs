@@ -21,6 +21,7 @@ pub mod decompose;
 pub mod executors;
 pub mod feedback;
 pub mod graph;
+pub mod relational;
 pub mod replan;
 pub mod resumable;
 mod storage;
