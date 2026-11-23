@@ -1568,21 +1568,36 @@ fn a_retraction_charges_visits_to_the_supports_it_removes() {
     view.apply(&update(1, "u1", vec![insert("loop", "a", "a")]))
         .unwrap();
     let removal = update(2, "u2", vec![retract("loop")]);
+    // The self-loop's fact carries a `Fact` and a `Join` support. Retracting it
+    // costs one seed, two unlinks, two premise checks and an empty saturate:
+    // five units. One unit less is refused and leaves the view untouched, so
+    // dropping either new charge, or letting a revision spend one unit past its
+    // limit, fails here.
+    const RETRACTION_WORK: u64 = 5;
+    for limit in [1, RETRACTION_WORK - 1] {
+        view.set_budgets(ViewBudget {
+            max_work_per_revision: limit,
+            ..ViewBudget::default()
+        });
+        let outcome = view.apply(&removal).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                UpdateOutcome::Incomplete {
+                    reason: IncompleteReason::WorkCeiling { limit: refused },
+                    ..
+                } if refused == limit
+            ),
+            "limit {limit}: {outcome:?}"
+        );
+        assert_eq!(view.frontier(), 1);
+        assert_eq!(live(&view), BTreeSet::from([("a".into(), "a".into())]));
+    }
+
     view.set_budgets(ViewBudget {
-        max_work_per_revision: 1,
+        max_work_per_revision: RETRACTION_WORK,
         ..ViewBudget::default()
     });
-    assert!(matches!(
-        view.apply(&removal).unwrap(),
-        UpdateOutcome::Incomplete {
-            reason: IncompleteReason::WorkCeiling { limit: 1 },
-            ..
-        }
-    ));
-    assert_eq!(view.frontier(), 1);
-    assert_eq!(live(&view), BTreeSet::from([("a".into(), "a".into())]));
-
-    view.set_budgets(ViewBudget::default());
     view.apply(&removal).unwrap();
     assert_eq!(view.frontier(), 2);
     assert!(live(&view).is_empty());
@@ -1733,7 +1748,7 @@ fn every_base_subset_of_a_small_graph_maintains_the_fresh_result() {
                     .collect(),
             ))
             .unwrap();
-        assert_eq!(live(&direct), expected, "mask {mask:#03x} bulk insert");
+        assert_eq!(live(&direct), expected, "mask {mask:#x} bulk insert");
         assert_supports_are_real(&direct);
 
         // History two: the same rows one revision each, then retracted in the opposite order,
@@ -1761,12 +1776,12 @@ fn every_base_subset_of_a_small_graph_maintains_the_fresh_result() {
             assert_eq!(
                 live(&stepped),
                 fresh_over(&partial),
-                "mask {mask:#03x} after adding revision {}",
+                "mask {mask:#x} after adding revision {}",
                 revision + 1
             );
             assert!(
                 applied.assurance.maintained.base_rows_touched > 0,
-                "mask {mask:#03x}: {applied:?}"
+                "mask {mask:#x}: {applied:?}"
             );
         }
         let mut revisions = subset.len() as u64;
@@ -1788,11 +1803,11 @@ fn every_base_subset_of_a_small_graph_maintains_the_fresh_result() {
             assert_eq!(
                 live(&stepped),
                 fresh_over(&partial),
-                "mask {mask:#03x} after retracting e{index}"
+                "mask {mask:#x} after retracting e{index}"
             );
             assert_supports_are_real(&stepped);
         }
-        assert_eq!(live(&stepped), set(&[]), "mask {mask:#03x} empty snapshot");
+        assert_eq!(live(&stepped), set(&[]), "mask {mask:#x} empty snapshot");
 
         // History three: a correction of one row and a restated insert, both compared fresh.
         if let Some((index, (src, dst))) = subset.first().cloned() {
@@ -1828,7 +1843,7 @@ fn every_base_subset_of_a_small_graph_maintains_the_fresh_result() {
             assert_eq!(
                 live(&corrected),
                 fresh_over(&retargeted),
-                "mask {mask:#03x} correcting e{index}"
+                "mask {mask:#x} correcting e{index}"
             );
             assert_supports_are_real(&corrected);
             let _ = (src, dst);
