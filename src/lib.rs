@@ -931,44 +931,52 @@ impl OperationPlanner {
     /// Declared candidates with learned arms filtered by registration,
     /// acceptance and calibrated floor, then calibrated in place.
     fn eligible_declared_candidates(&self, operation: &Operation) -> Vec<PhysicalCandidate> {
-        let mut candidates = operation.candidates.clone();
-        candidates.retain(|candidate| self.declared_candidate_eligible(operation, candidate));
-        for candidate in &mut candidates {
-            if matches!(candidate.executor, ExecutorKind::Learned { .. }) {
-                candidate.cost.quality = self
-                    .runtime
-                    .calibrator
-                    .fitness(&candidate.executor, candidate.cost.quality);
-            }
-        }
-        candidates
+        operation
+            .candidates
+            .iter()
+            .filter_map(|candidate| self.admit_declared_candidate(operation, candidate))
+            .collect()
     }
 
-    fn declared_candidate_eligible(
+    /// A declared learned arm is admitted on the lower of what the plan claims
+    /// and the registered arm's own validation prior, so a plan can lower an
+    /// arm's quality but never raise it past the floor. Others pass unchanged.
+    fn admit_declared_candidate(
         &self,
         operation: &Operation,
         candidate: &PhysicalCandidate,
-    ) -> bool {
+    ) -> Option<PhysicalCandidate> {
         let ExecutorKind::Learned {
             executor_id,
             version,
         } = &candidate.executor
         else {
-            return true;
+            return Some(candidate.clone());
         };
-        !executors::learned::was_handed_off(operation, executor_id, version)
-            && self
-                .runtime
-                .registry
-                .get(executor_id, version)
-                .is_some_and(|executor| executor.accepts(operation))
-            && candidate.cost.quality.is_finite()
-            && self
-                .runtime
-                .calibrator
-                .fitness(&candidate.executor, candidate.cost.quality)
-                + f64::EPSILON
-                >= operation.candidate_quality_floor()
+        if executors::learned::was_handed_off(operation, executor_id, version) {
+            return None;
+        }
+        let executor = self
+            .runtime
+            .registry
+            .get(executor_id, version)
+            .filter(|executor| executor.accepts(operation))?;
+        let claimed = candidate
+            .cost
+            .quality
+            .min(executor.prior_confidence(operation));
+        if !claimed.is_finite() {
+            return None;
+        }
+        let fitness = self
+            .runtime
+            .calibrator
+            .fitness(&candidate.executor, claimed);
+        (fitness + f64::EPSILON >= operation.candidate_quality_floor()).then(|| {
+            let mut admitted = candidate.clone();
+            admitted.cost.quality = fitness;
+            admitted
+        })
     }
 
     /// Registered learned executors that accept the operation and meet the

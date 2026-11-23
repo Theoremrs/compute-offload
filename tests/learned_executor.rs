@@ -812,6 +812,45 @@ fn required_quality_policy_is_not_satisfiable_by_learned_confidence() {
     assert!(receipt.verify_hash());
 }
 
+/// A plan may name a registered learned arm, but its declared quality is a
+/// claim about that arm, so it is capped by the arm's own validation prior: a
+/// plan cannot talk the arm past a floor its prior does not meet.
+#[test]
+fn a_declared_learned_candidate_cannot_overstate_its_prior() {
+    let route = |prior: f64, declared: f64| {
+        let learned_runs = Arc::new(AtomicUsize::new(0));
+        let model_calls = Arc::new(AtomicUsize::new(0));
+        let planner = learned_planner(prior, prior, CostEstimate::default(), &learned_runs, None);
+        let mut operation = model_op(1_000.0, 0.98);
+        operation
+            .candidates
+            .insert(0, learned_candidate("counting-linker", "v1", declared));
+        let run = execute_operations_with_planner(
+            vec![operation],
+            None,
+            &planner,
+            &counting_host(&model_calls),
+        );
+        (
+            run.plan.steps[0].selected.executor.clone(),
+            learned_runs.load(Ordering::SeqCst),
+            model_calls.load(Ordering::SeqCst),
+            run.plan.steps[0].selected.cost.quality,
+        )
+    };
+    let learned = ExecutorKind::Learned {
+        executor_id: "counting-linker".into(),
+        version: "v1".into(),
+    };
+
+    // Declared at 1.0 over an honest 0.95 prior: the floor of 0.98 holds.
+    assert_eq!(route(0.95, 1.0), (ExecutorKind::ExpensiveModel, 0, 1, 0.99));
+    // A prior that clears the floor keeps the declared route, at the prior.
+    assert_eq!(route(0.99, 1.0), (learned.clone(), 1, 0, 0.99));
+    // A plan may declare less than the prior; that lower claim is what routes.
+    assert_eq!(route(0.99, 0.985), (learned, 1, 0, 0.985));
+}
+
 #[test]
 fn learned_registration_cannot_route_to_a_head_the_host_did_not_register() {
     let learned_runs = Arc::new(AtomicUsize::new(0));
