@@ -1833,15 +1833,16 @@ mod tests {
         use compute_offload::resumable::SynthesisRequest;
 
         let schema = json!({"type": "boolean"});
-        let request = SynthesisRequest {
-            operation_id: "boolean".to_string(),
-            prompt: "Is the graph connected?".to_string(),
-            quality_floor: 0.0,
-            quality_policy: None,
-            model_preferences: json!({}),
-            output_schema: Some(schema.clone()),
-            reserved_output_tokens: None,
-        };
+        // The library owns this type and may add fields, so a host reads it off
+        // the wire rather than spelling it out.
+        let request: SynthesisRequest = serde_json::from_value(json!({
+            "operation_id": "boolean",
+            "prompt": "Is the graph connected?",
+            "quality_floor": 0.0,
+            "model_preferences": {},
+            "output_schema": schema,
+        }))
+        .expect("a wire request deserializes");
         assert_eq!(
             request.sampling_prompt(),
             format!(
@@ -1855,10 +1856,8 @@ mod tests {
         assert_eq!(wire["prompt"], "Is the graph connected?");
         assert_eq!(wire["output_schema"], schema);
 
-        let plain = SynthesisRequest {
-            output_schema: None,
-            ..request
-        };
+        let mut plain = request;
+        plain.output_schema = None;
         assert_eq!(plain.sampling_prompt(), plain.prompt);
     }
 

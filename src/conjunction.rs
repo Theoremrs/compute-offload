@@ -164,6 +164,7 @@ impl std::error::Error for Error {
 
 /// How one source's own assertions relate to each other.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[non_exhaustive]
 pub enum Dependency {
     /// One latent behind everything this source stated, so its assertions are
     /// the same event and a second claim adds no confidence.
@@ -196,6 +197,10 @@ pub struct Assertion {
 }
 
 /// A conjunction over source-labelled assertions.
+///
+/// Deliberately exhaustive: hosts build it with a struct literal, and a new
+/// declaration axis must break them so they decide it rather than inherit a
+/// default.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Problem {
     /// One dependency declaration per source. A source absent from this list is

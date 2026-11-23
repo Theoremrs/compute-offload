@@ -87,7 +87,9 @@ pub struct PendingSynthesis {
     pub request_state: String,
 }
 
+/// Built only by the planner; hosts read it, so new fields are not breaking.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct SynthesisRequest {
     pub operation_id: String,
     pub prompt: String,
