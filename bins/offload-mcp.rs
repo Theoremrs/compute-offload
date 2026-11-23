@@ -301,7 +301,7 @@ fn tool_definitions() -> Value {
                     "By default synthesis is unchecked. To enforce a limit, set token_limit and tokenizer_attestation = \"one_token_per_original_byte_with_framing_included\". ",
                     "The projected sampling prompt counts the server's schema instruction once, including for fallback clients. The host must account for other provider framing in stable_prefix_tokens or tool_overhead_tokens. ",
                     "Strict runs charge a positive reserved_output_tokens (default 2048). Native sampling asks for at most this amount, capped at 2048; fallback clients receive the reservation and must enforce it. ",
-                    "A prompt that does not fit is refused before a budget hold or dispatch. The checkpoint preserves the declaration; explicit resume refuses new prompt options and native retries ignore replayed options. ",
+                    "A prompt that does not fit is refused before a budget hold or dispatch. The checkpoint preserves the declaration; explicit resume refuses new prompt options and native retries ignore replayed options. Without OFFLOAD_CHECKPOINT_DIR the portable request_state is caller-held and its digest is not a signature, so only a durable checkpoint protects the declaration from a caller who edits the state. ",
                     "Returns a complete run, native MRTR InputRequiredResult on 2026-07-28 clients, or a pending result on earlier clients."
                 ),
                 "inputSchema": { "type": "object", "properties": {
@@ -319,7 +319,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "resume_plan",
-                "description": "Resume a pending execution with request_state and correlated results. Include the original session_id if one was supplied to execute_plan. Synthesis prompt options (token_limit, tokenizer_attestation, stable_prefix_tokens, tool_overhead_tokens, reserved_output_tokens) are a typed error here: the run admits every frontier under the prompt policy persisted with its checkpoint, which resume can neither widen nor downgrade. A native retry of execute_plan replays those options because the protocol asks it to, and they are ignored on that path for the same reason.",
+                "description": "Resume a pending execution with request_state and correlated results. Include the original session_id if one was supplied to execute_plan. Synthesis prompt options (token_limit, tokenizer_attestation, stable_prefix_tokens, tool_overhead_tokens, reserved_output_tokens) are a typed error here: the run admits every frontier under the prompt policy persisted with its checkpoint, which resume arguments can neither widen nor downgrade (a caller-held portable request_state is protected only against corruption; set OFFLOAD_CHECKPOINT_DIR for a store the caller cannot edit). A native retry of execute_plan replays those options because the protocol asks it to, and they are ignored on that path for the same reason.",
                 "inputSchema": { "type": "object", "properties": { "request_state": { "type": "string" }, "results": { "type": "array" }, "session_id": { "type": "string" } }, "required": ["request_state", "results"] }
             },
             {
@@ -732,14 +732,7 @@ struct Routing {
 
 impl Routing {
     fn parse(arguments: &Value) -> Result<Self, String> {
-        let limit = optional_tokens(arguments, "token_limit")?;
-        let attested = attest_tokenizer(arguments)?;
-        if limit.is_none() && attested {
-            return Err(format!(
-                "`tokenizer_attestation` = {TOKENIZER_ATTESTATION} attests a bound for a \
-                 `token_limit`; pass token_limit or omit the attestation"
-            ));
-        }
+        let (limit, attested) = attested_limit(arguments)?;
         Ok(Self {
             detail_full: arguments.get("detail").and_then(Value::as_str) == Some("full"),
             limit,
@@ -747,6 +740,21 @@ impl Routing {
             envelope: prompt_envelope(arguments)?,
         })
     }
+}
+
+/// `token_limit` and its tokenizer attestation, parsed together for both tools.
+/// An attestation without a limit attests nothing, so it is refused here once
+/// rather than in each caller.
+fn attested_limit(arguments: &Value) -> Result<(Option<u64>, bool), String> {
+    let limit = optional_tokens(arguments, "token_limit")?;
+    let attested = attest_tokenizer(arguments)?;
+    if limit.is_none() && attested {
+        return Err(format!(
+            "`tokenizer_attestation` = {TOKENIZER_ATTESTATION} attests a bound for a \
+             `token_limit`; pass token_limit or omit the attestation"
+        ));
+    }
+    Ok((limit, attested))
 }
 
 /// The host framing a caller charges inside its limit: stable prefix, tool
@@ -793,15 +801,10 @@ impl PromptDeclaration {
     /// dispatch — that revert would be the downgrade this policy exists to
     /// prevent.
     fn parse(arguments: &Value) -> Result<Option<Self>, String> {
-        let limit = optional_tokens(arguments, "token_limit")?;
-        let attested = attest_tokenizer(arguments)?;
+        let (limit, attested) = attested_limit(arguments)?;
         let mut envelope = prompt_envelope(arguments)?;
         match (limit, attested) {
-            (None, false) => Ok(None),
-            (None, true) => Err(format!(
-                "`tokenizer_attestation` = {TOKENIZER_ATTESTATION} attests a bound for a \
-                 `token_limit`; pass token_limit or omit the attestation"
-            )),
+            (None, _) => Ok(None),
             (Some(limit), false) => Err(format!(
                 "`token_limit` {limit} needs `tokenizer_attestation` = {TOKENIZER_ATTESTATION}: \
                  no target tokenizer can cross JSON, so an unattested bound cannot carry a \
@@ -994,7 +997,7 @@ fn input_required_result(pending: PendingSynthesis) -> Value {
         let max_tokens = request
             .reserved_output_tokens
             .map_or(DEFAULT_SAMPLING_MAX_TOKENS, |reserved| {
-                reserved.min(DEFAULT_SAMPLING_MAX_TOKENS)
+                reserved.get().min(DEFAULT_SAMPLING_MAX_TOKENS)
             });
         input_requests.insert(
             request.operation_id,

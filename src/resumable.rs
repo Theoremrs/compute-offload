@@ -6,6 +6,7 @@ pub mod overlap;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -98,9 +99,10 @@ pub struct SynthesisRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
     /// Output room already counted under the strict prompt policy. Hosts must
-    /// not ask their sampler to generate more than this.
+    /// not ask their sampler to generate more than this. Absent when nothing
+    /// was reserved, so a ceiling of zero is never handed on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reserved_output_tokens: Option<u64>,
+    pub reserved_output_tokens: Option<NonZeroU64>,
 }
 
 impl SynthesisRequest {
@@ -1009,7 +1011,7 @@ fn synthesis_request(
         reserved_output_tokens: match policy {
             crate::context::PromptPolicy::Legacy => None,
             crate::context::PromptPolicy::Strict { envelope, .. } => {
-                Some(envelope.reserved_output_tokens)
+                NonZeroU64::new(envelope.reserved_output_tokens)
             }
         },
         operation_id: operation.operation_id.clone(),
@@ -1188,6 +1190,32 @@ mod tests {
         assert_eq!(pending.requests.len(), 2);
         assert_eq!(pending.requests[0].operation_id, "left");
         assert_eq!(pending.requests[1].operation_id, "right");
+    }
+
+    /// A strict policy that reserved no output declared no output ceiling, so
+    /// the request must not tell the host to generate zero tokens; a positive
+    /// reservation is handed on as the ceiling it is.
+    #[test]
+    fn a_strict_run_hands_on_only_a_positive_output_reservation() {
+        use crate::context::{PromptEnvelope, PromptPolicy, StrictBasis};
+        use std::num::NonZeroU32;
+        for (reserved, expected) in [(0, None), (64, NonZeroU64::new(64))] {
+            let policy = PromptPolicy::strict(10_000, StrictBasis::bound(NonZeroU32::MIN, true))
+                .with_envelope(PromptEnvelope {
+                    reserved_output_tokens: reserved,
+                    ..PromptEnvelope::default()
+                });
+            let config = PlannerConfig {
+                prompt_policy: policy,
+                ..PlannerConfig::default()
+            };
+            let ExecutionOutcome::PendingSynthesis(pending) =
+                execute_until_synthesis(vec![synthesis("write")], None, config)
+            else {
+                panic!("expected pending synthesis");
+            };
+            assert_eq!(pending.requests[0].reserved_output_tokens, expected);
+        }
     }
 
     #[test]

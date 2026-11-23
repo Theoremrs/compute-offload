@@ -1274,6 +1274,31 @@ mod prompt_admission {
         assert!(text.contains("checkpoint"), "{text} says why");
     }
 
+    /// A reservation above the server's sampling ceiling is charged in full but
+    /// never asks native sampling for more than that ceiling.
+    #[test]
+    fn native_sampling_caps_a_large_reservation_at_the_server_ceiling() {
+        let mut arguments = json!({
+            "session_id": "native-cap",
+            "operations": [{"operation_id": "plain", "kind": "neural_synthesis",
+                            "input_key": "Does a reach c?"}]
+        });
+        for (key, value) in strict_options(100_000).as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        arguments["reserved_output_tokens"] = json!(4096);
+        let pending = stdio_call(
+            None,
+            json!({"name": "execute_plan", "_meta": {"protocolVersion": "2026-07-28"},
+                   "arguments": arguments}),
+        );
+        assert_eq!(pending["resultType"], "input_required", "{pending}");
+        assert_eq!(
+            pending["inputRequests"]["plain"]["params"]["maxTokens"], 2048,
+            "{pending}"
+        );
+    }
+
     /// Native MCP sampling hands the client exactly the bytes admission counted,
     /// including this server's schema instruction, so a host never has to price a
     /// string only the transport can measure. The host's own framing stays in the

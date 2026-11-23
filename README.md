@@ -272,7 +272,11 @@ data rather than a host closure, so it persists with the checkpoint: every later
 frontier is admitted under the same declaration. `resume_plan` refuses token
 options outright instead of being silently widened or downgraded, and a native
 retry — which replays the original arguments because the protocol requires it —
-has those options ignored. A pre-2026-07-28 reply is admitted against the
+has those options ignored. Arguments cannot change the policy, but only a
+durable checkpoint (`OFFLOAD_CHECKPOINT_DIR`) keeps it out of the caller's hands:
+without one, `request_state` is a portable token whose digest detects
+corruption, not deliberate edits, so a caller holding it can rewrite the policy
+just as it can rewrite the budget. A pre-2026-07-28 reply is admitted against the
 projected message while being handed the unchanged v0 string, so opting in
 protects a later transport upgrade.
 
