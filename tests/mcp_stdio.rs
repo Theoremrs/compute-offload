@@ -1835,3 +1835,129 @@ mod prompt_admission {
         );
     }
 }
+
+/// One call to a fresh store-less server, with or without a state key.
+fn keyed_call(state_key: Option<&str>, params: Value) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_offload-mcp"));
+    command.env_remove("OFFLOAD_CHECKPOINT_DIR");
+    match state_key {
+        Some(key) => command.env("OFFLOAD_STATE_KEY", key),
+        None => command.env_remove("OFFLOAD_STATE_KEY"),
+    };
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn fresh offload-mcp process");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+        )
+        .unwrap();
+    }
+    let output = wait_with_output_bounded(child);
+    assert!(output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    response["result"].clone()
+}
+
+/// Without a durable store the caller holds the whole resume state. Its digest
+/// only detects corruption, so a caller can lower a quality floor and
+/// re-digest. A server given `OFFLOAD_STATE_KEY` signs the token it hands out
+/// and refuses any token it did not sign, edited or not.
+#[test]
+fn a_keyed_server_refuses_a_portable_request_state_it_did_not_sign() {
+    const KEY: &str = "a host secret of at least thirty-two bytes";
+    let execute = serde_json::json!({"name": "execute_plan", "arguments": {
+        "operations": [{
+            "operation_id": "write", "kind": "neural_synthesis",
+            "quality_floor": 0.7, "input_key": {"prompt": "summarize"}
+        }]
+    }});
+    let resume = |key: Option<&str>, request_state: &str| {
+        keyed_call(
+            key,
+            serde_json::json!({"name": "resume_plan", "arguments": {
+                "request_state": request_state,
+                "results": [{
+                    "operation_id": "write", "output": {"text": "done"},
+                    "raw_confidence": 0.9, "observed_success": true
+                }]
+            }}),
+        )
+    };
+    // Lower every quality floor in the state and re-digest it, as a caller can.
+    let edit = |portable: &str| {
+        fn lower(value: &mut Value) -> usize {
+            match value {
+                Value::Object(map) => map
+                    .iter_mut()
+                    .map(|(key, child)| {
+                        if key == "quality_floor" && child.is_number() {
+                            *child = serde_json::json!(0.0);
+                            1
+                        } else {
+                            lower(child)
+                        }
+                    })
+                    .sum(),
+                Value::Array(items) => items.iter_mut().map(lower).sum(),
+                _ => 0,
+            }
+        }
+        let mut envelope: Value = serde_json::from_str(portable).unwrap();
+        assert!(
+            lower(&mut envelope["state"]) > 0,
+            "the state carries a floor"
+        );
+        envelope["digest"] =
+            serde_json::json!(compute_offload::graph::stable_hash(&envelope["state"]));
+        envelope.to_string()
+    };
+
+    // The unkeyed server accepts the edited, re-digested state: the gap.
+    let unsigned = keyed_call(None, execute.clone());
+    let unsigned = unsigned["structuredContent"]["request_state"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!unsigned.starts_with("offload-signed:"));
+    assert_eq!(resume(None, &edit(&unsigned))["isError"], false);
+
+    // The keyed server signs, and resumes what it signed.
+    let signed = keyed_call(Some(KEY), execute.clone());
+    let signed = signed["structuredContent"]["request_state"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (mac, inner) = signed
+        .strip_prefix("offload-signed:1:")
+        .and_then(|rest| rest.split_once(':'))
+        .expect("a keyed server hands out a signed token");
+    assert_eq!(mac.len(), 64);
+    assert_eq!(resume(Some(KEY), &signed)["isError"], false);
+
+    // Edited under the old signature, stripped of it, or signed by another key.
+    for (token, why) in [
+        (format!("offload-signed:1:{mac}:{}", edit(inner)), "edited"),
+        (inner.to_string(), "unsigned"),
+        (signed.replace(mac, &"0".repeat(64)), "wrong signature"),
+    ] {
+        let refused = resume(Some(KEY), &token);
+        assert_eq!(refused["isError"], true, "{why}: {refused}");
+        assert!(
+            refused.to_string().contains("not signed by this server"),
+            "{why}: {refused}"
+        );
+    }
+    let refused = resume(Some("another host secret, also thirty-two bytes"), &signed);
+    assert_eq!(refused["isError"], true, "{refused}");
+
+    // A key too short to be a secret is refused rather than used.
+    let weak = keyed_call(Some("short"), execute);
+    assert_eq!(weak["isError"], true, "{weak}");
+    assert!(weak.to_string().contains("at least 32 bytes"), "{weak}");
+}

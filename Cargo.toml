@@ -41,6 +41,8 @@ query-rewrite = ["dep:rustyred_thg_core", "dep:rustyred_thg_query_saturate"]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
+# Signs the store-less portable resume token in the MCP server (OFFLOAD_STATE_KEY).
+hmac = "0.12"
 # Atomic publication of temporary files on the storage backend's filesystem.
 tempfile = "3.27"
 # Canonical wire schemas and bounded offline validation; no schema network I/O.

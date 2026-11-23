@@ -272,11 +272,15 @@ data rather than a host closure, so it persists with the checkpoint: every later
 frontier is admitted under the same declaration. `resume_plan` refuses token
 options outright instead of being silently widened or downgraded, and a native
 retry — which replays the original arguments because the protocol requires it —
-has those options ignored. Arguments cannot change the policy, but only a
-durable checkpoint (`OFFLOAD_CHECKPOINT_DIR`) keeps it out of the caller's hands:
-without one, `request_state` is a portable token whose digest detects
-corruption, not deliberate edits, so a caller holding it can rewrite the policy
-just as it can rewrite the budget. A pre-2026-07-28 reply is admitted against the
+has those options ignored. Arguments cannot change the policy. A durable
+checkpoint (`OFFLOAD_CHECKPOINT_DIR`) keeps it out of the caller's hands. Without
+one, `request_state` is a portable token held by the caller. Its digest detects
+corruption, not deliberate edits, so set `OFFLOAD_STATE_KEY` (a host secret of
+at least 32 bytes): the server then signs each token with HMAC-SHA256 as
+`offload-signed:1:<tag>:<state>` and refuses any token it did not sign, so the
+caller can no longer rewrite the policy or the budget. Keep the key in a
+gitignored `.env` or the macOS Keychain, and give every server that may resume a
+run the same key. With neither variable set, the token is unsigned as before. A pre-2026-07-28 reply is admitted against the
 projected message while being handed the unchanged v0 string, so opting in
 protects a later transport upgrade.
 

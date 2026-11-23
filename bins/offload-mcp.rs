@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
+use sha2::Sha256;
 
 use compute_offload::budget::BudgetLimits;
 use compute_offload::context::{
@@ -58,6 +60,77 @@ fn checkpoint_store() -> Result<Option<&'static FileCheckpointStore>, Checkpoint
         .as_ref()
         .map(Option::as_ref)
         .map_err(Clone::clone)
+}
+
+/// Host secret that signs the portable `request_state` when there is no durable
+/// store. Without it the token's digest only detects corruption, so a caller
+/// can edit and re-digest the prompt policy or budget it carries.
+const STATE_KEY_ENV: &str = "OFFLOAD_STATE_KEY";
+const SIGNED_STATE_PREFIX: &str = "offload-signed:1:";
+const MIN_STATE_KEY_BYTES: usize = 32;
+
+fn state_key() -> Result<Option<&'static [u8]>, String> {
+    static KEY: OnceLock<Result<Option<Vec<u8>>, String>> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let Some(key) = std::env::var_os(STATE_KEY_ENV) else {
+            return Ok(None);
+        };
+        let key = key.into_encoded_bytes();
+        if key.len() < MIN_STATE_KEY_BYTES {
+            return Err(format!(
+                "{STATE_KEY_ENV} must be at least {MIN_STATE_KEY_BYTES} bytes"
+            ));
+        }
+        Ok(Some(key))
+    })
+    .as_ref()
+    .map(|key| key.as_deref())
+    .map_err(Clone::clone)
+}
+
+fn state_mac(key: &[u8]) -> Hmac<Sha256> {
+    <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts a key of any length")
+}
+
+/// Sign a portable state for the caller to hold. Unchanged without a key.
+fn sign_state(state: String) -> Result<String, String> {
+    let Some(key) = state_key()? else {
+        return Ok(state);
+    };
+    let mut mac = state_mac(key);
+    mac.update(state.as_bytes());
+    let tag: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(format!("{SIGNED_STATE_PREFIX}{tag}:{state}"))
+}
+
+/// The portable state inside a token this server signed, checked in constant
+/// time. Without a key the token is the state, as before.
+fn verified_state(token: &str) -> Result<&str, String> {
+    let Some(key) = state_key()? else {
+        return Ok(token);
+    };
+    let refused = || "request_state is not signed by this server".to_string();
+    let (tag, state) = token
+        .strip_prefix(SIGNED_STATE_PREFIX)
+        .and_then(|rest| rest.split_once(':'))
+        .ok_or_else(refused)?;
+    let tag = (tag.len() == 64)
+        .then(|| {
+            (0..32)
+                .map(|at| u8::from_str_radix(&tag[2 * at..2 * at + 2], 16).ok())
+                .collect::<Option<Vec<u8>>>()
+        })
+        .flatten()
+        .ok_or_else(refused)?;
+    let mut mac = state_mac(key);
+    mac.update(state.as_bytes());
+    mac.verify_slice(&tag).map_err(|_| refused())?;
+    Ok(state)
 }
 
 /// Host opt-in for the cvc5 unary synthesis profile. Operation data can never
@@ -301,7 +374,7 @@ fn tool_definitions() -> Value {
                     "By default synthesis is unchecked. To enforce a limit, set token_limit and tokenizer_attestation = \"one_token_per_original_byte_with_framing_included\". ",
                     "The projected sampling prompt counts the server's schema instruction once, including for fallback clients. The host must account for other provider framing in stable_prefix_tokens or tool_overhead_tokens. ",
                     "Strict runs charge a positive reserved_output_tokens (default 2048). Native sampling asks for at most this amount, capped at 2048; fallback clients receive the reservation and must enforce it. ",
-                    "A prompt that does not fit is refused before a budget hold or dispatch. The checkpoint preserves the declaration; explicit resume refuses new prompt options and native retries ignore replayed options. Without OFFLOAD_CHECKPOINT_DIR the portable request_state is caller-held and its digest is not a signature, so only a durable checkpoint protects the declaration from a caller who edits the state. ",
+                    "A prompt that does not fit is refused before a budget hold or dispatch. The checkpoint preserves the declaration; explicit resume refuses new prompt options and native retries ignore replayed options. Without OFFLOAD_CHECKPOINT_DIR the portable request_state is caller-held; its digest is not a signature, so set OFFLOAD_STATE_KEY to have the server sign it and refuse edited or unsigned tokens. ",
                     "Returns a complete run, native MRTR InputRequiredResult on 2026-07-28 clients, or a pending result on earlier clients."
                 ),
                 "inputSchema": { "type": "object", "properties": {
@@ -319,7 +392,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "resume_plan",
-                "description": "Resume a pending execution with request_state and correlated results. Include the original session_id if one was supplied to execute_plan. Synthesis prompt options (token_limit, tokenizer_attestation, stable_prefix_tokens, tool_overhead_tokens, reserved_output_tokens) are a typed error here: the run admits every frontier under the prompt policy persisted with its checkpoint, which resume arguments can neither widen nor downgrade (a caller-held portable request_state is protected only against corruption; set OFFLOAD_CHECKPOINT_DIR for a store the caller cannot edit). A native retry of execute_plan replays those options because the protocol asks it to, and they are ignored on that path for the same reason.",
+                "description": "Resume a pending execution with request_state and correlated results. Include the original session_id if one was supplied to execute_plan. Synthesis prompt options (token_limit, tokenizer_attestation, stable_prefix_tokens, tool_overhead_tokens, reserved_output_tokens) are a typed error here: the run admits every frontier under the prompt policy persisted with its checkpoint, which resume arguments can neither widen nor downgrade (a caller-held portable request_state is protected only against corruption unless OFFLOAD_STATE_KEY signs it; OFFLOAD_CHECKPOINT_DIR keeps the state out of the caller's hands entirely). A native retry of execute_plan replays those options because the protocol asks it to, and they are ignored on that path for the same reason.",
                 "inputSchema": { "type": "object", "properties": { "request_state": { "type": "string" }, "results": { "type": "array" }, "session_id": { "type": "string" } }, "required": ["request_state", "results"] }
             },
             {
@@ -400,7 +473,8 @@ fn dispatch_execution(
             record_complete_run(arguments, &run);
             complete(run)
         }
-        ExecutionOutcome::PendingSynthesis(pending) => {
+        ExecutionOutcome::PendingSynthesis(mut pending) => {
+            pending.request_state = sign_state(pending.request_state)?;
             insert_session_value(
                 pending_sessions(),
                 stable_hash(&pending.request_state),
@@ -438,7 +512,7 @@ fn legacy_resume(
     }
     let registry = execution_registry()?;
     let outcome = resume_plan_with(
-        request_state,
+        verified_state(request_state)?,
         results,
         &registry,
         &OperationPlanner::new(PlannerConfig::default()),
@@ -1055,9 +1129,8 @@ fn resume_native_sampling(
             Ok(_) => BTreeSet::new(),
             Err(error) => return Ok(ToolDispatch::CheckpointRejected(error)),
         },
-        Ok(None) => {
-            schema_constrained_synthesis_ids(request_state).map_err(|error| error.to_string())?
-        }
+        Ok(None) => schema_constrained_synthesis_ids(verified_state(request_state)?)
+            .map_err(|error| error.to_string())?,
         Err(error) => return Ok(ToolDispatch::CheckpointRejected(error)),
     };
     let results = results_from_input_responses(input_responses, &constrained)?;
