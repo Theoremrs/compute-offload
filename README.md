@@ -226,6 +226,16 @@ Install the worker you want in its own locked Python environment. The
 [worker protocol](spec/SPEC-SEMANTIC-WORKER-v1.md) documents setup, the input
 contract, and the installed-engine checks.
 
+## Scoped corpus table queries
+
+Build with `cargo build --locked --no-default-features --features relational`
+to enable the DataFusion profile. A Rust host can call
+`relational::query_table` from a Tokio runtime to filter and project one
+authorized Arrow IPC table in a `FileCorpus` snapshot. Returned rows retain
+their original row ordinals and source lineage. See the
+[relational corpus contract](spec/SPEC-RELATIONAL-CORPUS-v1.md) for supported
+types, transfer limits, and the host grant boundary.
+
 ## Design decisions
 
 - **The crate never calls a model.** It returns prompts and takes replies, so your

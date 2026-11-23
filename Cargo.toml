@@ -30,6 +30,7 @@ include = [
 default = ["cp"]
 cp = ["dep:pumpkin-solver"]
 aries = ["cp", "dep:aries-solver"]
+relational = ["dep:datafusion", "dep:tokio"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -52,6 +53,10 @@ toml = "0.8"
 pumpkin-solver = { version = "=0.3.0", optional = true }
 # Match Theorem's temporal scheduling model during the standalone migration.
 aries-solver = { git = "https://github.com/plaans/aries", rev = "fd5d0d41f66f12060156edcbb224b6c9f4d37176", optional = true }
+
+# Bounded Arrow corpus queries use the typed DataFrame interface.
+datafusion = { version = "=55.2.0", default-features = false, optional = true }
+tokio = { version = "1.52", default-features = false, features = ["rt"], optional = true }
 
 [[bin]]
 name = "offload-mcp"

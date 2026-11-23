@@ -134,19 +134,27 @@
       "status": "partial",
       "implementation": [
         "src/corpus.rs",
-        "src/corpus/files.rs"
+        "src/corpus/files.rs",
+        "src/relational.rs",
+        "src/relational/engine.rs",
+        "spec/SPEC-RELATIONAL-CORPUS-v1.md"
       ],
       "acceptance_tests": [
         "tests/durable_runtime.rs::durable_runtime_reopens_real_corpus_and_preserves_progress_when_a_process_dies",
-        "tests/file_corpus.rs::filtered_metadata_and_chunked_reads_preserve_exact_revisions"
+        "tests/file_corpus.rs::filtered_metadata_and_chunked_reads_preserve_exact_revisions",
+        "tests/relational_corpus.rs"
       ],
       "evidence": [
         {
           "class": "filesystem_integration",
           "path": "docs/plans/offload-v2-runtime/RECORD.md"
+        },
+        {
+          "class": "filesystem_integration",
+          "path": "docs/plans/relational-corpus/RECORD.md"
         }
       ],
-      "remaining": "The filesystem adapter supports filtered and paginated metadata, bounded range and batch reads, and explicit whole-source materialization. Application-facing corpus integration, richer querying and workload-scale qualification remain open.",
+      "remaining": "The relational profile queries a bounded single-file Arrow materialization. Lazy table scans, application corpus integration, and workload-scale qualification remain open.",
       "next_gate": "W2 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T06"
@@ -217,7 +225,7 @@
           "path": "docs/plans/offload-v2-runtime/RECORD.md"
         }
       ],
-      "remaining": "The filesystem adapter stores raw, text, table and graph-projection representations together and checks that graph provenance resolves in the snapshot. Queryable table and graph integration and end-to-end corpus coverage remain open.",
+      "remaining": "The filesystem adapter stores raw, text, table and graph-projection representations together and resolves graph provenance in the snapshot. The relational profile queries one bounded Arrow source. Workload-scale table and graph integration and end-to-end corpus coverage remain open.",
       "next_gate": "W2 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T06"
@@ -238,13 +246,17 @@
         "src/contracts/",
         "spec/SPEC-PLANNER-CONTRACT-v1.md",
         "src/corpus.rs",
-        "src/corpus/files.rs"
+        "src/corpus/files.rs",
+        "src/relational.rs",
+        "src/relational/engine.rs",
+        "spec/SPEC-RELATIONAL-CORPUS-v1.md"
       ],
       "acceptance_tests": [
         "tests/planner_contracts.rs",
         "tests/durable_runtime.rs::durable_runtime_reopens_real_corpus_and_preserves_progress_when_a_process_dies",
         "tests/file_corpus.rs::grant_binds_scope_run_expiry_and_snapshot",
-        "tests/file_corpus.rs::reopen_from_child_process"
+        "tests/file_corpus.rs::reopen_from_child_process",
+        "tests/relational_corpus.rs"
       ],
       "evidence": [
         {
@@ -254,9 +266,13 @@
         {
           "class": "filesystem_restart_integration",
           "path": "docs/plans/offload-v2-runtime/RECORD.md"
+        },
+        {
+          "class": "filesystem_integration",
+          "path": "docs/plans/relational-corpus/RECORD.md"
         }
       ],
-      "remaining": "Scoped filesystem grants bind run, scope, snapshot and read limits. The host reissues grants across process restart. Production authorization and remote worker transfer qualification remain open.",
+      "remaining": "Scoped filesystem grants bind run, scope, snapshot and read limits. The relational profile checks its grant and bounds inline transfer. Large-result handles, remote worker transfer and production authorization remain open.",
       "next_gate": "W2 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T06"
@@ -363,18 +379,26 @@
       "status": "partial",
       "implementation": [
         "src/contracts/",
-        "spec/SPEC-PLANNER-CONTRACT-v1.md"
+        "spec/SPEC-PLANNER-CONTRACT-v1.md",
+        "src/relational.rs",
+        "src/relational/engine.rs",
+        "spec/SPEC-RELATIONAL-CORPUS-v1.md"
       ],
       "acceptance_tests": [
-        "tests/planner_contracts.rs"
+        "tests/planner_contracts.rs",
+        "tests/relational_corpus.rs"
       ],
       "evidence": [
         {
           "class": "fixture_contract",
           "path": "docs/plans/planner-contracts/RECORD.md"
+        },
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/relational-corpus/RECORD.md"
         }
       ],
-      "remaining": "Operator parameter schemas reject undeclared constructs; actual backend lowering conformance remains.",
+      "remaining": "The DataFusion profile lowers typed projection and conjunctive predicates over one admitted table. Join, grouping, and Substrait lowering remain open.",
       "next_gate": "W1 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T16",
@@ -3470,8 +3494,13 @@
         "T32",
         "T33"
       ],
-      "next_gate": "Qualify DataFusion with exact input, scope and lineage preservation. Compare alternatives when requirements justify them.",
-      "evidence": []
+      "next_gate": "Qualify workload-scale and remote Arrow transfer, measure materialization cost, and negotiate wider relational fragments. Compare alternatives when requirements justify them.",
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/relational-corpus/RECORD.md"
+        }
+      ]
     },
     "numerical_optimization": {
       "title": "Numerical allocation and optimization",
