@@ -1,5 +1,6 @@
-use compute_offload::budget::{BudgetLedger, BudgetLimits};
+use compute_offload::budget::{BudgetLedger, BudgetLimits, ReservationState};
 use compute_offload::contracts::{EvidenceClass, OperatorName, QualityPolicy, UnitInterval};
+use compute_offload::costs::PricingTable;
 use compute_offload::executors::learned::{BoundInputs, RegistryError};
 use compute_offload::executors::{
     execute_operations_with_planner, ExecutionContext, ExecutionReceipt, ExecutorRegistry,
@@ -243,7 +244,15 @@ fn learned_refusal_after_binding_replans_to_available_host_without_retry() {
     }
     let mut registry = LearnedRegistry::default();
     registry.register(Arc::new(UnboundOnly)).unwrap();
-    let planner = OperationPlanner::new(PlannerConfig::default()).with_learned_registry(registry);
+    let planner = OperationPlanner::new(PlannerConfig {
+        budget: Some(BudgetLimits {
+            max_calls: Some(2),
+            max_concurrent: Some(1),
+            ..BudgetLimits::default()
+        }),
+        ..PlannerConfig::default()
+    })
+    .with_learned_registry(registry);
     let mut source = op();
     source.operation_id = "source".into();
     source.input_key = json!(17);
@@ -265,6 +274,16 @@ fn learned_refusal_after_binding_replans_to_available_host_without_retry() {
     assert_eq!(run.receipts[1].output, json!({"value":17}));
     assert!(run.learned_feedback.is_empty());
     assert!(run.receipts.iter().all(ExecutionReceipt::verify_hash));
+    let budget = run.budget.expect("a configured run snapshots");
+    assert_eq!(
+        budget.reservations.len(),
+        2,
+        "the binding refusal did not dispatch or use either model call"
+    );
+    assert!(budget
+        .reservations
+        .iter()
+        .all(|record| record.state == ReservationState::Reconciled));
 }
 
 #[test]
@@ -464,10 +483,11 @@ impl OperationExecutor for CountingHost {
         ExecutionReceipt::finalize_with_model(
             op,
             ExecutorKind::ExpensiveModel,
-            Some("fixture-frontier".into()),
+            Some("frontier-model".into()),
             CostEstimate {
                 quality: 0.99,
                 prompt_tokens: 1_000.0,
+                completion_tokens: 50.0,
                 ..CostEstimate::default()
             },
             op.input_key.clone(),
@@ -512,7 +532,7 @@ fn model_op(prompt_tokens: f64, quality_floor: f64) -> Operation {
     op.quality_floor = quality_floor;
     op.candidates = vec![PhysicalCandidate::model(
         ExecutorKind::ExpensiveModel,
-        "fixture-frontier",
+        "frontier-model",
         CostEstimate {
             quality: 0.99,
             prompt_tokens,
@@ -710,6 +730,70 @@ fn a_learned_handoff_cannot_reach_the_live_head_beyond_the_host_allowance() {
         "the live head was never charged"
     );
     assert_eq!(totals.in_flight, 0, "no dangling hold after the refusal");
+}
+
+fn assert_learned_handoff_accounts_each_attempt(max_concurrent: Option<u64>) {
+    let learned_runs = Arc::new(AtomicUsize::new(0));
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let planner = learned_planner(
+        0.95,
+        0.2,
+        CostEstimate::default(),
+        &learned_runs,
+        Some(BudgetLimits {
+            max_concurrent,
+            pricing_version: Some("2026-07".into()),
+            ..BudgetLimits::default()
+        }),
+    );
+    let run = execute_operations_with_planner(
+        vec![model_op(1_000.0, 0.8)],
+        None,
+        &planner,
+        &counting_host(&model_calls),
+    );
+
+    assert_eq!(learned_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        model_calls.load(Ordering::SeqCst),
+        1,
+        "a sequential handoff must be able to reserve the model call"
+    );
+    let [learned, fallback] = run.receipts.as_slice() else {
+        panic!("expected a learned receipt and a fallback receipt");
+    };
+    assert_eq!(
+        fallback.output["learned_handoff"]["source_receipt"],
+        learned.receipt_hash
+    );
+    let budget = run.budget.expect("a configured run snapshots");
+    assert_eq!(budget.reservations.len(), 2);
+    for receipt in [learned, fallback] {
+        assert!(receipt.verify_hash());
+        assert!(budget.reservations.iter().any(|record| {
+            record.state == ReservationState::Reconciled
+                && record.receipt_hash.as_ref() == Some(&receipt.receipt_hash)
+                && record.observed == receipt.cost
+        }));
+    }
+    let totals = BudgetLedger::restore(budget).expect("restorable").totals();
+    assert_eq!(totals.observed_prompt_tokens, 1_000.0);
+    assert_eq!(totals.observed_completion_tokens, 50.0);
+    assert_eq!(
+        totals.priced_dollars,
+        PricingTable::seed_2026_07().cost_dollars(fallback.model_id.as_deref(), &fallback.cost)
+    );
+    assert_eq!(totals.in_flight, 0);
+}
+
+#[test]
+fn learned_handoff_accounts_each_attempt_once() {
+    assert_learned_handoff_accounts_each_attempt(None);
+}
+
+#[test]
+fn learned_handoff_can_use_a_single_concurrency_slot() {
+    assert_learned_handoff_accounts_each_attempt(Some(1));
 }
 
 #[test]

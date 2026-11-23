@@ -31,7 +31,9 @@ scores. These are numerical correctness checks, not live calibration evidence.
 
 Counting executors show that a learned estimate cannot bypass the host's
 budget, authorize an unregistered head, or publish a result below a required
-quality floor. The fallback to a model needs its own reservation. Admitting a
-candidate on an estimate does not waive the check on its result;
+quality floor. The runtime settles the learned receipt before reserving the
+fallback, which is charged only to its own hold. If binding rules out the
+learned arm before it runs, its unused reservation is released instead.
+Admitting a candidate on an estimate does not waive the check on its result;
 `PermitDegraded` remains an explicit policy. These are runtime fixtures for
 CO-LEARN-02, not model quality or artifact promotion evidence.

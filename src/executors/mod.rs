@@ -1153,54 +1153,30 @@ impl RunAccumulator {
                 return;
             }
         };
-        let receipt = self.dispatch(&op, step, services, ledger);
-        self.finish_dispatch(&op, receipt, reservation.as_ref(), services.budget, ledger);
-    }
-
-    fn finish_dispatch(
-        &mut self,
-        op: &Operation,
-        receipt: Option<ExecutionReceipt>,
-        reservation: Option<&Reservation>,
-        budget: Option<&BudgetLedger>,
-        ledger: &mut OffloadLedger,
-    ) {
-        if let Some(receipt) = receipt {
-            let receipt = account_dispatch(op, receipt, budget, reservation);
-            self.record(receipt, ledger);
-        } else if let Some(reservation) = reservation {
-            if let Some(budget) = budget {
-                budget
-                    .cancel(reservation)
-                    .expect("reservation belongs to this ledger");
-            }
-        }
-    }
-
-    /// Run the selected arm. Learned arms may hand off or fall back to another
-    /// candidate; those recursive runs share the same budget ledger.
-    fn dispatch(
-        &mut self,
-        op: &Operation,
-        step: &crate::PlannedOperation,
-        services: &RunServices<'_>,
-        ledger: &mut OffloadLedger,
-    ) -> Option<ExecutionReceipt> {
         if !op.requires_local_execution()
             && matches!(step.selected.executor, ExecutorKind::Learned { .. })
         {
-            return self.dispatch_learned(op, step, services, ledger);
+            return self.run_learned(&op, step, services, ledger, reservation);
         }
-        dispatch_registered(op, step, services.registry, services.ctx)
+        if let Some(receipt) = dispatch_registered(&op, step, services.registry, services.ctx) {
+            let receipt = account_dispatch(&op, receipt, services.budget, reservation.as_ref());
+            self.record(receipt, ledger);
+        } else if let Some((budget, reservation)) = services.budget.zip(reservation.as_ref()) {
+            budget
+                .cancel(reservation)
+                .expect("reservation belongs to this ledger");
+        }
     }
 
-    fn dispatch_learned(
+    /// Close the learned attempt before replanning; the fallback owns its own hold.
+    fn run_learned(
         &mut self,
         op: &Operation,
         step: &crate::PlannedOperation,
         services: &RunServices<'_>,
         ledger: &mut OffloadLedger,
-    ) -> Option<ExecutionReceipt> {
+        reservation: Option<Reservation>,
+    ) {
         let RunServices {
             planner,
             registry,
@@ -1219,15 +1195,31 @@ impl RunAccumulator {
                 .fitness
                 .is_some_and(|fitness| fitness + f64::EPSILON < op.quality_floor);
             if !below_floor {
-                return Some(learned_receipt);
+                let receipt = account_dispatch(op, learned_receipt, budget, reservation.as_ref());
+                self.record(receipt, ledger);
+                return;
             }
-            ledger.record_measured(&learned_receipt);
-            self.receipts.push(learned_receipt.clone());
+            // This receipt is handoff evidence, not the terminal operation result.
+            if let Some((budget, reservation)) = budget.zip(reservation.as_ref()) {
+                if let Err(error) = budget.reconcile(reservation, &learned_receipt) {
+                    let receipt =
+                        fail_accounting(op, learned_receipt.executor, budget, reservation, error);
+                    self.record(receipt, ledger);
+                    return;
+                }
+            }
             learned::handoff_input(&mut residual, &learned_receipt);
+            ledger.record_measured(&learned_receipt);
+            self.receipts.push(learned_receipt);
         } else {
             // Binding may invalidate an executor's acceptance predicate.
-            // Replan the bound operation without the refusing executor;
-            // preserve eligibility/quality checks and never retry that arm.
+            // No invocation happened, so return the hold before replanning.
+            if let Some((budget, reservation)) = budget.zip(reservation.as_ref()) {
+                assert!(
+                    budget.release_undispatched(reservation),
+                    "the undispatched learned attempt still owns its reservation"
+                );
+            }
             if let ExecutorKind::Learned { executor_id, .. } = &step.selected.executor {
                 fallback_planner.runtime.registry.unregister(executor_id);
             }
@@ -1245,12 +1237,16 @@ impl RunAccumulator {
         self.resolved_inputs.extend(fallback.resolved_inputs);
         self.learned_feedback.extend(fallback.learned_feedback);
         let mut fallback_receipts = fallback.receipts;
+        // All fallback receipts are already accounted for. Only the terminal
+        // receipt becomes available to downstream dependencies.
         let final_receipt = fallback_receipts.pop();
         for receipt in fallback_receipts {
             ledger.record_measured(&receipt);
             self.receipts.push(receipt);
         }
-        final_receipt
+        if let Some(receipt) = final_receipt {
+            self.record(receipt, ledger);
+        }
     }
 }
 
@@ -1392,12 +1388,20 @@ pub(crate) fn account_dispatch(
         budget.reconcile(reservation, &receipt)?;
         Ok(receipt)
     });
-    accounted.unwrap_or_else(|error| {
-        let _ = budget.cancel(reservation);
-        ExecutionReceipt::error(op, executor, &error.to_string())
-            .with_evidence(vec![EvidenceClass::Unresolved])
-            .with_unobserved_cpu()
-    })
+    accounted.unwrap_or_else(|error| fail_accounting(op, executor, budget, reservation, error))
+}
+
+fn fail_accounting(
+    op: &Operation,
+    executor: ExecutorKind,
+    budget: &BudgetLedger,
+    reservation: &Reservation,
+    error: BudgetError,
+) -> ExecutionReceipt {
+    let _ = budget.cancel(reservation);
+    ExecutionReceipt::error(op, executor, &error.to_string())
+        .with_evidence(vec![EvidenceClass::Unresolved])
+        .with_unobserved_cpu()
 }
 
 /// Apply the explicit quality policy to a produced receipt. `require` with a
