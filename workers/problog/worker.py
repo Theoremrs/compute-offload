@@ -126,10 +126,14 @@ def assess(request):
     if len(result) != 1:
         raise Refused("indeterminate", "one query was asked and %d values came back" % len(result))
     probability = float(next(iter(result.values())))
-    if not 0.0 < probability < 1.0:
+    # A subnormal has already lost significand bits to underflow; it is not the
+    # binary64 value the reply's bit pattern would promise, so it is refused
+    # exactly like a flush to zero.
+    if not sys.float_info.min <= probability < 1.0:
         raise Refused(
             "indeterminate",
-            "the backend returned %r, outside this positive, non-certain model" % probability,
+            "the backend returned %r, which is underflow or outside this positive, "
+            "non-certain model" % probability,
         )
     return {
         "status": "ok",
@@ -157,6 +161,10 @@ def main():
         response = assess(request)
     except Refused as refused:
         response = {"status": refused.status, "detail": refused.detail}
+    except (TypeError, ValueError, KeyError) as error:
+        # A request whose fields have the wrong shape is a bad frame, not a
+        # deployment fault, so it must not read as "unavailable".
+        response = {"status": "indeterminate", "detail": "%s: %s" % (type(error).__name__, error)}
     except Exception as error:  # a traceback never becomes a number
         response = {"status": "unavailable", "detail": "%s: %s" % (type(error).__name__, error)}
     sys.stdout.write(json.dumps(dict(response, protocol=PROTOCOL), allow_nan=False, separators=(",", ":")) + "\n")

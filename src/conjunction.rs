@@ -40,6 +40,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::contracts::SourceId;
@@ -55,7 +56,6 @@ const SEMIRING: &str = "prob";
 
 pub const MAX_SOURCES: usize = 32;
 pub const MAX_ASSERTIONS: usize = 64;
-const MAX_PROGRAM_BYTES: usize = 8_192;
 const MAX_ALLOWANCE: Duration = Duration::from_secs(30);
 
 /// Why there is no probability. Every variant means no backend value was
@@ -179,7 +179,11 @@ impl Backend {
                 )));
             }
         }
-        let deployment = revision(deployment_revision, "deployment")?;
+        // The digest names the host's install, so an unset one is a deployment
+        // matter, not a fault in any declaration.
+        let deployment = revision(deployment_revision).ok_or_else(|| {
+            Error::Unavailable(format!("the deployment revision {UNSET_REVISION}"))
+        })?;
         let command = WorkerCommand::new(&interpreter)
             .arg("-I")
             .arg("-B")
@@ -228,7 +232,8 @@ impl Backend {
                     .into(),
             ));
         }
-        let data_revision = revision(problem.data_revision, "data")?;
+        let data_revision = revision(problem.data_revision)
+            .ok_or_else(|| Error::Invalid(format!("the data revision {UNSET_REVISION}")))?;
         let model = admit(problem)?;
         let request = json!({
             "protocol": CONTRACT,
@@ -239,36 +244,14 @@ impl Backend {
             "latents": model.latents.iter().map(|p| format!("{p:e}")).collect::<Vec<_>>(),
             "assignments": model.assignments,
         });
-        let reply = self.call(&request, allowance)?;
-        let field = |name: &str| -> Result<Value, Error> {
-            reply
-                .get(name)
-                .cloned()
-                .ok_or_else(|| Error::Indeterminate(format!("the reply carries no {name}")))
-        };
-        let probability = field("probability")?.as_f64().ok_or_else(|| {
-            Error::Indeterminate("the reply's probability is not a number".into())
-        })?;
-        if !(0.0 < probability && probability < 1.0) {
-            return Err(Error::Indeterminate(format!(
-                "the backend returned {probability}, outside this positive, non-certain model"
-            )));
-        }
-        // The reply states the value twice, as a number and as its bits. Asking
-        // them to agree is what lets the report promise that the number below is
-        // the number the backend computed, unrounded.
-        let probability_bits = format!("{:016x}", probability.to_bits());
-        if field("probability_bits")? != json!(probability_bits) {
-            return Err(Error::Indeterminate(
-                "the reply's probability does not match its own bit pattern".into(),
-            ));
-        }
+        let reply = read_reply(&self.call(&request, allowance)?, &model)?;
+        let probability = reply.probability;
         // Host-attested deployment facts, plus what the worker said its install
         // actually is: one backend object, no second version gate in Rust.
         let mut backend = self.program.as_object().cloned().ok_or_else(|| {
             Error::Indeterminate("the backend description is not an object".into())
         })?;
-        backend.insert("versions".to_string(), field("versions")?);
+        backend.insert("versions".to_string(), json!(reply.versions));
         Ok(Assessment {
             probability,
             report: json!({
@@ -300,14 +283,14 @@ impl Backend {
                 },
                 "assertions": model.assertions,
                 "model": {
-                    "latents": field("latents")?,
+                    "latents": reply.latents,
                     "emitted_bytes": model.program.len(),
                     "emitted_program": model.program,
-                    "sdd_variables": field("sdd_variables")?,
-                    "sdd_nodes": field("sdd_nodes")?,
+                    "sdd_variables": reply.sdd_variables,
+                    "sdd_nodes": reply.sdd_nodes,
                 },
                 "probability": probability,
-                "probability_bits": probability_bits,
+                "probability_bits": reply.probability_bits,
             }),
         })
     }
@@ -379,17 +362,73 @@ impl Backend {
     }
 }
 
+/// What an `ok` reply must say, parsed once where it enters. Counts are
+/// unsigned and the versions are a name-to-version map, so a reply that is not
+/// shaped like a compile never reaches the receipt.
+#[derive(Debug, Deserialize)]
+struct Reply {
+    probability: f64,
+    probability_bits: String,
+    versions: BTreeMap<String, String>,
+    latents: u64,
+    sdd_variables: u64,
+    sdd_nodes: u64,
+}
+
+/// Accept a worker reply only if it is a normal binary64 probability strictly
+/// inside (0, 1), agrees with its own bit pattern, and describes the model that
+/// was admitted.
+fn read_reply(reply: &Value, model: &Model) -> Result<Reply, Error> {
+    let reply = Reply::deserialize(reply)
+        .map_err(|error| Error::Indeterminate(format!("the reply is malformed: {error}")))?;
+    // A subnormal has already lost significand bits to underflow, so it is not
+    // the full-precision value the report's bit pattern promises. Refusing it
+    // with zero keeps underflow from passing as either evidence or a value.
+    if !(reply.probability.is_normal() && reply.probability < 1.0) {
+        return Err(Error::Indeterminate(format!(
+            "the backend returned {:e}, which is underflow or outside this positive, \
+             non-certain model",
+            reply.probability
+        )));
+    }
+    // The reply states the value twice, as a number and as its bits. Asking
+    // them to agree is what lets the report promise that the number below is
+    // the number the backend computed, unrounded.
+    if reply.probability_bits != format!("{:016x}", reply.probability.to_bits()) {
+        return Err(Error::Indeterminate(
+            "the reply's probability does not match its own bit pattern".into(),
+        ));
+    }
+    if reply.latents != model.latents.len() as u64 {
+        return Err(Error::Indeterminate(format!(
+            "the worker compiled {} latents for a model that admits {}",
+            reply.latents,
+            model.latents.len()
+        )));
+    }
+    Ok(reply)
+}
+
 /// An assessed conjunction: the number, and the one scoped report of what it
-/// stands on. The fields are what a host reads without walking JSON; the report
-/// is the serializable form a receipt carries.
+/// stands on. Built only by [`Backend::assess`], so the number and the report
+/// cannot disagree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Assessment {
-    /// P(all admitted assertions), as the backend computed it.
-    pub probability: f64,
-    pub report: Value,
+    probability: f64,
+    report: Value,
 }
 
 impl Assessment {
+    /// P(all admitted assertions), as the backend computed it.
+    pub fn probability(&self) -> f64 {
+        self.probability
+    }
+
+    /// The serializable record a receipt carries.
+    pub fn report(&self) -> &Value {
+        &self.report
+    }
+
     pub fn model_identity(&self) -> &str {
         self.report["model_identity"].as_str().unwrap_or_default()
     }
@@ -561,13 +600,6 @@ fn admit(problem: &Problem) -> Result<Model, Error> {
         .map(|index| format!("p{index}"))
         .collect();
     program.push_str(&format!("q :- {}.\nquery(q).\n", query.join(",")));
-    if program.len() > MAX_PROGRAM_BYTES {
-        return Err(Error::Invalid(format!(
-            "the emitted model is {} bytes, over this profile's {MAX_PROGRAM_BYTES}-byte \
-             ceiling",
-            program.len()
-        )));
-    }
     Ok(Model {
         latents,
         assignments,
@@ -603,19 +635,20 @@ fn identity(model: &Model, data_revision: &str) -> String {
     }))
 }
 
+const UNSET_REVISION: &str = "must be a real digest of what it names; zero means unset";
+
 /// Bind a revision digest into the report. A zero digest means unset, so it must
-/// never become a valid-looking revision (CO-STAT-01, CO-DATA-02).
-fn revision(value: [u8; 32], what: &str) -> Result<String, Error> {
+/// never become a valid-looking revision (CO-STAT-01, CO-DATA-02); the caller
+/// decides whose fault an unset digest is.
+fn revision(value: [u8; 32]) -> Option<String> {
     if value.iter().all(|byte| *byte == 0) {
-        return Err(Error::Invalid(format!(
-            "the {what} revision must be a real digest of what it names; zero means unset"
-        )));
+        return None;
     }
     let mut text = String::from("sha256:");
     for byte in value {
         text.push_str(&format!("{byte:02x}"));
     }
-    Ok(text)
+    Some(text)
 }
 
 #[cfg(test)]
@@ -649,7 +682,7 @@ mod tests {
     /// The identity a result carries for these declarations.
     fn ident(problem: &Problem) -> String {
         let model = admit(problem).unwrap();
-        identity(&model, &revision(problem.data_revision, "data").unwrap())
+        identity(&model, &revision(problem.data_revision).unwrap())
     }
 
     #[test]
@@ -869,11 +902,12 @@ mod tests {
                 .code(),
             "backend_unavailable"
         );
+        // An unset deployment digest is the host's deployment, not the claims.
         assert_eq!(
             Backend::pinned(shell.clone(), shell.clone(), [0u8; 32])
                 .unwrap_err()
                 .code(),
-            "invalid_declaration_set"
+            "backend_unavailable"
         );
         let backend = Backend::pinned(shell.clone(), shell, DATA).unwrap();
         assert_eq!(backend.backend_identity().len(), 71);
@@ -908,6 +942,66 @@ mod tests {
                 .code(),
             "invalid_declaration_set"
         );
+    }
+
+    fn reply(probability: f64, latents: u64) -> Value {
+        json!({
+            "status": "ok",
+            "versions": {"problog": "2.2.6"},
+            "probability": probability,
+            "probability_bits": format!("{:016x}", probability.to_bits()),
+            "latents": latents,
+            "sdd_variables": 3,
+            "sdd_nodes": 4,
+        })
+    }
+
+    #[test]
+    fn a_well_formed_reply_for_the_admitted_model_is_read() {
+        let model = admit(&fixture(Dependency::IndependentPerUniqueAssertion)).unwrap();
+        let read = read_reply(&reply(0.81, 2), &model).unwrap();
+        assert_eq!(read.probability.to_bits(), 0.81f64.to_bits());
+        assert_eq!(read.sdd_variables, 3);
+        assert_eq!(read.sdd_nodes, 4);
+        assert_eq!(read.versions["problog"], "2.2.6");
+    }
+
+    /// 21 independent priors of 1e-15 multiply to about 1e-315, a subnormal
+    /// whose significand has already lost most of its bits. Such a value is
+    /// underflow, not a binary64 probability, and must not be reported as one.
+    #[test]
+    fn a_subnormal_probability_is_refused_as_underflow() {
+        let model = admit(&fixture(Dependency::IndependentPerUniqueAssertion)).unwrap();
+        let underflow = (0..21).fold(1.0f64, |product, _| product * 1e-15);
+        assert!(underflow > 0.0 && !underflow.is_normal());
+        for value in [underflow, f64::MIN_POSITIVE / 2.0, 0.0, 1.0, f64::NAN] {
+            assert_eq!(
+                read_reply(&reply(value, 2), &model).unwrap_err().code(),
+                "indeterminate",
+                "{value:e}"
+            );
+        }
+        assert!(read_reply(&reply(f64::MIN_POSITIVE, 2), &model).is_ok());
+    }
+
+    /// The receipt repeats what the worker says it compiled, so a reply for a
+    /// different model, or counts that are not counts, carry no value.
+    #[test]
+    fn a_reply_that_does_not_describe_the_admitted_model_is_refused() {
+        let model = admit(&fixture(Dependency::IndependentPerUniqueAssertion)).unwrap();
+        let mut wrong = vec![reply(0.81, 7), reply(0.81, 2), reply(0.81, 2)];
+        wrong[1]["sdd_nodes"] = json!(-1);
+        wrong[2]["versions"] = json!(null);
+        let mut mismatched = reply(0.81, 2);
+        mismatched["probability_bits"] = json!("0");
+        wrong.push(mismatched);
+        for bad in wrong {
+            assert_eq!(
+                read_reply(&bad, &model).unwrap_err().code(),
+                "indeterminate",
+                "{bad}"
+            );
+        }
     }
 
     #[test]

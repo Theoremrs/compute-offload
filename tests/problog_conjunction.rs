@@ -76,8 +76,8 @@ fn one_shared_latent_keeps_one_source_at_one_confidence() {
     let assessment = backend()
         .assess(&fixture(Dependency::SharedLatent), ALLOWANCE)
         .expect("the pinned backend assesses the fixture");
-    assert_eq!(assessment.probability, 0.9);
-    let report = &assessment.report;
+    assert_eq!(assessment.probability(), 0.9);
+    let report = assessment.report();
     assert_eq!(
         report["probability_bits"],
         json!(format!("{:016x}", 0.9f64.to_bits()))
@@ -127,24 +127,24 @@ fn explicit_independence_multiplies_and_repetition_adds_nothing() {
     let single = backend.assess(&once, ALLOWANCE).expect("one pass");
     let repeated = backend.assess(&thrice, ALLOWANCE).expect("the other pass");
 
-    assert_eq!(single.probability, 0.9 * 0.9);
-    assert_eq!(single.report["model"]["latents"], json!(2));
+    assert_eq!(single.probability(), 0.9 * 0.9);
+    assert_eq!(single.report()["model"]["latents"], json!(2));
     // Said three times is still one observation: same latents, same number,
     // same model identity. Only the statement count, which is reporting, moves.
     assert_eq!(
-        repeated.report["probability_bits"],
-        single.report["probability_bits"]
+        repeated.report()["probability_bits"],
+        single.report()["probability_bits"]
     );
-    assert_eq!(repeated.report["model"]["latents"], json!(2));
+    assert_eq!(repeated.report()["model"]["latents"], json!(2));
     assert_eq!(
         repeated.model_identity(),
         single.model_identity(),
         "repetition does not change the model"
     );
-    assert_eq!(repeated.report["assertions"][0]["statements"], json!(3));
-    assert_eq!(single.report["assertions"][0]["statements"], json!(1));
+    assert_eq!(repeated.report()["assertions"][0]["statements"], json!(3));
+    assert_eq!(single.report()["assertions"][0]["statements"], json!(1));
     assert_eq!(
-        repeated.report["assumptions"]["duplication"],
+        repeated.report()["assumptions"]["duplication"],
         json!("one_assertion_per_source_and_proposition")
     );
 }
@@ -163,7 +163,10 @@ fn independence_across_sources_is_declared_not_inferred() {
         data_revision: DATA_REVISION,
     };
     assert_eq!(
-        backend.assess(&two_sources, ALLOWANCE).unwrap().probability,
+        backend
+            .assess(&two_sources, ALLOWANCE)
+            .unwrap()
+            .probability(),
         0.9 * 0.8
     );
 
@@ -218,18 +221,19 @@ fn a_prior_the_backend_cannot_read_is_indeterminate_never_zero() {
 #[test]
 #[ignore = "requires OFFLOAD_PROBLOG_PYTHON in the separately locked environment"]
 fn a_positive_conjunction_that_underflows_is_not_a_negative_result() {
-    let problem = Problem {
-        assertions: (0..24)
-            .map(|index| assertion("s0", &format!("p{index}"), 1e-15))
-            .collect(),
-        ..fixture(Dependency::IndependentPerUniqueAssertion)
-    };
-    let error = backend().assess(&problem, ALLOWANCE).unwrap_err();
-    assert_eq!(error.code(), "indeterminate", "{error}");
-    assert!(
-        error.to_string().contains("positive, non-certain model"),
-        "{error}"
-    );
+    // 24 priors of 1e-15 flush to zero; 21 land in the subnormal range, where
+    // the value has already lost significand bits. Both are underflow.
+    for count in [24, 21] {
+        let problem = Problem {
+            assertions: (0..count)
+                .map(|index| assertion("s0", &format!("p{index}"), 1e-15))
+                .collect(),
+            ..fixture(Dependency::IndependentPerUniqueAssertion)
+        };
+        let error = backend().assess(&problem, ALLOWANCE).unwrap_err();
+        assert_eq!(error.code(), "indeterminate", "{count}: {error}");
+        assert!(error.to_string().contains("underflow"), "{count}: {error}");
+    }
 }
 
 #[test]
@@ -246,7 +250,7 @@ fn backend_failure_stays_typed() {
     assert_eq!(late.code(), "indeterminate", "{late}");
     assert!(late.to_string().contains("allowance"), "{late}");
     assert_eq!(
-        backend.assess(&problem, ALLOWANCE).unwrap().probability,
+        backend.assess(&problem, ALLOWANCE).unwrap().probability(),
         0.9
     );
 
@@ -325,7 +329,7 @@ fn the_report_is_one_scoped_record() {
         data_revision: DATA_REVISION,
     };
     let assessment = backend().assess(&problem, ALLOWANCE).unwrap();
-    let report: &Value = &assessment.report;
+    let report: &Value = assessment.report();
     assert_eq!(
         report.as_object().unwrap().keys().collect::<Vec<_>>(),
         [
@@ -346,7 +350,7 @@ fn the_report_is_one_scoped_record() {
     // shared source's two: the shared latent does not multiply itself twice.
     // Sources are laid out in canonical order, so `sensor.example` holds c0 and
     // `weather.example` the shared c1.
-    assert_eq!(assessment.probability, 0.75 * 0.9);
+    assert_eq!(assessment.probability(), 0.75 * 0.9);
     assert_eq!(report["model"]["latents"], json!(2));
     assert_eq!(
         report["model"]["emitted_program"],
