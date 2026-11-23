@@ -2070,11 +2070,15 @@
         "CO-CAP-02",
         "CO-DATA-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "repeated claims from one source cannot become independent evidence without an explicit model assumption.",
+      "status": "partial",
+      "implementation": ["src/conjunction.rs", "workers/problog/worker.py"],
+      "acceptance_tests": [
+        "tests/problog_conjunction.rs::one_shared_latent_keeps_one_source_at_one_confidence",
+        "tests/problog_conjunction.rs::explicit_independence_multiplies_and_repetition_adds_nothing",
+        "tests/problog_conjunction.rs::independence_across_sources_is_declared_not_inferred"
+      ],
+      "evidence": [{"class": "real_native_backend_integration", "path": "docs/plans/w12-statistics/RECORD.md#installed-backend-evidence"}],
+      "remaining": "The initial positive conjunction profile retains assumptions, model identity and source revision and distinguishes explicit independence from a shared latent. Correlated sources, conditional and causal queries and deployment qualification remain open.",
       "next_gate": "W12 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T30",
@@ -2091,11 +2095,15 @@
         "CO-STAT-01",
         "CO-EVID-01"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "interval type and conditioning assumptions remain visible; an arbitrary confidence score cannot enter a probability model as calibrated evidence.",
+      "status": "partial",
+      "implementation": ["src/conjunction.rs", "workers/problog/worker.py"],
+      "acceptance_tests": [
+        "tests/problog_conjunction.rs::the_report_is_one_scoped_record",
+        "tests/problog_conjunction.rs::a_prior_the_backend_cannot_read_is_indeterminate_never_zero",
+        "tests/problog_conjunction.rs::a_positive_conjunction_that_underflows_is_not_a_negative_result"
+      ],
+      "evidence": [{"class": "real_native_backend_integration", "path": "docs/plans/w12-statistics/RECORD.md#installed-backend-evidence"}],
+      "remaining": "The profile reports uncalibrated priors and floating arithmetic, and refuses a changed prior or underflow instead of asserting a negative. It does not estimate conditioned probabilities, calibrated statistical uncertainty, intervals or Monte Carlo error.",
       "next_gate": "W12 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T30",
@@ -3963,8 +3971,11 @@
       "acceptance_cases": [
         "T30"
       ],
-      "next_gate": "Evaluate dependency-aware inference over uncertain logical facts and use a backend whose semantics meet the workload.",
-      "evidence": []
+      "next_gate": "Qualify conditional and correlated-source workloads beyond the initial ProbLog conjunction profile.",
+      "evidence": [{
+        "class": "real_native_backend_integration",
+        "path": "docs/plans/w12-statistics/RECORD.md"
+      }]
     },
     "statistical_inference_and_prediction": {
       "title": "Statistical inference and prediction",

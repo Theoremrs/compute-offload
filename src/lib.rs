@@ -17,6 +17,7 @@ pub mod budget_tree;
 pub mod cache;
 pub mod capabilities;
 mod child;
+pub mod conjunction;
 pub mod context;
 pub mod contracts;
 pub mod corpus;
