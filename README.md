@@ -64,6 +64,10 @@ The harness in [`bench/`](bench) compares two configurations on the same queries
 A sends each whole query to the model. B runs the planner and CPU executors and
 calls the model only for writing.
 
+`run` and `curves` support `mock` (the default), `runpod`, `openai`, and
+`anthropic`. Unsupported names, including `theorem-proxy`, are rejected before
+any benchmark runs; this harness does not verify native Theorem proxy receipts.
+
 The benchmark's chart renderer uses system font libraries. On Debian/Ubuntu,
 install `pkg-config libfreetype6-dev libfontconfig1-dev` before building the
 benchmark. The core library does not require these chart dependencies.

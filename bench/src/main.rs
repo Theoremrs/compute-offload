@@ -636,7 +636,11 @@ fn build_provider(name: &str) -> Box<dyn Provider> {
                 grader: grade_pairs,
             })
         }
-        _ => Box::new(MockProvider),
+        "mock" => Box::new(MockProvider),
+        _ => {
+            eprintln!("unsupported provider {name:?}; choose mock, runpod, openai, or anthropic");
+            std::process::exit(2);
+        }
     }
 }
 
@@ -684,14 +688,18 @@ fn main() {
             .unwrap_or_else(|| default.to_string())
     };
     let has = |name: &str| -> bool { args.iter().any(|a| a == name) };
+    let provider_name = || match args.iter().position(|arg| arg == "--provider") {
+        Some(index) => args.get(index + 1).map_or("", String::as_str),
+        None => "mock",
+    };
 
     match command {
         "run" => {
-            let provider_name = flag("--provider", "mock");
+            let provider_name = provider_name();
+            let provider = build_provider(provider_name);
             let date = flag("--date", "mock");
             let seeds = parse_u64_list(&flag("--seeds", ""), &DEFAULT_SEEDS);
-            let watermark = small_n_gate(&provider_name, &seeds, has("--allow-small-n"));
-            let provider = build_provider(&provider_name);
+            let watermark = small_n_gate(provider_name, &seeds, has("--allow-small-n"));
             let results = run_benchmark(
                 provider.as_ref(),
                 &seeds,
@@ -708,13 +716,13 @@ fn main() {
             println!("\n{}", render_table(&value));
         }
         "curves" => {
-            let provider_name = flag("--provider", "mock");
+            let provider_name = provider_name();
+            let provider = build_provider(provider_name);
             let seeds = parse_u64_list(&flag("--seeds", ""), &DEFAULT_SEEDS);
             let ks = parse_usize_list(&flag("--ks", ""), &[2, 3, 4, 6, 8]);
             let ns = parse_usize_list(&flag("--ns", ""), &[50, 200, 1000]);
             let bs = parse_usize_list(&flag("--bs", ""), &[2, 4]);
-            let _ = small_n_gate(&provider_name, &seeds, has("--allow-small-n"));
-            let provider = build_provider(&provider_name);
+            let _ = small_n_gate(provider_name, &seeds, has("--allow-small-n"));
             let out_dir = manifest_dir().join("out");
             let rows = run_curves(provider.as_ref(), &ks, &ns, &bs, &seeds, &out_dir);
             let csv = out_dir.join("curves.csv");
