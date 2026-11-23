@@ -55,8 +55,10 @@ Run `cargo test --locked --no-default-features --test polyglot_values -- --ignor
 to exercise a Python stdlib host against the public Rust numeric and neutral
 result contracts. Python independently checks a large integer and rational
 result, and verifies the scale and residual of a bounded decimal report. The
-Rust validator receives Python-authored envelopes that preserve explicit
-null, omitted fields, false, exact zero, empty output and Unicode. A generic
+Rust validator receives envelopes Python serialized from its own computed
+amounts. Their explicit null, omitted fields, false, exact zero, empty output
+and Unicode come from the Rust request, so they show that Python's `json`
+preserves each through a round trip, not that Python produced them. A generic
 JSON number is refused where the fixture schema declares exact text.
 
 The test is opt-in so the normal Rust test run needs no interpreter. It

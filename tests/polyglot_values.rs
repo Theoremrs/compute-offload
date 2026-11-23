@@ -264,8 +264,11 @@ fn a_python_host_checks_exact_values_and_authors_a_neutral_result() {
     // What a generic number would have cost, stated by the non-Rust host.
     let large = by_id(&host["oracle"], "large_integer");
     assert_eq!(large["exact"], json!("9007199254740993"));
-    assert!(
-        large["double"].is_string() && large["double"] != large["exact"],
+    // 2^53 + 1 is the first integer a binary64 cannot hold; Python's own
+    // float() rounds it down to 2^53, and that rename is what is reported.
+    assert_eq!(
+        large["double"],
+        json!("9007199254740992.0"),
         "no double rename reported for a value past the exact-integer range: {large}"
     );
     assert_eq!(
