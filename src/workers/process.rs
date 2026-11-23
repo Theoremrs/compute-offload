@@ -79,6 +79,33 @@ impl WorkerCommand {
             .map_err(|_| TransportError::InvalidFrame("non-UTF-8 output".into()))
     }
 
+    /// Exchange exactly one JSON frame each way: send an already-encoded
+    /// request, read one reply, then require stdout EOF and a clean exit before
+    /// the reply is returned. A second frame is `UnexpectedOutput`, none is
+    /// `UnexpectedEof`. The caller encodes first with [`encode`], so a request
+    /// that cannot be framed is refused before any process starts.
+    pub(crate) fn exchange<Reply: DeserializeOwned>(
+        &self,
+        frame: Vec<u8>,
+        timeout: Duration,
+    ) -> WorkerResult<Reply> {
+        let mut process = self.start(timeout)?;
+        let sent = process.send_encoded(frame);
+        if matches!(sent, Err(TransportError::Timeout)) {
+            return Err(TransportError::Timeout);
+        }
+        let reply = process.receive();
+        // A worker that exits before reading closes the pipe under the write.
+        // Prefer its explicit failure status to the write error, as run_text does.
+        if let Err(exit @ TransportError::Exit(_)) = reply {
+            return Err(exit);
+        }
+        sent?;
+        let reply = reply?;
+        process.finish()?;
+        Ok(reply)
+    }
+
     pub(super) fn start(&self, timeout: Duration) -> Result<WorkerProcess, TransportError> {
         if !self.program.is_absolute() {
             return Err(TransportError::InvalidCommand);
@@ -305,7 +332,7 @@ fn read_frame(reader: &mut impl BufRead) -> WorkerResult<Option<Vec<u8>>> {
     }
 }
 
-pub(super) fn encode(frame: &impl Serialize) -> WorkerResult<Vec<u8>> {
+pub(crate) fn encode(frame: &impl Serialize) -> WorkerResult<Vec<u8>> {
     let mut output = FrameBuffer::default();
     serde_json::to_writer(&mut output, frame).map_err(|_| {
         if output.overflow {

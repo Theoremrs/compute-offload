@@ -30,7 +30,8 @@ use crate::graph::stable_hash;
 
 use attempt::LockedAttempt;
 use inference::{InferenceRun, Purpose};
-use process::{encode, WorkerProcess};
+pub(crate) use process::encode;
+use process::WorkerProcess;
 
 const PROTOCOL: u8 = 1;
 const FILTER: &str = "semantic_filter";

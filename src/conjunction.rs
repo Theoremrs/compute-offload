@@ -58,51 +58,109 @@ pub const MAX_SOURCES: usize = 32;
 pub const MAX_ASSERTIONS: usize = 64;
 const MAX_ALLOWANCE: Duration = Duration::from_secs(30);
 
-/// Why there is no probability. Every variant means no backend value was
+/// Why there is no probability. Every kind means no backend value was
 /// accepted; they differ in what a host should do next.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Error {
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum ErrorKind {
     /// The declaration set is not admissible. Raised before any process is
     /// dispatched, so a refusal never consumes a compile allowance.
-    Invalid(String),
+    InvalidDeclarationSet,
     /// A dependency model this profile recognises but does not compile, refused
     /// rather than approximated by the nearest supported one.
-    Unsupported(String),
+    UnsupportedSemantics,
     /// No usable pinned deployment, or the worker reports its install is outside
     /// the pin it was qualified against. Says nothing about the claims.
-    Unavailable(String),
+    BackendUnavailable,
     /// A backend ran and produced nothing reportable: late, malformed, or a
     /// reply that is not a probability for the model that was admitted.
-    Indeterminate(String),
+    Indeterminate,
+}
+
+impl ErrorKind {
+    /// The stable wire code for this kind.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::InvalidDeclarationSet => "invalid_declaration_set",
+            Self::UnsupportedSemantics => "unsupported_semantics",
+            Self::BackendUnavailable => "backend_unavailable",
+            Self::Indeterminate => "indeterminate",
+        }
+    }
+}
+
+/// A refusal: its kind, a human-readable detail, and the transport failure
+/// behind it when there was one, kept as [`std::error::Error::source`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Error {
+    kind: ErrorKind,
+    detail: String,
+    source: Option<TransportError>,
 }
 
 impl Error {
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Invalid(_) => "invalid_declaration_set",
-            Self::Unsupported(_) => "unsupported_semantics",
-            Self::Unavailable(_) => "backend_unavailable",
-            Self::Indeterminate(_) => "indeterminate",
+    fn new(kind: ErrorKind, detail: String) -> Self {
+        Self {
+            kind,
+            detail,
+            source: None,
         }
+    }
+
+    fn invalid(detail: String) -> Self {
+        Self::new(ErrorKind::InvalidDeclarationSet, detail)
+    }
+
+    fn unsupported(detail: String) -> Self {
+        Self::new(ErrorKind::UnsupportedSemantics, detail)
+    }
+
+    fn unavailable(detail: String) -> Self {
+        Self::new(ErrorKind::BackendUnavailable, detail)
+    }
+
+    fn indeterminate(detail: String) -> Self {
+        Self::new(ErrorKind::Indeterminate, detail)
+    }
+
+    fn caused_by(mut self, source: TransportError) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    pub fn code(&self) -> &'static str {
+        self.kind.code()
+    }
+
+    /// The transport failure behind this refusal, typed.
+    pub fn transport(&self) -> Option<&TransportError> {
+        self.source.as_ref()
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid(message) => write!(formatter, "invalid declaration set: {message}"),
-            Self::Unsupported(message) => write!(formatter, "unsupported semantics: {message}"),
-            Self::Unavailable(message) => {
-                write!(formatter, "ProbLog backend unavailable: {message}")
-            }
-            Self::Indeterminate(message) => {
-                write!(formatter, "no probability assessed: {message}")
-            }
-        }
+        let prefix = match self.kind {
+            ErrorKind::InvalidDeclarationSet => "invalid declaration set",
+            ErrorKind::UnsupportedSemantics => "unsupported semantics",
+            ErrorKind::BackendUnavailable => "ProbLog backend unavailable",
+            ErrorKind::Indeterminate => "no probability assessed",
+        };
+        write!(formatter, "{prefix}: {}", self.detail)
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_ref()
+            .map(|source| source as &(dyn std::error::Error + 'static))
+    }
+}
 
 /// How one source's own assertions relate to each other.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -174,7 +232,7 @@ impl Backend {
     ) -> Result<Self, Error> {
         for (what, path) in [("interpreter", &interpreter), ("adapter", &adapter)] {
             if !path.is_absolute() || !path.is_file() {
-                return Err(Error::Unavailable(format!(
+                return Err(Error::unavailable(format!(
                     "the {what} must be an existing absolute path the host trusts"
                 )));
             }
@@ -182,7 +240,7 @@ impl Backend {
         // The digest names the host's install, so an unset one is a deployment
         // matter, not a fault in any declaration.
         let deployment = revision(deployment_revision).ok_or_else(|| {
-            Error::Unavailable(format!("the deployment revision {UNSET_REVISION}"))
+            Error::unavailable(format!("the deployment revision {UNSET_REVISION}"))
         })?;
         let command = WorkerCommand::new(&interpreter)
             .arg("-I")
@@ -218,14 +276,14 @@ impl Backend {
     /// return the conjunction's probability with the record it stands on.
     pub fn assess(&self, problem: &Problem, allowance: Duration) -> Result<Assessment, Error> {
         if allowance < Duration::from_millis(1) || allowance > MAX_ALLOWANCE {
-            return Err(Error::Invalid(format!(
+            return Err(Error::invalid(format!(
                 "the compile allowance must be in 1..={} ms, got {} ms",
                 MAX_ALLOWANCE.as_millis(),
                 allowance.as_millis()
             )));
         }
         if !problem.independent_across_sources {
-            return Err(Error::Unsupported(
+            return Err(Error::unsupported(
                 "correlated sources are outside this profile: it compiles one latent per \
                  source and independence between sources, and will not treat a declared \
                  correlation as independence"
@@ -233,7 +291,7 @@ impl Backend {
             ));
         }
         let data_revision = revision(problem.data_revision)
-            .ok_or_else(|| Error::Invalid(format!("the data revision {UNSET_REVISION}")))?;
+            .ok_or_else(|| Error::invalid(format!("the data revision {UNSET_REVISION}")))?;
         let model = admit(problem)?;
         let request = json!({
             "protocol": CONTRACT,
@@ -249,7 +307,7 @@ impl Backend {
         // Host-attested deployment facts, plus what the worker said its install
         // actually is: one backend object, no second version gate in Rust.
         let mut backend = self.program.as_object().cloned().ok_or_else(|| {
-            Error::Indeterminate("the backend description is not an object".into())
+            Error::indeterminate("the backend description is not an object".into())
         })?;
         backend.insert("versions".to_string(), json!(reply.versions));
         Ok(Assessment {
@@ -295,49 +353,31 @@ impl Backend {
         })
     }
 
-    /// One JSON line in, one JSON line out, stdout EOF and a clean exit before
-    /// any result is interpreted.
+    /// One JSON frame in, one out, stdout EOF and a clean exit before any
+    /// result is interpreted. Framing happens before the process starts, so a
+    /// model too large for the transport is refused without dispatch.
     fn call(&self, request: &Value, allowance: Duration) -> Result<Value, Error> {
-        let script = serde_json::to_string(request).map_err(|error| {
-            Error::Indeterminate(format!("the request is not encodable: {error}"))
+        let frame = crate::workers::encode(request).map_err(|error| {
+            Error::invalid("the emitted model cannot be framed for the transport".into())
+                .caused_by(error)
         })?;
-        if script.len() + 1 > crate::contracts::MAX_CONTROL_BYTES {
-            return Err(Error::Invalid(
-                "the emitted model exceeds the transport's control-frame bound".into(),
-            ));
-        }
-        let stdout = match self.command.run_text(&format!("{script}\n"), allowance) {
-            Ok(stdout) => stdout,
-            // A deadline stays a deadline: it says nothing about the model.
-            Err(TransportError::Timeout) => {
-                return Err(Error::Indeterminate(format!(
+        let reply: Value = self.command.exchange(frame, allowance).map_err(|error| {
+            match error {
+                // A deadline stays a deadline: it says nothing about the model.
+                TransportError::Timeout => Error::indeterminate(format!(
                     "the worker exceeded its {} ms allowance before returning a value",
                     allowance.as_millis()
-                )))
+                )),
+                // A backend that never started is a deployment matter.
+                TransportError::Spawn(_) | TransportError::InvalidCommand => {
+                    Error::unavailable("could not start the worker".into())
+                }
+                _ => Error::indeterminate("the worker exchange failed".into()),
             }
-            // A backend that never started is a deployment matter.
-            Err(TransportError::Spawn(reason)) => {
-                return Err(Error::Unavailable(format!(
-                    "could not start the worker: {reason}"
-                )))
-            }
-            Err(error) => return Err(Error::Indeterminate(format!("worker transport: {error}"))),
-        };
-        let mut lines = stdout.lines();
-        let Some(line) = lines.next() else {
-            return Err(Error::Indeterminate(
-                "the worker exited without a reply frame".into(),
-            ));
-        };
-        if lines.next().is_some() {
-            return Err(Error::Indeterminate(
-                "the worker wrote more than one reply frame".into(),
-            ));
-        }
-        let reply: Value = serde_json::from_str(line)
-            .map_err(|error| Error::Indeterminate(format!("the reply is not JSON: {error}")))?;
+            .caused_by(error)
+        })?;
         if reply.get("protocol") != Some(&json!(CONTRACT)) {
-            return Err(Error::Indeterminate(format!(
+            return Err(Error::indeterminate(format!(
                 "the reply protocol {:?} is not {CONTRACT}",
                 reply.get("protocol")
             )));
@@ -351,13 +391,13 @@ impl Backend {
         };
         match reply.get("status").and_then(Value::as_str) {
             Some("ok") => Ok(reply),
-            Some("unsupported") => Err(Error::Unsupported(reason(&reply))),
-            Some("unavailable") => Err(Error::Unavailable(reason(&reply))),
-            Some(other) => Err(Error::Indeterminate(format!(
+            Some("unsupported") => Err(Error::unsupported(reason(&reply))),
+            Some("unavailable") => Err(Error::unavailable(reason(&reply))),
+            Some(other) => Err(Error::indeterminate(format!(
                 "worker status {other}: {}",
                 reason(&reply)
             ))),
-            None => Err(Error::Indeterminate("the reply carries no status".into())),
+            None => Err(Error::indeterminate("the reply carries no status".into())),
         }
     }
 }
@@ -380,12 +420,12 @@ struct Reply {
 /// was admitted.
 fn read_reply(reply: &Value, model: &Model) -> Result<Reply, Error> {
     let reply = Reply::deserialize(reply)
-        .map_err(|error| Error::Indeterminate(format!("the reply is malformed: {error}")))?;
+        .map_err(|error| Error::indeterminate(format!("the reply is malformed: {error}")))?;
     // A subnormal has already lost significand bits to underflow, so it is not
     // the full-precision value the report's bit pattern promises. Refusing it
     // with zero keeps underflow from passing as either evidence or a value.
     if !(reply.probability.is_normal() && reply.probability < 1.0) {
-        return Err(Error::Indeterminate(format!(
+        return Err(Error::indeterminate(format!(
             "the backend returned {:e}, which is underflow or outside this positive, \
              non-certain model",
             reply.probability
@@ -395,12 +435,12 @@ fn read_reply(reply: &Value, model: &Model) -> Result<Reply, Error> {
     // them to agree is what lets the report promise that the number below is
     // the number the backend computed, unrounded.
     if reply.probability_bits != format!("{:016x}", reply.probability.to_bits()) {
-        return Err(Error::Indeterminate(
+        return Err(Error::indeterminate(
             "the reply's probability does not match its own bit pattern".into(),
         ));
     }
     if reply.latents != model.latents.len() as u64 {
-        return Err(Error::Indeterminate(format!(
+        return Err(Error::indeterminate(format!(
             "the worker compiled {} latents for a model that admits {}",
             reply.latents,
             model.latents.len()
@@ -449,13 +489,13 @@ struct Model {
 /// here touches a backend, so every refusal is reachable before a process exists.
 fn admit(problem: &Problem) -> Result<Model, Error> {
     if problem.sources.is_empty() || problem.sources.len() > MAX_SOURCES {
-        return Err(Error::Invalid(format!(
+        return Err(Error::invalid(format!(
             "1..={MAX_SOURCES} source declarations, got {}",
             problem.sources.len()
         )));
     }
     if problem.assertions.is_empty() || problem.assertions.len() > MAX_ASSERTIONS {
-        return Err(Error::Invalid(format!(
+        return Err(Error::invalid(format!(
             "1..={MAX_ASSERTIONS} assertions, got {}",
             problem.assertions.len()
         )));
@@ -463,7 +503,7 @@ fn admit(problem: &Problem) -> Result<Model, Error> {
     let mut declared: BTreeMap<&SourceId, Dependency> = BTreeMap::new();
     for (source, dependency) in &problem.sources {
         if declared.insert(source, *dependency).is_some() {
-            return Err(Error::Invalid(format!(
+            return Err(Error::invalid(format!(
                 "source `{}` is declared twice; one dependency model per source, stated once",
                 source.as_str()
             )));
@@ -476,7 +516,7 @@ fn admit(problem: &Problem) -> Result<Model, Error> {
     let mut unique: BTreeMap<(&SourceId, &SourceId), Stated> = BTreeMap::new();
     for assertion in &problem.assertions {
         if !declared.contains_key(&assertion.source) {
-            return Err(Error::Invalid(format!(
+            return Err(Error::invalid(format!(
                 "source `{}` states proposition `{}` but declares no dependency model; \
                  independence is never a default",
                 assertion.source.as_str(),
@@ -486,7 +526,7 @@ fn admit(problem: &Problem) -> Result<Model, Error> {
         // Boundary priors are out of scope. All admitted conjunctions have a
         // mathematically positive probability strictly below one.
         if !(assertion.prior.is_finite() && 0.0 < assertion.prior && assertion.prior < 1.0) {
-            return Err(Error::Invalid(format!(
+            return Err(Error::invalid(format!(
                 "the prior for `{}`/`{}` must be finite and strictly between 0 and 1, got {}",
                 assertion.source.as_str(),
                 assertion.proposition.as_str(),
@@ -509,7 +549,7 @@ fn admit(problem: &Problem) -> Result<Model, Error> {
                 stated.statements += 1;
             }
             Some(stated) => {
-                return Err(Error::Invalid(format!(
+                return Err(Error::invalid(format!(
                     "source `{}` states proposition `{}` with different priors, {} and {}; \
                      one key is one assertion, so a conflicting prior is refused",
                     assertion.source.as_str(),
@@ -532,7 +572,7 @@ fn admit(problem: &Problem) -> Result<Model, Error> {
             .filter(|((key_source, _), _)| key_source == source)
             .collect();
         if keys.is_empty() {
-            return Err(Error::Invalid(format!(
+            return Err(Error::invalid(format!(
                 "source `{}` declares {} but asserts nothing; an unused declaration is an \
                  assumption with no model behind it",
                 source.as_str(),
@@ -546,7 +586,7 @@ fn admit(problem: &Problem) -> Result<Model, Error> {
                 .iter()
                 .find(|(_, stated)| stated.prior.to_bits() != shared.to_bits())
             {
-                return Err(Error::Invalid(format!(
+                return Err(Error::invalid(format!(
                     "source `{}` declares a shared latent but states {} for `{}` and {} for \
                      `{}`; one latent holds one probability",
                     source.as_str(),
@@ -942,6 +982,57 @@ mod tests {
                 .code(),
             "invalid_declaration_set"
         );
+    }
+
+    fn backend_running(program: &str, script: &str) -> Backend {
+        Backend {
+            command: WorkerCommand::new(program).arg("-c").arg(script),
+            program: json!({}),
+            identity: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_transport_failure_keeps_its_kind_and_its_typed_source() {
+        use std::error::Error as _;
+        let request = json!({"protocol": CONTRACT});
+        let cases = [
+            (
+                backend_running("/bin/sh", "sleep 5"),
+                ErrorKind::Indeterminate,
+                TransportError::Timeout,
+            ),
+            (
+                backend_running("/nonexistent/problog-python", ""),
+                ErrorKind::BackendUnavailable,
+                TransportError::Spawn(String::new()),
+            ),
+            (
+                backend_running("/bin/sh", "read line; echo '{}'; echo '{}'"),
+                ErrorKind::Indeterminate,
+                TransportError::UnexpectedOutput,
+            ),
+        ];
+        for (backend, kind, transport) in cases {
+            let error = backend
+                .call(&request, Duration::from_millis(300))
+                .unwrap_err();
+            assert_eq!(error.kind(), kind, "{error}");
+            let kept = error.transport().expect("the transport error is kept");
+            assert_eq!(
+                std::mem::discriminant(kept),
+                std::mem::discriminant(&transport),
+                "{kept:?}"
+            );
+            assert!(error.source().is_some());
+        }
+        let oversized = json!({"blob": "x".repeat(crate::contracts::MAX_CONTROL_BYTES)});
+        let error = backend_running("/nonexistent/never-started", "")
+            .call(&oversized, Duration::from_millis(300))
+            .unwrap_err();
+        // Refused while framing, before a process could be spawned.
+        assert_eq!(error.kind(), ErrorKind::InvalidDeclarationSet, "{error}");
+        assert_eq!(error.transport(), Some(&TransportError::FrameTooLarge));
     }
 
     fn reply(probability: f64, latents: u64) -> Value {
