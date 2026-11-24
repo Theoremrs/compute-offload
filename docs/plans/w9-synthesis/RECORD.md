@@ -134,7 +134,9 @@ typed request and report semantics instead of duplicating them.
   dispatch, request canonicalisation and refusals, a bound interval reaching the
   solver, and the `unknown`/`timeout`/`protocol_failure`/`transport_failure`/
   `invalid_candidate` branches on a native process fixture that reads its script
-  to EOF like cvc5.
+  to EOF like cvc5. A concurrent Linux run hit `ETXTBSY` at the fixture's
+  version probe. The unit and integration fixtures both bound retries for
+  that specific spawn race; real solver calls are not retried.
 - `OFFLOAD_TEST_CVC5=/usr/bin/cvc5 cargo test --locked --no-default-features
   --test w9_unary_synthesis -- --ignored`: real cvc5 1.0.3 through the public
   registry — a proved `solution` at `i64` extrema and on a narrow interval, a
