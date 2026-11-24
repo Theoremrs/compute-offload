@@ -12,7 +12,6 @@
 //! `spec/decompose-contract.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -106,105 +105,46 @@ Prefer exact kinds over neural_synthesis whenever the work is symbolic."#;
 
 /// A typed rejection from [`validate_operation_dag`]. Serializable so it rides a
 /// receipt or an API response as a diagnostic.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case", tag = "error", content = "detail")]
 pub enum DecomposeError {
+    #[error("emission must be a JSON object")]
     NotAnObject,
+    #[error("emission is missing the 'operations' field")]
     MissingOperations,
+    #[error("'operations' must be an array")]
     OperationsNotArray,
+    #[error("'operations' must not be empty")]
     EmptyOperations,
-    InvalidOperation {
-        index: usize,
-        reason: String,
-    },
-    MissingOperationId {
-        index: usize,
-    },
-    UnknownKind {
-        index: usize,
-        kind: String,
-    },
-    QualityFloorOutOfRange {
-        operation_id: String,
-        floor: f64,
-    },
-    DuplicateOperationId {
-        operation_id: String,
-    },
+    #[error("operation {index} is invalid: {reason}")]
+    InvalidOperation { index: usize, reason: String },
+    #[error("operation {index} is missing a non-empty operation_id")]
+    MissingOperationId { index: usize },
+    #[error("operation {index} has unknown kind '{kind}'")]
+    UnknownKind { index: usize, kind: String },
+    #[error("operation '{operation_id}' has quality_floor {floor} outside [0,1]")]
+    QualityFloorOutOfRange { operation_id: String, floor: f64 },
+    #[error("duplicate operation_id '{operation_id}'")]
+    DuplicateOperationId { operation_id: String },
+    #[error("operation '{operation_id}' depends on unknown '{dependency}'")]
     UnknownDependency {
         operation_id: String,
         dependency: String,
     },
+    #[error("operation '{operation_id}' has invalid binding at '{pointer}': {reason}")]
     InvalidBinding {
         operation_id: String,
         pointer: String,
         reason: String,
     },
+    #[error("operation '{operation_id}' binds from unknown '{target}'")]
     UnknownBindingTarget {
         operation_id: String,
         target: String,
     },
-    DependencyCycle {
-        involved: Vec<String>,
-    },
+    #[error("dependency cycle involving {}", .involved.join(", "))]
+    DependencyCycle { involved: Vec<String> },
 }
-
-impl fmt::Display for DecomposeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotAnObject => write!(f, "emission must be a JSON object"),
-            Self::MissingOperations => write!(f, "emission is missing the 'operations' field"),
-            Self::OperationsNotArray => write!(f, "'operations' must be an array"),
-            Self::EmptyOperations => write!(f, "'operations' must not be empty"),
-            Self::InvalidOperation { index, reason } => {
-                write!(f, "operation {index} is invalid: {reason}")
-            }
-            Self::MissingOperationId { index } => {
-                write!(f, "operation {index} is missing a non-empty operation_id")
-            }
-            Self::UnknownKind { index, kind } => {
-                write!(f, "operation {index} has unknown kind '{kind}'")
-            }
-            Self::QualityFloorOutOfRange {
-                operation_id,
-                floor,
-            } => write!(
-                f,
-                "operation '{operation_id}' has quality_floor {floor} outside [0,1]"
-            ),
-            Self::DuplicateOperationId { operation_id } => {
-                write!(f, "duplicate operation_id '{operation_id}'")
-            }
-            Self::UnknownDependency {
-                operation_id,
-                dependency,
-            } => write!(
-                f,
-                "operation '{operation_id}' depends on unknown '{dependency}'"
-            ),
-            Self::InvalidBinding {
-                operation_id,
-                pointer,
-                reason,
-            } => write!(
-                f,
-                "operation '{operation_id}' has invalid binding at '{pointer}': {reason}"
-            ),
-            Self::UnknownBindingTarget {
-                operation_id,
-                target,
-            } => write!(
-                f,
-                "operation '{operation_id}' binds from unknown '{target}'"
-            ),
-            Self::DependencyCycle { involved } => {
-                write!(f, "dependency cycle involving {}", involved.join(", "))
-            }
-        }
-    }
-}
-
-impl std::error::Error for DecomposeError {}
 
 /// Validate an LLM-emitted operation DAG into typed [`Operation`]s.
 ///
