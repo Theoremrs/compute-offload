@@ -233,17 +233,7 @@ impl<'a> InferenceRun<'a> {
     }
 
     fn model_for(&self, request: &CompletionRequest) -> Result<&WorkerModel, WorkerError> {
-        if request.messages.is_empty()
-            || request.messages.len() > 64
-            || !(1..=MAX_COMPLETION_TOKENS).contains(&request.max_tokens)
-            || request
-                .temperature
-                .is_some_and(|value| !(0.0..=2.0).contains(&value))
-        {
-            return Err(WorkerError::InvalidCall(
-                "unsupported completion limits".into(),
-            ));
-        }
+        check_completion_limits(request)?;
         let model = self
             .models
             .iter()
@@ -251,6 +241,13 @@ impl<'a> InferenceRun<'a> {
             .ok_or_else(|| {
                 WorkerError::InferenceRejected("model alias is outside the host grant".into())
             })?;
+        self.check_metering(model)?;
+        Ok(model)
+    }
+
+    /// The budget can meter this route: it measures tokens, never GPU time,
+    /// and a dollar limit needs an admitted price.
+    fn check_metering(&self, model: &WorkerModel) -> Result<(), WorkerError> {
         let price = self.budget.model_price(&model.model_id);
         if self.budget.limits().max_gpu_seconds.is_some()
             || price.is_some_and(|rate| rate.gpu_per_second != 0.0)
@@ -264,7 +261,7 @@ impl<'a> InferenceRun<'a> {
                 "dollar-limited route has no admitted price".into(),
             ));
         }
-        Ok(model)
+        Ok(())
     }
 
     fn observe(
@@ -365,6 +362,21 @@ fn time_left(deadline: Instant) -> Result<Duration, WorkerError> {
         .ok_or(WorkerError::Transport(super::TransportError::Timeout))
 }
 
+fn check_completion_limits(request: &CompletionRequest) -> Result<(), WorkerError> {
+    if request.messages.is_empty()
+        || request.messages.len() > 64
+        || !(1..=MAX_COMPLETION_TOKENS).contains(&request.max_tokens)
+        || request
+            .temperature
+            .is_some_and(|value| !(0.0..=2.0).contains(&value))
+    {
+        return Err(WorkerError::InvalidCall(
+            "unsupported completion limits".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +401,190 @@ mod tests {
         ) -> Result<Value, String> {
             Ok(json!({"usage": {"prompt_tokens": 20, "completion_tokens": 80}}))
         }
+    }
+
+    fn model(alias: &str, model_id: &str) -> WorkerModel {
+        WorkerModel {
+            alias: alias.into(),
+            model_id: model_id.into(),
+        }
+    }
+
+    fn completion(alias: &str) -> CompletionRequest {
+        CompletionRequest {
+            model: alias.into(),
+            messages: vec![ChatMessage {
+                role: ChatRole::User,
+                content: "check".into(),
+            }],
+            max_tokens: 64,
+            temperature: None,
+        }
+    }
+
+    fn model_for(limits: BudgetLimits, request: &CompletionRequest) -> Result<String, WorkerError> {
+        let budget = BudgetLedger::new(limits);
+        let models = [
+            model("cheap", "cheap-model"),
+            model("gpu", "moe-small-active-runpod"),
+            model("unpriced", "example/unpriced"),
+        ];
+        let run = InferenceRun::new(&budget, &OverCap, &models, "attempt", "filter", None);
+        run.model_for(request).map(|model| model.model_id.clone())
+    }
+
+    #[test]
+    fn model_for_admits_only_bounded_completions() {
+        let limits = || BudgetLimits::default();
+        let refused = Err(WorkerError::InvalidCall(
+            "unsupported completion limits".into(),
+        ));
+        let at_bounds = [
+            CompletionRequest {
+                messages: vec![completion("cheap").messages[0].clone(); 64],
+                ..completion("cheap")
+            },
+            CompletionRequest {
+                max_tokens: 1,
+                temperature: Some(0.0),
+                ..completion("cheap")
+            },
+            CompletionRequest {
+                max_tokens: MAX_COMPLETION_TOKENS,
+                temperature: Some(2.0),
+                ..completion("cheap")
+            },
+        ];
+        for request in at_bounds {
+            assert_eq!(model_for(limits(), &request), Ok("cheap-model".into()));
+        }
+        let outside = [
+            CompletionRequest {
+                messages: vec![],
+                ..completion("cheap")
+            },
+            CompletionRequest {
+                messages: vec![completion("cheap").messages[0].clone(); 65],
+                ..completion("cheap")
+            },
+            CompletionRequest {
+                max_tokens: 0,
+                ..completion("cheap")
+            },
+            CompletionRequest {
+                max_tokens: MAX_COMPLETION_TOKENS + 1,
+                ..completion("cheap")
+            },
+            CompletionRequest {
+                temperature: Some(-0.1),
+                ..completion("cheap")
+            },
+            CompletionRequest {
+                temperature: Some(2.1),
+                ..completion("cheap")
+            },
+        ];
+        for request in outside {
+            assert_eq!(model_for(limits(), &request), refused);
+        }
+    }
+
+    #[test]
+    fn model_for_admits_only_granted_token_metered_routes() {
+        let priced = || BudgetLimits {
+            pricing_version: Some("2026-07".into()),
+            ..BudgetLimits::default()
+        };
+        let rejected = |reason: &str| Err(WorkerError::InferenceRejected(reason.into()));
+        assert_eq!(
+            model_for(priced(), &completion("absent")),
+            rejected("model alias is outside the host grant")
+        );
+        assert_eq!(
+            model_for(priced(), &completion("gpu")),
+            rejected("worker completion does not measure GPU time")
+        );
+        let gpu_limited = BudgetLimits {
+            max_gpu_seconds: Some(1.0),
+            ..priced()
+        };
+        assert_eq!(
+            model_for(gpu_limited, &completion("cheap")),
+            rejected("worker completion does not measure GPU time")
+        );
+        let dollar_limited = || BudgetLimits {
+            max_dollars: Some(1.0),
+            ..priced()
+        };
+        assert_eq!(
+            model_for(dollar_limited(), &completion("unpriced")),
+            rejected("dollar-limited route has no admitted price")
+        );
+        assert_eq!(
+            model_for(dollar_limited(), &completion("cheap")),
+            Ok("cheap-model".into())
+        );
+        assert_eq!(
+            model_for(priced(), &completion("unpriced")),
+            Ok("example/unpriced".into())
+        );
+    }
+
+    #[test]
+    fn a_call_out_of_time_releases_its_reservation_and_journal_entry() {
+        let budget = BudgetLedger::new(BudgetLimits::default());
+        let models = [model("cheap", "cheap-model")];
+        let directory = tempfile::tempdir().expect("attempt directory");
+        let journal = LockedAttempt::open(directory.path().to_path_buf())
+            .expect("open attempt")
+            .expect("attempt directory exists");
+        let run = InferenceRun::new(
+            &budget,
+            &OverCap,
+            &models,
+            "attempt",
+            "filter",
+            Some(&journal),
+        );
+        let reservation = budget
+            .reserve_invocation(
+                "filter",
+                "call",
+                SpendKind::SemanticWork,
+                CostEstimate {
+                    completion_tokens: 64.0,
+                    ..CostEstimate::default()
+                },
+                Some("cheap-model"),
+            )
+            .expect("reservation");
+        let call = WorkerCall {
+            alias: "cheap".into(),
+            model_id: "cheap-model".into(),
+            reservation: reservation.clone(),
+            receipt: None,
+        };
+        let expired = Instant::now();
+        assert_eq!(
+            run.prepare_dispatch(&call, expired),
+            Err(WorkerError::Transport(
+                super::super::TransportError::Timeout
+            ))
+        );
+        assert!(
+            !directory.path().join("call-0.json").exists(),
+            "the journal forgets a call that was never dispatched"
+        );
+        assert_eq!(
+            budget.state(&reservation),
+            Some(crate::budget::ReservationState::CancelledUnresolved)
+        );
+        assert_eq!(budget.totals().cancelled_exposure_completion_tokens, 0.0);
+        assert_eq!(
+            run.release_undispatched(&reservation),
+            Ok(()),
+            "releasing twice converges"
+        );
     }
 
     #[test]
