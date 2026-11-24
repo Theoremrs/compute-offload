@@ -54,23 +54,12 @@ impl WorkerCommand {
     /// stdout EOF and a clean exit before interpreting any backend result.
     pub(crate) fn run_text(&self, script: &str, timeout: Duration) -> WorkerResult<String> {
         let mut process = self.start(timeout)?;
-        let sent = if script.is_empty() {
-            Ok(())
-        } else {
-            process.send_encoded(script.as_bytes().to_vec())
-        };
+        let sent = process.send_script(script);
         if matches!(sent, Err(TransportError::Timeout)) {
             return Err(TransportError::Timeout);
         }
         drop(process.writer.take());
-        let mut bytes = Vec::new();
-        while let Some(line) = await_event(&process.reader, process.deadline)?? {
-            if bytes.len() + line.len() + 1 > MAX_CONTROL_BYTES {
-                return Err(TransportError::FrameTooLarge);
-            }
-            bytes.extend_from_slice(&line);
-            bytes.push(b'\n');
-        }
+        let bytes = process.read_lines()?;
         // A solver that exits before reading stdin can close the pipe while
         // we are writing. Prefer its explicit failure status to the write error.
         process.wait_for_clean_exit()?;
@@ -136,43 +125,38 @@ impl WorkerCommand {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(tag = "code", content = "detail", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum TransportError {
+    #[error("invalid worker executable or timeout")]
     InvalidCommand,
+    #[error("worker deadline elapsed")]
     Timeout,
+    #[error("could not launch the worker: {0}")]
     Spawn(String),
+    #[error("worker {stage}: {reason}")]
     Io { stage: String, reason: String },
+    #[error("worker frame exceeds 1 MiB")]
     FrameTooLarge,
+    #[error("worker frame is missing its newline")]
     TruncatedFrame,
+    #[error("invalid worker frame: {0}")]
     InvalidFrame(String),
+    #[error("worker stream ended before the next frame")]
     UnexpectedEof,
+    #[error("worker wrote another frame after completion")]
     UnexpectedOutput,
+    #[error(fmt = exit_status)]
     Exit(Option<i32>),
 }
 
-impl fmt::Display for TransportError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidCommand => write!(formatter, "invalid worker executable or timeout"),
-            Self::Timeout => write!(formatter, "worker deadline elapsed"),
-            Self::Spawn(reason) => write!(formatter, "could not launch the worker: {reason}"),
-            Self::Io { stage, reason } => write!(formatter, "worker {stage}: {reason}"),
-            Self::FrameTooLarge => write!(formatter, "worker frame exceeds 1 MiB"),
-            Self::TruncatedFrame => write!(formatter, "worker frame is missing its newline"),
-            Self::InvalidFrame(reason) => write!(formatter, "invalid worker frame: {reason}"),
-            Self::UnexpectedEof => write!(formatter, "worker stream ended before the next frame"),
-            Self::UnexpectedOutput => {
-                write!(formatter, "worker wrote another frame after completion")
-            }
-            Self::Exit(Some(code)) => write!(formatter, "worker exited with status {code}"),
-            Self::Exit(None) => write!(formatter, "worker terminated without an exit code"),
-        }
+fn exit_status(code: &Option<i32>, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match code {
+        Some(code) => write!(formatter, "worker exited with status {code}"),
+        None => write!(formatter, "worker terminated without an exit code"),
     }
 }
-
-impl std::error::Error for TransportError {}
 
 type WorkerResult<T> = Result<T, TransportError>;
 
@@ -226,6 +210,28 @@ impl WorkerProcess {
             return Err(TransportError::UnexpectedOutput);
         }
         self.wait_for_clean_exit()
+    }
+
+    /// Write a whole script to stdin; an empty one writes nothing.
+    fn send_script(&mut self, script: &str) -> WorkerResult<()> {
+        if script.is_empty() {
+            return Ok(());
+        }
+        self.send_encoded(script.as_bytes().to_vec())
+    }
+
+    /// Every line the worker writes until stdout closes, each ending in a
+    /// newline, bounded by [`MAX_CONTROL_BYTES`] in all.
+    fn read_lines(&self) -> WorkerResult<Vec<u8>> {
+        let mut bytes = Vec::new();
+        while let Some(line) = await_event(&self.reader, self.deadline)?? {
+            if bytes.len() + line.len() + 1 > MAX_CONTROL_BYTES {
+                return Err(TransportError::FrameTooLarge);
+            }
+            bytes.extend_from_slice(&line);
+            bytes.push(b'\n');
+        }
+        Ok(bytes)
     }
 
     fn wait_for_clean_exit(&mut self) -> WorkerResult<()> {
@@ -378,6 +384,52 @@ mod tests {
     }
 
     #[test]
+    fn every_transport_error_message_is_pinned() {
+        let io = TransportError::Io {
+            stage: "write".to_string(),
+            reason: "broken pipe".to_string(),
+        };
+        let cases = [
+            (
+                TransportError::InvalidCommand,
+                "invalid worker executable or timeout",
+            ),
+            (TransportError::Timeout, "worker deadline elapsed"),
+            (
+                TransportError::Spawn("denied".to_string()),
+                "could not launch the worker: denied",
+            ),
+            (io, "worker write: broken pipe"),
+            (TransportError::FrameTooLarge, "worker frame exceeds 1 MiB"),
+            (
+                TransportError::TruncatedFrame,
+                "worker frame is missing its newline",
+            ),
+            (
+                TransportError::InvalidFrame("not json".to_string()),
+                "invalid worker frame: not json",
+            ),
+            (
+                TransportError::UnexpectedEof,
+                "worker stream ended before the next frame",
+            ),
+            (
+                TransportError::UnexpectedOutput,
+                "worker wrote another frame after completion",
+            ),
+            (TransportError::Exit(Some(7)), "worker exited with status 7"),
+            (
+                TransportError::Exit(None),
+                "worker terminated without an exit code",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+
+    #[test]
     fn exchanges_frames_and_closes_stdin_at_completion() {
         let mut worker = script(
             r#"printf '%s\n' '{"hello":true}'
@@ -467,5 +519,41 @@ if IFS= read -r unwanted; then exit 3; fi"#,
             .start(SHORT_TIMEOUT)
             .unwrap();
         assert_eq!(stalled_exit.finish(), Err(TransportError::Timeout));
+    }
+
+    #[test]
+    fn run_text_returns_every_output_line_of_a_clean_exit() {
+        assert_eq!(
+            script("cat").run_text("(check-sat)\n(exit)\n", TEST_TIMEOUT),
+            Ok("(check-sat)\n(exit)\n".to_string())
+        );
+        assert_eq!(
+            script("printf 'a\\nb\\n'").run_text("", TEST_TIMEOUT),
+            Ok("a\nb\n".to_string())
+        );
+        assert_eq!(script("true").run_text("", TEST_TIMEOUT), Ok(String::new()));
+    }
+
+    #[test]
+    fn run_text_refuses_oversized_or_non_utf8_output_and_failing_exits() {
+        assert_eq!(
+            script("awk 'BEGIN { line = sprintf(\"%4000s\", \"\"); for (i = 0; i < 300; i++) print line }'")
+                .run_text("", TEST_TIMEOUT),
+            Err(TransportError::FrameTooLarge)
+        );
+        assert_eq!(
+            script("printf '\\377\\n'").run_text("", TEST_TIMEOUT),
+            Err(TransportError::InvalidFrame("non-UTF-8 output".into()))
+        );
+        // A worker that exits without reading stdin reports its own status,
+        // not the write error its closed pipe caused.
+        assert_eq!(
+            script("exit 3").run_text(&"x".repeat(1 << 20), TEST_TIMEOUT),
+            Err(TransportError::Exit(Some(3)))
+        );
+        assert_eq!(
+            script("sleep 5").run_text("", Duration::from_millis(200)),
+            Err(TransportError::Timeout)
+        );
     }
 }
