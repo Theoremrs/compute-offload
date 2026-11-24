@@ -857,7 +857,13 @@ fn advance(
 /// account that contradicts itself is refused even when it would otherwise
 /// advance.
 fn validate_record(entry: &Entry) -> Result<(), AdoptionReason> {
-    let reservation = &entry.reservation;
+    check_account_identity(&entry.reservation)?;
+    check_account_amounts(entry)?;
+    check_settlement_evidence(entry)?;
+    check_unsettled_measurement(entry)
+}
+
+fn check_account_identity(reservation: &Reservation) -> Result<(), AdoptionReason> {
     if reservation.reservation_id.is_empty()
         || reservation.operation_id.is_empty()
         || reservation.invocation_id.is_empty()
@@ -866,6 +872,11 @@ fn validate_record(entry: &Entry) -> Result<(), AdoptionReason> {
             "an account needs a reservation, operation and invocation identity".into(),
         ));
     }
+    Ok(())
+}
+
+fn check_account_amounts(entry: &Entry) -> Result<(), AdoptionReason> {
+    let reservation = &entry.reservation;
     validate_estimate(reservation.estimated)
         .and(validate_estimate(entry.observed))
         .map_err(|error| AdoptionReason::InvalidAccount(error.to_string()))?;
@@ -878,6 +889,11 @@ fn validate_record(entry: &Entry) -> Result<(), AdoptionReason> {
             "recorded dollars must be finite and nonnegative".into(),
         ));
     }
+    Ok(())
+}
+
+/// A settled account names its receipt; an unsettled one carries none.
+fn check_settlement_evidence(entry: &Entry) -> Result<(), AdoptionReason> {
     match (entry.state, &entry.receipt_hash) {
         (ReservationState::Reconciled, hash) if hash.as_ref().is_none_or(String::is_empty) => Err(
             AdoptionReason::InvalidAccount("a settled account names no receipt".into()),
@@ -888,10 +904,13 @@ fn validate_record(entry: &Entry) -> Result<(), AdoptionReason> {
             ))
         }
         _ => Ok(()),
-    }?;
-    // Only a settlement measures anything. A hold carries its estimate and no
-    // observed money, which is what keeps `totals()` honest about unobserved
-    // work instead of reading an absent measurement as zero spend.
+    }
+}
+
+/// Only a settlement measures anything. A hold carries its estimate and no
+/// observed money, which is what keeps `totals()` honest about unobserved
+/// work instead of reading an absent measurement as zero spend.
+fn check_unsettled_measurement(entry: &Entry) -> Result<(), AdoptionReason> {
     if entry.state != ReservationState::Reconciled
         && (entry.observed != CostEstimate::default()
             || entry.observed_dollars.is_some()
@@ -913,6 +932,161 @@ impl From<ReservationRecord> for Entry {
             observed: record.observed,
             observed_dollars: record.observed_dollars,
             cpu_observed: record.cpu_observed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held() -> Entry {
+        Entry {
+            reservation: Reservation {
+                reservation_id: "r1".to_string(),
+                operation_id: "op".to_string(),
+                invocation_id: "call".to_string(),
+                kind: SpendKind::SemanticWork,
+                estimated: CostEstimate {
+                    prompt_tokens: 10.0,
+                    ..CostEstimate::default()
+                },
+                estimated_dollars: Some(0.5),
+            },
+            state: ReservationState::InFlight,
+            receipt_hash: None,
+            observed: CostEstimate::default(),
+            observed_dollars: None,
+            cpu_observed: false,
+        }
+    }
+
+    fn settled() -> Entry {
+        Entry {
+            state: ReservationState::Reconciled,
+            receipt_hash: Some("receipt".to_string()),
+            observed: CostEstimate {
+                prompt_tokens: 9.0,
+                ..CostEstimate::default()
+            },
+            observed_dollars: Some(0.0),
+            cpu_observed: true,
+            ..held()
+        }
+    }
+
+    fn refusal(entry: &Entry) -> String {
+        match validate_record(entry) {
+            Err(AdoptionReason::InvalidAccount(reason)) => reason,
+            other => panic!("expected an invalid account, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn coherent_accounts_are_valid_records() {
+        let unsettled = Entry {
+            state: ReservationState::CancelledUnresolved,
+            ..held()
+        };
+        for entry in [held(), settled(), unsettled] {
+            assert_eq!(validate_record(&entry), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_record_needs_every_identity() {
+        let edits: [fn(&mut Reservation); 3] = [
+            |reservation| reservation.reservation_id.clear(),
+            |reservation| reservation.operation_id.clear(),
+            |reservation| reservation.invocation_id.clear(),
+        ];
+        for edit in edits {
+            let mut entry = held();
+            edit(&mut entry.reservation);
+            assert_eq!(
+                refusal(&entry),
+                "an account needs a reservation, operation and invocation identity"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_meters_only_costs_the_ledger_can_hold() {
+        let mut estimated = held();
+        estimated.reservation.estimated.gpu_seconds = f64::NAN;
+        let mut observed = settled();
+        observed.observed.cpu_ms = -1.0;
+        for entry in [estimated, observed] {
+            assert_eq!(
+                refusal(&entry),
+                "invalid budget estimate: cost components must be finite and non-negative"
+            );
+        }
+    }
+
+    #[test]
+    fn recorded_dollars_must_be_finite_and_nonnegative() {
+        let mut negative = held();
+        negative.reservation.estimated_dollars = Some(-0.01);
+        let mut nan = held();
+        nan.reservation.estimated_dollars = Some(f64::NAN);
+        let mut infinite = settled();
+        infinite.observed_dollars = Some(f64::INFINITY);
+        for entry in [negative, nan, infinite] {
+            assert_eq!(
+                refusal(&entry),
+                "recorded dollars must be finite and nonnegative"
+            );
+        }
+    }
+
+    #[test]
+    fn settlement_evidence_matches_the_state() {
+        let unnamed = Entry {
+            receipt_hash: None,
+            ..settled()
+        };
+        let blank = Entry {
+            receipt_hash: Some(String::new()),
+            ..settled()
+        };
+        for entry in [unnamed, blank] {
+            assert_eq!(refusal(&entry), "a settled account names no receipt");
+        }
+        for state in [
+            ReservationState::InFlight,
+            ReservationState::CancelledUnresolved,
+        ] {
+            let entry = Entry {
+                state,
+                receipt_hash: Some("receipt".to_string()),
+                ..held()
+            };
+            assert_eq!(
+                refusal(&entry),
+                "an unsettled account carries settlement evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_settlement_reports_observed_money() {
+        let mut metered = held();
+        metered.observed.prompt_tokens = 1.0;
+        let priced = Entry {
+            observed_dollars: Some(0.0),
+            ..held()
+        };
+        let cpu = Entry {
+            state: ReservationState::CancelledUnresolved,
+            cpu_observed: true,
+            ..held()
+        };
+        for entry in [metered, priced, cpu] {
+            assert_eq!(
+                refusal(&entry),
+                "an unsettled account reports money it has not received"
+            );
         }
     }
 }
