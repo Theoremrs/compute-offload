@@ -722,6 +722,234 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn every_rejection_reads_as_its_fixed_message() {
+        let cases = [
+            (
+                DecomposeError::NotAnObject,
+                "emission must be a JSON object",
+            ),
+            (
+                DecomposeError::MissingOperations,
+                "emission is missing the 'operations' field",
+            ),
+            (
+                DecomposeError::OperationsNotArray,
+                "'operations' must be an array",
+            ),
+            (
+                DecomposeError::EmptyOperations,
+                "'operations' must not be empty",
+            ),
+            (
+                DecomposeError::InvalidOperation {
+                    index: 2,
+                    reason: "bad".into(),
+                },
+                "operation 2 is invalid: bad",
+            ),
+            (
+                DecomposeError::MissingOperationId { index: 3 },
+                "operation 3 is missing a non-empty operation_id",
+            ),
+            (
+                DecomposeError::UnknownKind {
+                    index: 4,
+                    kind: "spin".into(),
+                },
+                "operation 4 has unknown kind 'spin'",
+            ),
+            (
+                DecomposeError::QualityFloorOutOfRange {
+                    operation_id: "x".into(),
+                    floor: 1.5,
+                },
+                "operation 'x' has quality_floor 1.5 outside [0,1]",
+            ),
+            (
+                DecomposeError::DuplicateOperationId {
+                    operation_id: "x".into(),
+                },
+                "duplicate operation_id 'x'",
+            ),
+            (
+                DecomposeError::UnknownDependency {
+                    operation_id: "x".into(),
+                    dependency: "y".into(),
+                },
+                "operation 'x' depends on unknown 'y'",
+            ),
+            (
+                DecomposeError::InvalidBinding {
+                    operation_id: "x".into(),
+                    pointer: "/a/0".into(),
+                    reason: "why".into(),
+                },
+                "operation 'x' has invalid binding at '/a/0': why",
+            ),
+            (
+                DecomposeError::UnknownBindingTarget {
+                    operation_id: "x".into(),
+                    target: "ghost".into(),
+                },
+                "operation 'x' binds from unknown 'ghost'",
+            ),
+            (
+                DecomposeError::DependencyCycle {
+                    involved: vec!["a".into(), "b".into()],
+                },
+                "dependency cycle involving a, b",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+
+    #[test]
+    fn emission_shape_errors_are_rejected_in_order() {
+        let reject = |value: Value| validate_operation_dag(&value).unwrap_err();
+        assert_eq!(reject(json!([])), DecomposeError::NotAnObject);
+        assert_eq!(reject(json!({})), DecomposeError::MissingOperations);
+        assert_eq!(
+            reject(json!({"operations": {}})),
+            DecomposeError::OperationsNotArray
+        );
+        assert_eq!(
+            reject(json!({"operations": []})),
+            DecomposeError::EmptyOperations
+        );
+        assert_eq!(
+            reject(json!({"operations": [7]})),
+            DecomposeError::InvalidOperation {
+                index: 0,
+                reason: "operation must be an object".into()
+            }
+        );
+        assert_eq!(
+            reject(json!({"operations": [{"operation_id": "a"}]})),
+            DecomposeError::InvalidOperation {
+                index: 0,
+                reason: "missing string field 'kind'".into()
+            }
+        );
+        assert_eq!(
+            reject(json!({"operations": [{"operation_id": "  ", "kind": "predicate_filter"}]})),
+            DecomposeError::MissingOperationId { index: 0 }
+        );
+        assert_eq!(
+            reject(json!({"operations": [
+                {"operation_id": "x", "kind": "neural_synthesis", "quality_floor": -0.1}
+            ]})),
+            DecomposeError::QualityFloorOutOfRange {
+                operation_id: "x".into(),
+                floor: -0.1
+            }
+        );
+        assert!(matches!(
+            reject(json!({"operations": [
+                {"operation_id": "x", "kind": "predicate_filter", "estimated_rows": "many"}
+            ]})),
+            DecomposeError::InvalidOperation { index: 0, .. }
+        ));
+        assert_eq!(
+            reject(json!({"operations": [
+                {"operation_id": "x", "kind": "predicate_filter"},
+                {"operation_id": "x", "kind": "predicate_filter"}
+            ]})),
+            DecomposeError::DuplicateOperationId {
+                operation_id: "x".into()
+            }
+        );
+        // Boundary floors are admitted.
+        let operations = validate_operation_dag(&json!({"operations": [
+            {"operation_id": "lo", "kind": "neural_synthesis", "quality_floor": 0.0},
+            {"operation_id": "hi", "kind": "neural_synthesis", "quality_floor": 1.0,
+             "dependencies": ["lo"]}
+        ]}))
+        .expect("boundary floors validate");
+        assert_eq!(operations.len(), 2);
+        // Current behaviour, not an endorsement: the id check trims, but the
+        // operation keeps its padded id, so a dependency on the trimmed name
+        // passes the lookup and then never resolves in the cycle check.
+        assert_eq!(
+            reject(json!({"operations": [
+                {"operation_id": " lo ", "kind": "neural_synthesis"},
+                {"operation_id": "hi", "kind": "neural_synthesis", "dependencies": ["lo"]}
+            ]})),
+            DecomposeError::DependencyCycle {
+                involved: vec!["hi".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn binding_shapes_name_the_pointer_of_the_first_bad_binding() {
+        let check = |value: Value| validate_binding_shapes(&value, "");
+        assert_eq!(check(json!({"a": [1, {"b": "plain"}]})), Ok(()));
+        assert_eq!(
+            check(json!({"$from": "p", "path": "/x"})),
+            Ok(()),
+            "a well-formed binding"
+        );
+        assert_eq!(
+            check(json!({"a/b": {"c~d": [{"$from": "p"}]}})),
+            Err((
+                "/a~1b/c~0d/0".into(),
+                "binding objects must contain exactly '$from' and 'path'".into()
+            ))
+        );
+        assert_eq!(
+            check(json!({"$from": "p", "path": "", "extra": 1})),
+            Err((
+                "".into(),
+                "binding objects must contain exactly '$from' and 'path'".into()
+            ))
+        );
+        assert_eq!(
+            check(json!({"$from": "p", "other": ""})),
+            Err((
+                "".into(),
+                "binding objects must contain exactly '$from' and 'path'".into()
+            ))
+        );
+        assert_eq!(
+            check(json!([{"$from": "  ", "path": ""}])),
+            Err(("/0".into(), "'$from' must be a non-empty string".into()))
+        );
+        assert_eq!(
+            check(json!({"$from": "p", "path": 3})),
+            Err((
+                "".into(),
+                "'path' must be a string containing an RFC 6901 JSON Pointer".into()
+            ))
+        );
+        assert_eq!(
+            check(json!({"$from": "p", "path": "x"})),
+            Err((
+                "".into(),
+                "non-empty binding paths must start with '/' per RFC 6901".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_cycle_names_only_the_operations_left_on_it() {
+        let emission = json!({ "operations": [
+            { "operation_id": "root", "kind": "predicate_filter" },
+            { "operation_id": "a", "kind": "predicate_filter", "dependencies": ["root", "b"] },
+            { "operation_id": "b", "kind": "predicate_filter", "dependencies": ["a"] },
+            { "operation_id": "leaf", "kind": "predicate_filter", "dependencies": ["b"] }
+        ]});
+        assert_eq!(
+            validate_operation_dag(&emission).unwrap_err(),
+            DecomposeError::DependencyCycle {
+                involved: vec!["a".into(), "b".into(), "leaf".into()]
+            }
+        );
+    }
+
     // Property test: any DAG that validates topologically orders in the plan,
     // with every operation appearing after all of its dependencies (the reorder
     // fallback never fires). Deterministic generator: each node may depend only
