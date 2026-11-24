@@ -468,46 +468,31 @@ pub enum Snapshot {
     Superseded { requested: u64, frontier: u64 },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "error", content = "detail", rename_all = "snake_case")]
 pub enum ViewError {
     /// The requested program is not the pinned one, so its semantics are unadvertised.
+    #[error("unsupported semantics: {reason}")]
     UnsupportedSemantics { reason: String },
     /// The delivery asks for more than admission allows. Unlike [`UpdateOutcome::Incomplete`],
     /// nothing was attempted: the revision is refused before it can touch state and stays
     /// available for an honest retry.
+    #[error("view {axis} exceeds {maximum}")]
     LimitExceeded { axis: String, maximum: u64 },
     /// One update identity carried two payloads, two identities claimed one revision slot, or a
     /// delivery reuses a committed slot.
+    #[error("revision {slot} is already claimed by {claimed}")]
     UpdateIdentityConflict { slot: u64, claimed: UpdateId },
     /// A change names a row the view does not hold.
+    #[error("unknown base fact {fact}")]
     UnknownFact { fact: FactId },
     /// An insert reuses a live identity for different endpoints, which a `Correct` expresses.
+    #[error("base fact {fact} already holds different endpoints")]
     FactIdentityConflict { fact: FactId },
     /// A context handle named a conclusion the view does not derive.
+    #[error("no derived conclusion {src} to {dst} to cite")]
     UnknownPath { src: NodeId, dst: NodeId },
 }
-
-impl fmt::Display for ViewError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnsupportedSemantics { reason } => write!(f, "unsupported semantics: {reason}"),
-            Self::LimitExceeded { axis, maximum } => write!(f, "view {axis} exceeds {maximum}"),
-            Self::UpdateIdentityConflict { slot, claimed } => {
-                write!(f, "revision {slot} is already claimed by {claimed}")
-            }
-            Self::UnknownFact { fact } => write!(f, "unknown base fact {fact}"),
-            Self::FactIdentityConflict { fact } => {
-                write!(f, "base fact {fact} already holds different endpoints")
-            }
-            Self::UnknownPath { src, dst } => {
-                write!(f, "no derived conclusion {src} to {dst} to cite")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ViewError {}
 
 impl ViewError {
     fn limit(axis: &str, maximum: u64) -> Self {
