@@ -100,41 +100,53 @@ pub const UNVERIFIED_ALLOWANCES: &[&str] = &["memory", "host isolation", "measur
 /// Why a request produced no plan. Each variant keeps a different cause
 /// distinct: a malformed request is not a stale registry, and neither is an
 /// engine failure.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case", tag = "status")]
 pub enum Refusal {
     /// The request is not a well-formed, bounded query rewrite request.
+    #[error("invalid query rewrite request: {message}")]
     Request { message: String },
     /// Graph revision or cost-model identity is absent, mismatched or stale.
+    #[error(
+        "query rewrite identity refused {requested_version} (registry: {registry_version:?}): {error}"
+    )]
     Identity {
         registry_version: Option<u64>,
         requested_version: u64,
         error: String,
     },
     /// The request carries an IR field this backend's lowering cannot preserve.
+    #[error("unsupported query IR field {field}: {reason}")]
     Unsupported { field: &'static str, reason: String },
     /// The proof declares a rewrite library other than the admitted one.
+    #[error("proof declares library {declared}, not the admitted {installed}")]
     Library {
         installed: &'static str,
         declared: String,
     },
     /// The admitted library's replay of the recorded steps did not verify.
+    #[error("checked rewrite replay failed{}: {message}", at_step(.failed_step))]
     Replay {
         message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         failed_step: Option<usize>,
     },
     /// The pinned engine refused or failed during the bounded search.
+    #[error("pinned engine refused ({code}): {message}")]
     Engine { code: String, message: String },
     /// The pinned runner reported a stop reason this adapter cannot classify.
+    #[error("cannot report the actual search stop reason: {reason:?}")]
     Unreported { reason: String },
     /// The pinned lowering cannot encode and decode the declared IR as one
     /// term, so the searched expression is not attributable to the request.
+    #[error("query IR cannot be lowered: {detail}")]
     Lowering { detail: String },
     /// A rewritten plan changed something outside the admitted rewrite region.
+    #[error("rewritten plan is outside the admitted region: {detail}")]
     Shape { detail: String },
     /// A cross-check between the request, the engine's terms and the reported
     /// plan disagreed, so no result is trusted.
+    #[error("adapter invariant {what} does not hold: {detail}")]
     Invariant { what: &'static str, detail: String },
 }
 
@@ -155,38 +167,12 @@ impl Refusal {
     }
 }
 
-impl std::fmt::Display for Refusal {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Request { message } => write!(formatter, "invalid query rewrite request: {message}"),
-            Self::Identity { registry_version, requested_version, error } => write!(
-                formatter,
-                "query rewrite identity refused {requested_version} (registry: {registry_version:?}): {error}"
-            ),
-            Self::Unsupported { field, reason } => write!(formatter, "unsupported query IR field {field}: {reason}"),
-            Self::Library { installed, declared } => {
-                write!(formatter, "proof declares library {declared}, not the admitted {installed}")
-            }
-            Self::Replay { message, failed_step } => match failed_step {
-                Some(step) => write!(formatter, "checked rewrite replay failed at step {step}: {message}"),
-                None => write!(formatter, "checked rewrite replay failed: {message}"),
-            },
-            Self::Engine { code, message } => write!(formatter, "pinned engine refused ({code}): {message}"),
-            Self::Unreported { reason } => {
-                write!(formatter, "cannot report the actual search stop reason: {reason:?}")
-            }
-            Self::Lowering { detail } => write!(formatter, "query IR cannot be lowered: {detail}"),
-            Self::Shape { detail } => {
-                write!(formatter, "rewritten plan is outside the admitted region: {detail}")
-            }
-            Self::Invariant { what, detail } => {
-                write!(formatter, "adapter invariant {what} does not hold: {detail}")
-            }
-        }
-    }
+/// The step a replay failure names, as the suffix its message carries.
+fn at_step(failed_step: &Option<usize>) -> String {
+    failed_step
+        .map(|step| format!(" at step {step}"))
+        .unwrap_or_default()
 }
-
-impl std::error::Error for Refusal {}
 
 /// Maps an upstream failure to the gate that actually owns it. Codes from the
 /// IR validator describe a request the caller can fix; codes from the term
