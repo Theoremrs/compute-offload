@@ -802,3 +802,96 @@ fn capture(
     }
     Ok(snapshot)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_refusal_reads_as_its_fixed_message() {
+        let cases = [
+            (
+                Refusal::Request {
+                    message: "m".into(),
+                },
+                "invalid query rewrite request: m",
+            ),
+            (
+                Refusal::Identity {
+                    registry_version: Some(4),
+                    requested_version: 5,
+                    error: "stale".into(),
+                },
+                "query rewrite identity refused 5 (registry: Some(4)): stale",
+            ),
+            (
+                Refusal::Identity {
+                    registry_version: None,
+                    requested_version: 5,
+                    error: "unset".into(),
+                },
+                "query rewrite identity refused 5 (registry: None): unset",
+            ),
+            (
+                Refusal::Unsupported {
+                    field: "join_backing",
+                    reason: "reset".into(),
+                },
+                "unsupported query IR field join_backing: reset",
+            ),
+            (
+                Refusal::Library {
+                    installed: RULE_LIBRARY,
+                    declared: "other-v2".into(),
+                },
+                "proof declares library other-v2, not the admitted query-rewrite-library-v1",
+            ),
+            (
+                Refusal::Replay {
+                    message: "bad step".into(),
+                    failed_step: Some(2),
+                },
+                "checked rewrite replay failed at step 2: bad step",
+            ),
+            (
+                Refusal::Replay {
+                    message: "bad proof".into(),
+                    failed_step: None,
+                },
+                "checked rewrite replay failed: bad proof",
+            ),
+            (
+                Refusal::Engine {
+                    code: "c".into(),
+                    message: "m".into(),
+                },
+                "pinned engine refused (c): m",
+            ),
+            (
+                Refusal::Unreported {
+                    reason: "Other(1)".into(),
+                },
+                "cannot report the actual search stop reason: \"Other(1)\"",
+            ),
+            (
+                Refusal::Lowering { detail: "d".into() },
+                "query IR cannot be lowered: d",
+            ),
+            (
+                Refusal::Shape { detail: "d".into() },
+                "rewritten plan is outside the admitted region: d",
+            ),
+            (
+                Refusal::Invariant {
+                    what: "w",
+                    detail: "d".into(),
+                },
+                "adapter invariant w does not hold: d",
+            ),
+        ];
+        for (refusal, message) in cases {
+            assert_eq!(refusal.to_string(), message);
+            assert!(std::error::Error::source(&refusal).is_none());
+        }
+    }
+}
