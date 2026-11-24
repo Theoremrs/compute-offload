@@ -763,7 +763,7 @@ fn native_mrtr_validates_the_json_value_after_reopening_the_frontier() {
 }
 
 #[test]
-fn temporal_schedule_has_the_same_status_through_stdio_and_the_library() {
+fn temporal_schedule_has_the_same_solver_outcome_through_stdio_and_the_library() {
     use compute_offload::executors::{execute_operations, temporal};
     use compute_offload::{Operation, PlannerConfig};
     use serde_json::json;
@@ -796,8 +796,28 @@ fn temporal_schedule_has_the_same_status_through_stdio_and_the_library() {
     if temporal::ARIES_AVAILABLE {
         assert_eq!(receipt["output"]["status"], "optimal");
         assert_eq!(receipt["output"]["objective"]["makespan"], 3);
+        assert_eq!(
+            receipt["output"]["solver_fidelity"],
+            json!({
+                "termination": {"kind": "optimal"},
+                "solution_availability": "available",
+                "gap": {"state": "exact", "absolute": 0, "unit": "relative_time"},
+                "residuals": "validation_only",
+                "certificate": "absent",
+            })
+        );
     } else {
         assert_eq!(receipt["output"]["status"], "unavailable");
+        assert_eq!(
+            receipt["output"]["solver_fidelity"],
+            json!({
+                "termination": {"kind": "not_run", "reason": "backend_unavailable"},
+                "solution_availability": "not_searched",
+                "gap": {"state": "not_applicable"},
+                "residuals": "not_applicable",
+                "certificate": "absent",
+            })
+        );
     }
 }
 

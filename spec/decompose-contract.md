@@ -83,6 +83,36 @@ solver work units, and input/output identity separately from mathematical proof
 and semantic quality. All disabled-`aries` builds return `unavailable` for
 `temporal`.
 
+Receipts from the native `constraint_optimize` adapters carry a shared
+`solver_fidelity` object beside the legacy keys. This includes the
+unavailable-Aries receipt, but not generic planner or budget refusals that did
+not reach a solver adapter.
+
+- `termination` is the stop the backend actually reached: `optimal`,
+  `limit_reached` (with the configured allowance, never measured elapsed time),
+  `infeasible`, or `unknown`. `not_run` identifies an admission refusal or
+  unavailable backend. `adapter_failed` identifies a failure to produce a
+  usable solver result without asserting whether search ran.
+- `solution_availability` is `available`, `proven_none`, `undetermined`, or
+  `not_searched`. `proven_none` means the backend reported infeasibility, not
+  that a certificate was independently checked. A search that stops without a
+  candidate is `undetermined`, never a claim that no solution exists.
+- `gap` is `exact` with `absolute: 0` and the objective's unit at a reported
+  optimum, `unbracketed` where the run left a one-sided incumbent and the pinned
+  backend reports no second bound, and `not_applicable` otherwise.
+- `residuals` says whether `constraint_slack` carries per-constraint numbers
+  (`recorded`), only the arm's structural validation (`validation_only`), or
+  nothing (`not_applicable`, because the outcome has no candidate).
+- `certificate` says whether `proof` is absent (`absent`) or a stored artifact
+  whose content address and length are verified on retrieval but whose contents
+  are not checked (`stored_unchecked`). A missing certificate is never inferred
+  from a status word.
+
+The adapters derive `status` from `termination` and `solution_availability`.
+Adapter faults use the existing `unknown` word; `invalid` denotes refused
+input. No shipped template admits an unbounded objective. An adapter for a
+profile that does admit one must report unboundedness separately.
+
 ### Equality rewrite
 
 Submit this operation through Rust `execute_operations` or MCP `execute_plan`:

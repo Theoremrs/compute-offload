@@ -29,7 +29,16 @@ pub(super) fn solve(
 ) -> Result<CpOutcome, CpError> {
     let deadline = Instant::now() + Duration::from_millis(time_limit_ms);
     if time_limit_ms == 0 {
-        return finish(problem, domain, CpStatus::Unknown, None, 0, time_limit_ms);
+        return finish(
+            problem,
+            domain,
+            SolverTermination::LimitReached {
+                limit: SolverLimit::TimeMs { value: 0 },
+            },
+            None,
+            0,
+            time_limit_ms,
+        );
     }
     let SolverModel {
         model,
@@ -44,21 +53,33 @@ pub(super) fn solve(
         |objective, solution| best = Some((objective, solution.clone())),
         SearchLimit::Deadline(deadline),
     );
-    let status = match outcome {
-        Ok(Some(solution)) => {
-            best = Some(solution);
-            CpStatus::Optimal
-        }
-        Ok(None) => CpStatus::Infeasible,
-        Err(_) if best.is_some() => CpStatus::Feasible,
-        Err(_) => CpStatus::Unknown,
+    // Classified from the result this revision actually reports, never from
+    // whether an incumbent happens to exist: `Ok(Some)` arrives only after the
+    // improvement assumption could not be satisfied, which is the backend's own
+    // conclusion of optimality, and `Ok(None)` only after the search space was
+    // exhausted. `Err` is the single interrupt this revision signals, and a
+    // deadline is the only limit this adapter installs, so the stop reason is
+    // known even when the incumbent is not.
+    let (termination, incumbent) = match outcome {
+        Ok(Some(solution)) => (SolverTermination::Optimal, Some(solution)),
+        Ok(None) => (SolverTermination::Infeasible, None),
+        Err(_) => (
+            SolverTermination::LimitReached {
+                limit: SolverLimit::TimeMs {
+                    value: time_limit_ms,
+                },
+            },
+            best,
+        ),
     };
-    let best = best
+    let best = incumbent
         .map(|(objective, solution)| {
             let decoded = decode(problem, &starts, &choices, &solution)?;
             // The callback objective is an upper bound on an incumbent's
             // last task end. At optimality the bound must be exact.
-            if status == CpStatus::Optimal && u64::try_from(objective).ok() != Some(decoded.0) {
+            if termination == SolverTermination::Optimal
+                && u64::try_from(objective).ok() != Some(decoded.0)
+            {
                 return Err(CpError::backend(
                     "solution",
                     "optimal objective does not match the assigned task ends",
@@ -70,7 +91,7 @@ pub(super) fn solve(
     finish(
         problem,
         domain,
-        status,
+        termination,
         best,
         solver.stats.num_decisions,
         time_limit_ms,
@@ -118,11 +139,12 @@ fn decode(
 fn finish(
     problem: &TemporalProblem,
     domain: &Domain<'_>,
-    status: CpStatus,
+    termination: SolverTermination,
     best: Option<(u64, Assignments)>,
     work_units: u64,
     time_limit_ms: u64,
 ) -> Result<CpOutcome, CpError> {
+    let candidate = best.is_some();
     let (objective, solution) = if let Some((makespan, assignments)) = best {
         domain
             .validate_solution(problem, &assignments, makespan)
@@ -134,6 +156,10 @@ fn finish(
     } else {
         (None, json!({}))
     };
+    let fidelity = temporal_fidelity(termination, candidate);
+    // The legacy word stays what the projection derives from, so the digest
+    // keeps covering the outcome a reader of `status` sees.
+    let status = fidelity.status();
     let binding = crate::graph::stable_hash(json!({
         "problem":problem,
         "status":status,
@@ -143,11 +169,13 @@ fn finish(
     }));
     Ok(CpOutcome {
         status,
+        fidelity,
         template: "temporal".into(),
         constraint_slack: json!({
             "evidence_kind":"solver_result",
             "schedule_validation": objective.is_some().then_some("passed"),
-            "optimality": (status == CpStatus::Optimal).then_some("reported_by_solver"),
+            "optimality": (termination == SolverTermination::Optimal)
+                .then_some("reported_by_solver"),
             "mathematical_proof_checked":false,
             "input_output_digest":binding,
             "backend_revision":ARIES_REVISION,
@@ -328,6 +356,23 @@ mod tests {
             outcome.constraint_slack["mathematical_proof_checked"],
             false
         );
+        // A real reported optimum carries the exact zero gap, in this arm's own
+        // unit, alongside the certificate and residual this backend cannot
+        // supply.
+        assert_eq!(outcome.fidelity.termination, SolverTermination::Optimal);
+        assert_eq!(
+            outcome.fidelity.solution_availability,
+            SolutionAvailability::Available
+        );
+        assert_eq!(
+            outcome.fidelity.gap,
+            GapReport::Exact {
+                absolute: 0,
+                unit: ObjectiveUnit::RelativeTime,
+            }
+        );
+        assert_eq!(outcome.fidelity.residuals, ResidualReport::ValidationOnly);
+        assert_eq!(outcome.fidelity.certificate, CertificateReport::Absent);
     }
     #[test]
     fn feasible_incumbent_uses_assigned_end_when_callback_objective_has_slack() {
@@ -352,16 +397,44 @@ mod tests {
         let (objective, solution) = best.unwrap();
         assert_eq!(objective, 10);
         let best = decode(&problem, &starts, &choices, &solution).unwrap();
-        let result = finish(&problem, &domain, CpStatus::Feasible, Some(best), 0, 1).unwrap();
+        let result = finish(
+            &problem,
+            &domain,
+            SolverTermination::LimitReached {
+                limit: SolverLimit::TimeMs { value: 1 },
+            },
+            Some(best),
+            0,
+            1,
+        )
+        .unwrap();
         assert_eq!(result.status, CpStatus::Feasible);
         assert_eq!(result.objective, Some(json!({"makespan":8})));
+        // An incumbent carries one side of the bracket only, so the search that
+        // was cut short reports no gap rather than a gap against itself.
+        assert_eq!(result.fidelity.gap, GapReport::Unbracketed);
+        assert_eq!(
+            result.fidelity.solution_availability,
+            SolutionAvailability::Available
+        );
     }
 
     #[test]
     fn aggregate_capacity_cannot_hide_ineligible_assignment() {
         let mut p = problem();
         p.tasks[1].eligible_agents.clear();
-        assert_eq!(solve(&p, 5000).unwrap().status, CpStatus::Infeasible);
+        let outcome = solve(&p, 5000).unwrap();
+        assert_eq!(outcome.status, CpStatus::Infeasible);
+        // A proved absence of any schedule is neither an unfinished search nor
+        // a missing backend, and Aries concludes nothing on disk for it.
+        assert_eq!(outcome.fidelity.termination, SolverTermination::Infeasible);
+        assert_eq!(
+            outcome.fidelity.solution_availability,
+            SolutionAvailability::ProvenNone
+        );
+        assert_eq!(outcome.fidelity.gap, GapReport::NotApplicable);
+        assert!(outcome.proof.is_none());
+        assert!(outcome.objective.is_none());
     }
     #[test]
     fn resources_exclusivity_and_replanning_bind_to_current_inputs() {
@@ -422,6 +495,16 @@ mod tests {
                     let actual = solve(&p, 5000).unwrap();
                     assert_eq!(actual.status, CpStatus::Optimal);
                     assert_eq!(actual.objective, expected.map(|n| json!({"makespan":n})));
+                    // Every reported optimum is its own exact bracket, so the
+                    // zero gap is a fact of the verdict rather than a
+                    // tolerance.
+                    assert_eq!(
+                        actual.fidelity.gap,
+                        GapReport::Exact {
+                            absolute: 0,
+                            unit: ObjectiveUnit::RelativeTime,
+                        }
+                    );
                 }
             }
         }

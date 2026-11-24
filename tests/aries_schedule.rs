@@ -104,6 +104,16 @@ fn standalone_front_doors_preserve_temporal_status_and_evidence() {
     } else {
         assert_eq!(one_shot.output["status"], "unavailable");
         assert_eq!(one_shot.output["error"]["code"], "backend_unavailable");
+        // A build without the backend never searched, so no solver verdict is
+        // published for it.
+        assert_eq!(
+            one_shot.output["solver_fidelity"]["termination"],
+            json!({"kind": "not_run", "reason": "backend_unavailable"})
+        );
+        assert_eq!(
+            one_shot.output["solver_fidelity"]["solution_availability"],
+            "not_searched"
+        );
         assert_eq!(one_shot.evidence, vec![EvidenceClass::Unresolved]);
     }
 }
@@ -317,7 +327,12 @@ fn unsupported_inputs_and_unknown_have_distinct_public_outcomes() {
 
     let mut unsupported = problem();
     unsupported["objective"] = json!("combined_cost");
-    assert_eq!(receipt(unsupported).output["status"], "invalid");
+    let refused = receipt(unsupported);
+    assert_eq!(refused.output["status"], "invalid");
+    assert_eq!(
+        refused.output["solver_fidelity"]["termination"],
+        json!({"kind": "not_run", "reason": "admission_refused"})
+    );
     let mut unsupported = problem();
     unsupported["tasks"][0]["alternative_implementations"] = json!(["ignored"]);
     assert_eq!(receipt(unsupported).output["status"], "invalid");
@@ -332,7 +347,20 @@ fn unsupported_inputs_and_unknown_have_distinct_public_outcomes() {
     let infeasible = receipt(impossible);
     assert_eq!(infeasible.output["status"], "infeasible");
     assert_eq!(infeasible.output["solution"], json!({}));
+    // A proved infeasible verdict is an answer: nothing is available and no
+    // objective is bracketed, which is not the same as an unfinished search.
+    assert_eq!(
+        infeasible.output["solver_fidelity"]["solution_availability"],
+        "proven_none"
+    );
+    assert_eq!(
+        infeasible.output["solver_fidelity"]["gap"],
+        json!({"state": "not_applicable"})
+    );
+    assert!(infeasible.output["proof"].is_null());
 
+    // A zero allowance stops this search before it can conclude anything, which
+    // the legacy word alone could not distinguish from an engine that declined.
     let mut registry = ExecutorRegistry::new();
     registry.register(Box::new(ConstraintOptimizeExecutor::with_backend(
         PumpkinBackend::with_time_limit_ms(0),
@@ -343,9 +371,83 @@ fn unsupported_inputs_and_unknown_have_distinct_public_outcomes() {
         PlannerConfig::default(),
         &registry,
     );
-    let unknown = &run.receipts[0];
-    assert_eq!(unknown.output["status"], "unknown");
-    assert_eq!(unknown.output["solution"], json!({}));
-    assert!(unknown.output["objective"].is_null());
-    assert_eq!(unknown.evidence.first(), Some(&EvidenceClass::Unresolved));
+    let stopped = &run.receipts[0];
+    assert_eq!(stopped.output["status"], "unknown");
+    assert_eq!(stopped.output["solution"], json!({}));
+    assert!(stopped.output["objective"].is_null());
+    assert_eq!(
+        stopped.output["solver_fidelity"]["termination"],
+        json!({"kind": "limit_reached", "limit": {"kind": "time_ms", "value": 0}})
+    );
+    assert_eq!(
+        stopped.output["solver_fidelity"]["solution_availability"],
+        "undetermined"
+    );
+    assert_eq!(
+        stopped.output["solver_fidelity"]["gap"],
+        json!({"state": "not_applicable"})
+    );
+    assert_eq!(stopped.evidence.first(), Some(&EvidenceClass::Unresolved));
+}
+
+/// The two `ConstraintOptimize` arms publish the same projection axes through
+/// the same public front door, and each axis that differs says what that
+/// pinned backend offers rather than what the other one does.
+#[cfg(feature = "aries")]
+#[test]
+fn both_solver_arms_publish_one_fidelity_projection() {
+    use compute_offload::executors::cp::{ConstraintOptimizeInput, PackItem, PackProblem};
+
+    let mut pack = Operation::new("pack", OperationKind::ConstraintOptimize);
+    pack.input_key = serde_json::to_value(ConstraintOptimizeInput::Pack(PackProblem {
+        items: vec![PackItem {
+            id: "a".into(),
+            cost: 1,
+            value_scaled: 2_000,
+            pinned: false,
+            excludes: vec![],
+        }],
+        budget: 1,
+    }))
+    .unwrap();
+    let pack = execute_operations(vec![pack], None, PlannerConfig::default()).receipts[0].clone();
+    let temporal = receipt(problem());
+    assert_eq!(pack.output["status"], "optimal");
+    assert_eq!(temporal.output["status"], "optimal");
+
+    // One shared shape, pinned as the wire object itself: neither arm may drop
+    // an axis, invent a private one, or spell an absent number `null`. Where the
+    // two differ is what each pinned backend actually offers, not a labelling
+    // choice: Pumpkin reads per-constraint residuals off the solution and logs a
+    // DRCP artifact whose contents are never checked, while Aries re-validates
+    // its incumbent and supplies neither.
+    assert_eq!(
+        pack.output["solver_fidelity"],
+        json!({
+            "termination": {"kind": "optimal"},
+            "solution_availability": "available",
+            "gap": {"state": "exact", "absolute": 0, "unit": "value_scaled"},
+            "residuals": "recorded",
+            "certificate": "stored_unchecked",
+        })
+    );
+    assert_eq!(
+        temporal.output["solver_fidelity"],
+        json!({
+            "termination": {"kind": "optimal"},
+            "solution_availability": "available",
+            "gap": {"state": "exact", "absolute": 0, "unit": "relative_time"},
+            "residuals": "validation_only",
+            "certificate": "absent",
+        })
+    );
+
+    // A stored artifact is retrievable and identity-verified, and a missing one
+    // is stated as missing rather than inferred from the status word.
+    assert!(pack.output["proof"]["content_ref"].is_string());
+    assert!(temporal.output["proof"].is_null());
+    assert_eq!(
+        temporal.output["constraint_slack"]["mathematical_proof_checked"],
+        false
+    );
 }
