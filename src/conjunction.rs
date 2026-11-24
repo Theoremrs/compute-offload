@@ -885,6 +885,24 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_latent_refusal_names_the_first_key_and_the_first_that_differs() {
+        let problem = Problem {
+            assertions: vec![
+                assertion("s0", "p1", 0.9),
+                assertion("s0", "p0", 0.9),
+                assertion("s0", "p2", 0.7),
+                assertion("s0", "p3", 0.6),
+            ],
+            ..fixture(Dependency::SharedLatent)
+        };
+        assert_eq!(
+            admit(&problem).unwrap_err().to_string(),
+            "invalid declaration set: source `s0` declares a shared latent but states 0.9 for \
+             `p0` and 0.7 for `p2`; one latent holds one probability"
+        );
+    }
+
+    #[test]
     fn declaration_shape_and_prior_errors_are_typed() {
         for (subject, expected) in [
             (
