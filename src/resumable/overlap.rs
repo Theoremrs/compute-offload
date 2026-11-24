@@ -292,9 +292,12 @@ pub(crate) fn advance(
             Ok(None) => receipts.extend(state.receipts[committed..].iter().cloned()),
             Ok(Some(_)) => unreachable!("only shipped recomputation routes overlap"),
             Err(refusal) => {
-                let StepRefusal {
+                let StepRefusal::Budget {
                     operation, error, ..
-                } = *refusal;
+                } = *refusal
+                else {
+                    unreachable!("shipped recomputation routes do not admit prompts");
+                };
                 deferred.push(DeferredWork {
                     operation_id: operation.operation_id,
                     reason: DeferredReason::BudgetRefused { error },

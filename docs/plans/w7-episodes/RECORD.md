@@ -37,12 +37,16 @@ checkpoint pends only model routes, including a model fallback selected
 after a below-floor learned result. A checkpoint can retain prior attempts,
 but only the terminal receipt supplies outputs to dependent operations.
 If binding rules out the learned arm before it runs, its unused reservation
-is released instead.
+is released instead. When the last fallback is unavailable and produces no
+receipt, the dependency remains unbound even after multiple handoffs.
 
 The operation ledger sums tokens, GPU time, and elapsed time across
 sequential attempts. It adds measured CPU time from earlier attempts and
 preserves the plan estimate when the terminal attempt has no CPU timing.
-Quality and route describe only the terminal receipt.
+When no terminal receipt exists, it records only attempted work, retaining
+the planned route with zero result quality. Learned synthesis applies strict
+prompt admission before its own hold and checks the declared output schema
+before passing its result to another arm or a dependency.
 
 Admitting a candidate on an estimate does not waive the check on its result;
 `PermitDegraded` remains an explicit policy. These are runtime fixtures for

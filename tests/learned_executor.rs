@@ -435,6 +435,7 @@ fn external_speech_transport_is_registered_without_an_in_process_stub() {
 /// A learned arm that counts its own invocations, so a test can tell a refusal
 /// recorded before dispatch from one that let the function run.
 struct CountingLearned {
+    id: &'static str,
     prior: f64,
     raw: f64,
     estimate: CostEstimate,
@@ -442,7 +443,7 @@ struct CountingLearned {
 }
 impl LearnedExecutor for CountingLearned {
     fn id(&self) -> &str {
-        "counting-linker"
+        self.id
     }
     fn version(&self) -> &str {
         "v1"
@@ -512,6 +513,7 @@ fn learned_planner(
     let mut registry = LearnedRegistry::default();
     registry
         .register(Arc::new(CountingLearned {
+            id: "counting-linker",
             prior,
             raw,
             estimate,
@@ -851,6 +853,208 @@ fn resumable_code_exec_hands_off_a_below_floor_learned_result() {
     assert_eq!(run.budget.unwrap().reservations.len(), 2);
 }
 
+fn synthesis_with_consumer() -> (Operation, Operation) {
+    let mut synthesis = model_op(1_000.0, 0.8);
+    synthesis.kind = OperationKind::NeuralSynthesis;
+    let mut consumer = Operation::new("consumer", OperationKind::SetIntersection);
+    consumer.input_key =
+        json!({"left": {"$from": "link", "path": "/node_ids"}, "right": ["final"]});
+    (synthesis, consumer)
+}
+
+#[test]
+fn nested_handoffs_stay_unbound_when_the_model_is_unavailable() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut planner = learned_planner(0.95, 0.2, CostEstimate::default(), &runs, None);
+    planner
+        .runtime
+        .registry
+        .register(Arc::new(CountingLearned {
+            id: "second",
+            prior: 0.95,
+            raw: 0.3,
+            estimate: CostEstimate::default(),
+            runs: runs.clone(),
+        }))
+        .unwrap();
+    let (synthesis, consumer) = synthesis_with_consumer();
+    let run = execute_operations_with_planner(
+        vec![synthesis, consumer],
+        None,
+        &planner,
+        &ExecutorRegistry::with_default_cpu_arms(),
+    );
+    let [first, second, dependent] = run.receipts.as_slice() else {
+        panic!("expected two attempts and a failed dependent");
+    };
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert!(first.fitness.unwrap() < 0.8 && second.fitness.unwrap() < 0.8);
+    assert!(dependent.error.is_some(), "{dependent:?}");
+    assert_eq!(run.ledger.entries[0].selected.quality, 0.0);
+    assert_eq!(
+        run.ledger.entries[0].selected.latency_ms,
+        first.cost.latency_ms + second.cost.latency_ms
+    );
+}
+
+#[test]
+fn blocked_frontier_preserves_unfinished_attempt_costs_without_terminal_quality() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let planner = learned_planner(
+        0.95,
+        0.2,
+        CostEstimate::default(),
+        &runs,
+        Some(BudgetLimits {
+            max_calls: Some(1),
+            ..BudgetLimits::default()
+        }),
+    );
+    let (synthesis, _) = synthesis_with_consumer();
+    let exact = Operation::new("sibling", OperationKind::SetIntersection);
+    let ExecutionOutcome::Blocked(failure) = execute_until_synthesis_with(
+        vec![synthesis, exact],
+        None,
+        planner.config.clone(),
+        &ExecutorRegistry::with_default_cpu_arms(),
+        &planner,
+    ) else {
+        panic!("the sibling should exceed the budget before the fallback is issued");
+    };
+    let attempt = failure
+        .run
+        .receipts
+        .iter()
+        .find(|receipt| receipt.operation_id == "link")
+        .unwrap();
+    let entry = failure
+        .run
+        .ledger
+        .entries
+        .iter()
+        .find(|entry| entry.operation_id == "link")
+        .unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(entry.selected_executor, ExecutorKind::ExpensiveModel);
+    assert_eq!(entry.selected.quality, 0.0);
+    assert_eq!(entry.selected.latency_ms, attempt.cost.latency_ms);
+}
+
+#[test]
+fn resumable_learned_synthesis_checks_prompt_before_holding_budget() {
+    use compute_offload::context::{PromptPolicy, StrictBasis};
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut planner = learned_planner(
+        0.95,
+        0.95,
+        CostEstimate::default(),
+        &runs,
+        Some(BudgetLimits::default()),
+    );
+    planner.config.prompt_policy =
+        PromptPolicy::strict(100_000, StrictBasis::exact("not registered"));
+    let (synthesis, _) = synthesis_with_consumer();
+    let ExecutionOutcome::Blocked(failure) = execute_until_synthesis_with(
+        vec![synthesis],
+        None,
+        planner.config.clone(),
+        &ExecutorRegistry::with_default_cpu_arms(),
+        &planner,
+    ) else {
+        panic!("strict admission should refuse without its tokenizer");
+    };
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert!(failure.run.budget.unwrap().reservations.is_empty());
+    assert!(failure.run.receipts[0]
+        .output
+        .get("prompt_refused")
+        .is_some());
+}
+
+#[test]
+fn resumable_fallback_checks_the_handoff_prompt_separately() {
+    use compute_offload::context::{PromptPolicy, StrictBasis};
+    use std::num::NonZeroU32;
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut planner = learned_planner(
+        0.95,
+        0.2,
+        CostEstimate::default(),
+        &runs,
+        Some(BudgetLimits::default()),
+    );
+    planner.config.prompt_policy =
+        PromptPolicy::strict(16, StrictBasis::bound(NonZeroU32::MIN, true));
+    let (synthesis, _) = synthesis_with_consumer();
+    let ExecutionOutcome::Blocked(failure) = execute_until_synthesis_with(
+        vec![synthesis],
+        None,
+        planner.config.clone(),
+        &ExecutorRegistry::with_default_cpu_arms(),
+        &planner,
+    ) else {
+        panic!("the original input fits but the handoff prompt should be refused");
+    };
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let [learned, refusal] = failure.run.receipts.as_slice() else {
+        panic!("expected one attempt and the fallback's admission refusal");
+    };
+    assert_eq!(learned.fitness, Some(0.2));
+    assert_eq!(refusal.executor, ExecutorKind::ExpensiveModel);
+    assert!(refusal.output.get("prompt_refused").is_some());
+    let budget = failure.run.budget.unwrap();
+    assert_eq!(budget.reservations.len(), 1);
+    assert_eq!(budget.reservations[0].state, ReservationState::Reconciled);
+}
+
+#[test]
+fn learned_synthesis_refuses_schema_mismatches_in_both_runtimes() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let planner = learned_planner(
+        0.95,
+        0.95,
+        CostEstimate::default(),
+        &runs,
+        Some(BudgetLimits::default()),
+    );
+    let (mut synthesis, consumer) = synthesis_with_consumer();
+    synthesis.interpretation = json!({"synthesis_output_schema": {
+        "type": "object", "required": ["node_ids"], "properties": {
+            "node_ids": {"type": "array", "items": {"type": "string"}}
+        }
+    }});
+    let operations = vec![synthesis, consumer];
+    let registry = ExecutorRegistry::with_default_cpu_arms();
+    let sync = execute_operations_with_planner(operations.clone(), None, &planner, &registry);
+    let ExecutionOutcome::Complete(resumable) = execute_until_synthesis_with(
+        operations,
+        None,
+        planner.config.clone(),
+        &registry,
+        &planner,
+    ) else {
+        panic!(
+            "the local run should report an unresolved receipt and its dependent's binding failure"
+        );
+    };
+    for run in [sync, resumable] {
+        let [receipt, dependent] = run.receipts.as_slice() else {
+            panic!("expected a refusal and a failed dependent");
+        };
+        assert!(receipt.output["error"].as_str().unwrap().contains("schema"));
+        assert!(receipt.output.get("node_ids").is_none());
+        assert!(dependent.error.is_some());
+        assert!(receipt.verify_hash());
+        let budget = run.budget.unwrap();
+        assert_eq!(
+            budget.reservations[0].receipt_hash.as_ref(),
+            Some(&receipt.receipt_hash)
+        );
+    }
+}
+
 #[test]
 fn resumable_synthesis_only_pends_a_selected_external_route() {
     for raw in [0.95, 0.2] {
@@ -951,6 +1155,104 @@ fn resumable_synthesis_only_pends_a_selected_external_route() {
         );
         assert_eq!(learned_runs.load(Ordering::SeqCst), 1);
     }
+}
+
+#[test]
+fn an_external_fallback_rejection_returns_unsettled_meter_evidence_and_allows_retry() {
+    use compute_offload::resumable::checkpoint::{
+        CheckpointError, CheckpointStatus, FileCheckpointStore,
+    };
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let planner = learned_planner(
+        0.95,
+        0.2,
+        CostEstimate::default(),
+        &runs,
+        Some(BudgetLimits {
+            max_concurrent: Some(1),
+            ..BudgetLimits::default()
+        }),
+    );
+    let (synthesis, consumer) = synthesis_with_consumer();
+    let registry = ExecutorRegistry::with_default_cpu_arms();
+    let ExecutionOutcome::PendingSynthesis(pending) = execute_until_synthesis_with(
+        vec![synthesis, consumer],
+        None,
+        planner.config.clone(),
+        &registry,
+        &planner,
+    ) else {
+        panic!("the learned route should hand off to an external model");
+    };
+    let portable: serde_json::Value = serde_json::from_str(&pending.request_state).unwrap();
+    let reservation_id = &portable["state"]["pending_reservations"][0]["reservation_id"];
+    assert!(reservation_id.is_string());
+    let mut result = SynthesisResult {
+        operation_id: "link".into(),
+        output: json!({"node_ids": ["rejected output"]}),
+        cost: CostEstimate {
+            prompt_tokens: 100.0,
+            cpu_ms: -1.0,
+            ..Default::default()
+        },
+        raw_confidence: None,
+        observed_success: None,
+        model_id: Some("reported-model".into()),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileCheckpointStore::open(dir.path()).unwrap();
+    let durable = store.save("fixture", pending.clone()).unwrap();
+    let portable_error = resume_plan_with(
+        &pending.request_state,
+        vec![result.clone()],
+        &registry,
+        &planner,
+    )
+    .unwrap_err();
+    let CheckpointError::Reply(durable_error) = store
+        .resume(
+            "fixture",
+            &durable.request_state,
+            vec![result.clone()],
+            &registry,
+            &planner,
+        )
+        .unwrap_err()
+    else {
+        panic!("expected a reply rejection");
+    };
+    assert_eq!(durable_error, portable_error);
+    let wire = serde_json::to_value(portable_error).unwrap();
+    let evidence = &wire["detail"]["accounting_evidence"];
+    assert_eq!(&evidence["reservation_id"], reservation_id);
+    assert_eq!(evidence["reported_cost"]["prompt_tokens"], 100.0);
+    assert_eq!(evidence["reported_cost"]["cpu_ms"], -1.0);
+    assert_eq!(evidence["reported_model_id"], "reported-model");
+    assert!(!wire.to_string().contains("rejected output"));
+    assert!(matches!(
+        store.status("fixture", &durable.request_state).unwrap(),
+        CheckpointStatus::Pending(_)
+    ));
+
+    result.cost.cpu_ms = 5.0;
+    result.output = json!({"node_ids": ["final"]});
+    let ExecutionOutcome::Complete(run) = store
+        .resume(
+            "fixture",
+            &durable.request_state,
+            vec![result],
+            &registry,
+            &planner,
+        )
+        .unwrap()
+    else {
+        panic!("a corrected reply should complete the same frontier");
+    };
+    assert_eq!(run.resolved_inputs["consumer"]["left"], json!(["final"]));
+    let budget = BudgetLedger::restore(run.budget.unwrap()).unwrap();
+    assert_eq!(budget.totals().observed_prompt_tokens, 100.0);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
 
 #[test]

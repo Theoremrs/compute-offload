@@ -1017,6 +1017,17 @@ pub fn execute_operations_with_services(
     registry: &ExecutorRegistry,
     budget: Option<&BudgetLedger>,
 ) -> ExecutionRun {
+    run_operations(operations, snapshot, planner, registry, budget).0
+}
+
+/// The chronological receipt list is an audit trail, not a map of results.
+fn run_operations(
+    operations: Vec<Operation>,
+    snapshot: Option<GraphSnapshot>,
+    planner: &crate::OperationPlanner,
+    registry: &ExecutorRegistry,
+    budget: Option<&BudgetLedger>,
+) -> (ExecutionRun, BTreeMap<String, ExecutionReceipt>) {
     let mut plan = planner.plan(operations);
     let mut ledger = OffloadLedger::default();
     ledger.record_plan(&plan);
@@ -1038,7 +1049,7 @@ pub fn execute_operations_with_services(
         );
         run.run_step(&plan.steps[index], &services, &mut ledger);
     }
-    ExecutionRun {
+    let result = ExecutionRun {
         plan,
         receipts: run.receipts,
         resolved_inputs: run.resolved_inputs,
@@ -1046,7 +1057,8 @@ pub fn execute_operations_with_services(
         calibration_samples: Vec::new(),
         learned_feedback: run.learned_feedback,
         budget: budget.map(BudgetLedger::snapshot),
-    }
+    };
+    (result, run.receipts_by_id)
 }
 
 pub(crate) fn with_binding_dependencies(mut operations: Vec<Operation>) -> Vec<Operation> {
@@ -1201,7 +1213,7 @@ impl RunAccumulator {
             }
             LearnedDispatch::Retry(handoff) => self.receipts.extend(handoff),
         }
-        let fallback = execute_operations_with_services(
+        let (fallback, mut terminal_results) = run_operations(
             vec![residual],
             ctx.snapshot.clone(),
             &fallback_planner,
@@ -1210,18 +1222,15 @@ impl RunAccumulator {
         );
         self.resolved_inputs.extend(fallback.resolved_inputs);
         self.learned_feedback.extend(fallback.learned_feedback);
-        let mut fallback_receipts = fallback.receipts;
-        // All fallback receipts are already accounted for. Only the terminal
-        // receipt becomes available to downstream dependencies.
-        let final_receipt = fallback_receipts.pop();
-        self.receipts.extend(fallback_receipts);
-        if let Some(receipt) = final_receipt {
-            ledger.record_measured_after(&receipt, &self.receipts[first_attempt..]);
-            self.receipts_by_id
-                .insert(receipt.operation_id.clone(), receipt.clone());
-            self.receipts.push(receipt);
-        } else if let Some((last, earlier)) = self.receipts[first_attempt..].split_last() {
-            ledger.record_measured_after(last, earlier);
+        self.receipts.extend(fallback.receipts);
+        if let Some(receipt) = terminal_results.remove(&op.operation_id) {
+            // A single-operation fallback appends its terminal result last,
+            // but only the binding map can tell us whether it exists at all.
+            let last = self.receipts.len() - 1;
+            ledger.record_measured_after(&receipt, &self.receipts[first_attempt..last]);
+            self.receipts_by_id.insert(op.operation_id.clone(), receipt);
+        } else {
+            ledger.record_unfinished_attempts(&op.operation_id, &self.receipts[first_attempt..]);
         }
     }
 }
@@ -1257,26 +1266,46 @@ pub(crate) fn dispatch_learned(
             .retain(|candidate| candidate.executor != step.selected.executor);
         return (LearnedDispatch::Retry(None), None);
     };
-    let dispatch = if receipt
-        .fitness
-        .is_some_and(|fitness| fitness + f64::EPSILON < op.quality_floor)
-    {
-        match reconcile(budget, reservation, &receipt) {
-            Ok(()) => {
+    let dispatch =
+        if let Err(reason) = crate::resumable::validate_synthesis_output(op, &receipt.output) {
+            // A schema violation invalidates the result, not the work already done.
+            // Do not pass malformed output to another arm, including as handoff input.
+            let receipt = receipt.resealed(|receipt| {
+                receipt.output = json!({"error": reason});
+                receipt.evidence = vec![EvidenceClass::Unresolved];
+                receipt.cost.quality = 0.0;
+            });
+            LearnedDispatch::Terminal(
+                settle_learned_attempt(op, &receipt, budget, reservation).unwrap_or(receipt),
+            )
+        } else if receipt
+            .fitness
+            .is_some_and(|fitness| fitness + f64::EPSILON < op.quality_floor)
+        {
+            if let Some(rejected) = settle_learned_attempt(op, &receipt, budget, reservation) {
+                LearnedDispatch::Terminal(rejected)
+            } else {
                 learned::handoff_input(op, &receipt);
                 LearnedDispatch::Retry(Some(receipt))
             }
-            Err(error) => {
-                let (budget, reservation) = budget
-                    .zip(reservation)
-                    .expect("reconciliation requires a reservation");
-                LearnedDispatch::Terminal(fail_accounting(op, &receipt, budget, reservation, error))
-            }
-        }
-    } else {
-        LearnedDispatch::Terminal(account_dispatch(op, receipt, budget, reservation))
-    };
+        } else {
+            LearnedDispatch::Terminal(account_dispatch(op, receipt, budget, reservation))
+        };
     (dispatch, Some(feedback))
+}
+
+/// Settle an attempt as-is, returning an unresolved receipt if accounting fails.
+fn settle_learned_attempt(
+    op: &Operation,
+    receipt: &ExecutionReceipt,
+    budget: Option<&BudgetLedger>,
+    reservation: Option<&Reservation>,
+) -> Option<ExecutionReceipt> {
+    let (budget, reservation) = budget.zip(reservation)?;
+    budget
+        .reconcile(reservation, receipt)
+        .err()
+        .map(|error| fail_accounting(op, receipt, budget, reservation, error))
 }
 
 pub(crate) fn pre_dispatch_refusal(
@@ -1773,21 +1802,48 @@ impl OffloadLedger {
         receipt: &ExecutionReceipt,
         handoffs: &[ExecutionReceipt],
     ) {
+        self.record_attempts(&receipt.operation_id, Some(receipt), handoffs);
+    }
+
+    /// Record work already incurred without presenting an attempt as a result.
+    /// Keep the planned route, but do not claim a result quality or CPU estimate.
+    pub(crate) fn record_unfinished_attempts(
+        &mut self,
+        operation_id: &str,
+        handoffs: &[ExecutionReceipt],
+    ) {
+        if !handoffs.is_empty() {
+            self.record_attempts(operation_id, None, handoffs);
+        }
+    }
+
+    fn record_attempts(
+        &mut self,
+        operation_id: &str,
+        terminal: Option<&ExecutionReceipt>,
+        handoffs: &[ExecutionReceipt],
+    ) {
         if let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|entry| entry.operation_id == receipt.operation_id)
+            .find(|entry| entry.operation_id == operation_id)
         {
-            let injected_tokens = entry
-                .injection_decision
-                .filter(|decision| decision.offload)
-                .map(|decision| decision.injected_tokens as f64)
-                .unwrap_or(0.0);
-            let prior_cpu = entry.selected.cpu_ms;
-            entry.selected = receipt.cost;
-            if !receipt.cpu_time_observation.is_observed() {
-                entry.selected.cpu_ms = prior_cpu;
-            }
+            entry.selected = match terminal {
+                Some(receipt) => {
+                    let mut cost = receipt.cost;
+                    if !receipt.cpu_time_observation.is_observed() {
+                        cost.cpu_ms = entry.selected.cpu_ms;
+                    }
+                    if let Some(decision) =
+                        entry.injection_decision.filter(|decision| decision.offload)
+                    {
+                        cost.prompt_tokens += decision.injected_tokens as f64;
+                    }
+                    entry.selected_executor = receipt.executor.clone();
+                    cost
+                }
+                None => CostEstimate::default(),
+            };
             for attempt in handoffs {
                 entry.selected.prompt_tokens += attempt.cost.prompt_tokens;
                 entry.selected.completion_tokens += attempt.cost.completion_tokens;
@@ -1797,8 +1853,6 @@ impl OffloadLedger {
                     entry.selected.cpu_ms += attempt.cost.cpu_ms;
                 }
             }
-            entry.selected.prompt_tokens += injected_tokens;
-            entry.selected_executor = receipt.executor.clone();
             entry.tokens_saved = (entry.baseline.tokens() - entry.selected.tokens()).max(0.0);
             entry.gpu_seconds_saved =
                 (entry.baseline.gpu_seconds - entry.selected.gpu_seconds).max(0.0);

@@ -58,6 +58,10 @@ cost history. They do not grant a portable runtime access to Theorem context.
 If a dispatched receipt cannot reconcile, the unresolved error receipt
 retains `output.accounting_evidence` with its reservation ID and the reported
 meters. These are recovery claims, not settled spend or consumable output.
+A budgeted external synthesis reply rejected for telemetry or reconciliation
+likewise returns `rejected_metering` with these claims. Resume does not advance
+the pending checkpoint or settle the rejected claim; a corrected reply can
+still be submitted against the same reservation.
 
 ## Versioning
 
@@ -102,7 +106,10 @@ Those attempt receipts are retained for accounting, not supplied as dependency
 results. The operation ledger sums token, GPU, and elapsed time across
 sequential attempts, adding only observed CPU time from handoffs. The terminal
 receipt determines the route and quality; unobserved terminal CPU time retains
-the planner's estimate.
+the planner's estimate. If execution stops before a terminal receipt, the
+ledger retains the planned route, reports no result quality, and counts only
+the work already attempted. Learned synthesis output that fails its declared
+schema is refused and cannot become a dependency result or handoff input.
 
 
 ## Speech amendment

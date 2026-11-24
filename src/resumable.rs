@@ -162,6 +162,13 @@ pub enum ResumeError {
         operation_id: String,
         reason: String,
     },
+    /// A budgeted reply was refused. The checkpoint still holds its reservation;
+    /// these reported meters are evidence for recovery, not observed spend.
+    RejectedMetering {
+        operation_id: String,
+        reason: String,
+        accounting_evidence: Value,
+    },
     InvalidOutput {
         operation_id: String,
         reason: String,
@@ -189,6 +196,11 @@ impl fmt::Display for ResumeError {
             Self::InvalidTelemetry {
                 operation_id,
                 reason,
+            }
+            | Self::RejectedMetering {
+                operation_id,
+                reason,
+                ..
             } => write!(
                 f,
                 "invalid synthesis telemetry for '{operation_id}': {reason}"
@@ -358,6 +370,26 @@ pub(crate) fn synthesis_schema(operation: &Operation) -> Option<&Value> {
     operation.interpretation.get("synthesis_output_schema")
 }
 
+pub(crate) fn validate_synthesis_output(
+    operation: &Operation,
+    output: &Value,
+) -> Result<(), String> {
+    let (OperationKind::NeuralSynthesis, Some(schema)) =
+        (&operation.kind, synthesis_schema(operation))
+    else {
+        return Ok(());
+    };
+    let validator = crate::contracts::compile_schema(schema, "synthesis_output_schema")
+        .map_err(|error| error.to_string())?;
+    validator.validate(output).map_err(|error| {
+        // Name the failing location without echoing the rejected value.
+        format!(
+            "synthesis output does not match its schema at '{}'",
+            error.instance_path()
+        )
+    })
+}
+
 fn invalid_synthesis_schema(plan: &OffloadPlan) -> Option<ExecutionError> {
     plan.steps.iter().find_map(|step| {
         let operation = &step.operation;
@@ -458,17 +490,34 @@ fn accept_replies(
             .remove(&operation_id)
             .expect("checked result presence");
         let telemetry = (result.raw_confidence, result.observed_success);
-        let receipt = synthesis_receipt(state, &operation_id, result)?;
+        let reported_cost = result.cost;
+        let reported_model_id = result.model_id.clone();
         let reservation = state
             .pending_reservations
             .iter()
             .find(|reservation| reservation.operation_id == operation_id);
-        reconcile(budget, reservation, &receipt).map_err(|error| {
-            ResumeError::InvalidTelemetry {
+        let rejected_metering = |reason| match reservation {
+            Some(reservation) => ResumeError::RejectedMetering {
                 operation_id: operation_id.clone(),
-                reason: error.to_string(),
-            }
-        })?;
+                reason,
+                accounting_evidence: json!({
+                    "reservation_id": reservation.reservation_id,
+                    "reported_cost": reported_cost,
+                    "reported_model_id": reported_model_id,
+                }),
+            },
+            None => ResumeError::InvalidTelemetry {
+                operation_id: operation_id.clone(),
+                reason,
+            },
+        };
+        let receipt =
+            synthesis_receipt(state, &operation_id, result).map_err(|error| match error {
+                ResumeError::InvalidTelemetry { reason, .. } => rejected_metering(reason),
+                other => other,
+            })?;
+        reconcile(budget, reservation, &receipt)
+            .map_err(|error| rejected_metering(error.to_string()))?;
         state.record_terminal(receipt);
         if let (Some(raw_score), Some(observed_success)) = telemetry {
             state.calibration_samples.push(CalibrationSample {
@@ -546,16 +595,12 @@ fn synthesis_receipt(
         .iter()
         .find(|step| step.operation.operation_id == operation_id)
         .expect("pending operation belongs to plan");
-    if let Some(schema) = synthesis_schema(&step.operation) {
-        let fail = |reason| ResumeError::InvalidOutput {
+    validate_synthesis_output(&step.operation, &result.output).map_err(|reason| {
+        ResumeError::InvalidOutput {
             operation_id: operation_id.to_string(),
             reason,
-        };
-        crate::contracts::compile_schema(schema, "synthesis_output_schema")
-            .map_err(|error| fail(error.to_string()))?
-            .validate(&result.output)
-            .map_err(|error| fail(error.to_string()))?;
-    }
+        }
+    })?;
     let executor = match step.selected.executor {
         ExecutorKind::ExpensiveModel => ExecutorKind::ExpensiveModel,
         _ => ExecutorKind::CheapModel,
@@ -711,10 +756,9 @@ impl ResumeState {
     }
 
     fn flush_handoffs(&mut self) {
-        for handoffs in std::mem::take(&mut self.handoffs).into_values() {
-            if let Some((last, earlier)) = handoffs.split_last() {
-                self.ledger.record_measured_after(last, earlier);
-            }
+        for (operation_id, handoffs) in std::mem::take(&mut self.handoffs) {
+            self.ledger
+                .record_unfinished_attempts(&operation_id, &handoffs);
             self.receipts.extend(handoffs);
         }
     }
@@ -733,6 +777,16 @@ impl ResumeState {
         // and dependency metadata in the durable plan.
         std::mem::swap(&mut original.operation, &mut fallback.operation);
         *original = fallback;
+        if let Some(entry) = self
+            .ledger
+            .entries
+            .iter_mut()
+            .find(|entry| entry.operation_id == original.operation.operation_id)
+        {
+            let injection = entry.injection_decision;
+            *entry = original.ledger_entry.clone();
+            entry.injection_decision = injection;
+        }
         self.plan.totals =
             self.plan
                 .steps
@@ -1085,25 +1139,38 @@ fn run_ready_step(
         budget,
     ) {
         Ok(fallback) => Ok(fallback),
-        Err(refusal) => {
-            let StepRefusal {
+        Err(refusal) => match *refusal {
+            StepRefusal::Budget {
                 operation,
                 executor,
                 error,
-            } = *refusal;
-            Err(Box::new(budget_failure(
+            } => Err(Box::new(budget_failure(
                 state, &operation, executor, error, budget,
-            )))
-        }
+            ))),
+            StepRefusal::Prompt {
+                operation,
+                executor,
+                refusal,
+            } => Err(Box::new(prompt_refusal_failure(
+                state, &operation, executor, refusal, budget,
+            ))),
+        },
     }
 }
 
-/// The run's budget refused a ready step's hold before it was dispatched.
+/// Admission refused a ready step before it was dispatched.
 /// Boxed by `dispatch_ready_step` because it carries the resolved operation.
-struct StepRefusal {
-    operation: Operation,
-    executor: ExecutorKind,
-    error: BudgetError,
+enum StepRefusal {
+    Budget {
+        operation: Operation,
+        executor: ExecutorKind,
+        error: BudgetError,
+    },
+    Prompt {
+        operation: Operation,
+        executor: ExecutorKind,
+        refusal: crate::context::AdmissionRefusal,
+    },
 }
 
 /// Bind, admit, reserve, dispatch and account for one ready step through the
@@ -1145,10 +1212,22 @@ fn dispatch_ready_step(
             state.select_external_fallback(index, step);
             return Ok(Some(operation));
         }
+        if let Some(refusal) = crate::executors::admit_synthesis_prompt(
+            &operation,
+            &step,
+            &state.config.prompt_policy,
+            &planner.runtime.counters,
+        ) {
+            return Err(Box::new(StepRefusal::Prompt {
+                operation,
+                executor: step.selected.executor,
+                refusal,
+            }));
+        }
         let reservation = match reserve_for(budget, &operation, &step) {
             Ok(reservation) => reservation,
             Err(error) => {
-                return Err(Box::new(StepRefusal {
+                return Err(Box::new(StepRefusal::Budget {
                     operation,
                     executor: step.selected.executor,
                     error,
@@ -1371,6 +1450,48 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, ResumeError::InvalidTelemetry { .. }));
+    }
+
+    #[test]
+    fn reconciliation_refusal_keeps_the_meter_claim_without_recording_a_result() {
+        let limits = crate::budget::BudgetLimits::default();
+        let config = PlannerConfig {
+            budget: Some(limits.clone()),
+            ..Default::default()
+        };
+        let ExecutionOutcome::PendingSynthesis(pending) =
+            execute_until_synthesis(vec![synthesis("write")], None, config)
+        else {
+            panic!("expected pending synthesis");
+        };
+        let mut state = decode_state(&pending.request_state).unwrap();
+        let result = SynthesisResult {
+            operation_id: "write".into(),
+            output: json!({"text": "done"}),
+            cost: CostEstimate {
+                prompt_tokens: 100.0,
+                ..Default::default()
+            },
+            raw_confidence: None,
+            observed_success: None,
+            model_id: None,
+        };
+        let reply = BTreeMap::from([("write".into(), result)]);
+        let unrelated_budget = BudgetLedger::new(limits);
+        let error = accept_replies(&mut state, reply, Some(&unrelated_budget)).unwrap_err();
+        let ResumeError::RejectedMetering {
+            accounting_evidence,
+            ..
+        } = error
+        else {
+            panic!("expected typed accounting evidence");
+        };
+        assert_eq!(
+            accounting_evidence["reservation_id"],
+            state.pending_reservations[0].reservation_id
+        );
+        assert_eq!(accounting_evidence["reported_cost"]["prompt_tokens"], 100.0);
+        assert!(state.receipts.is_empty());
     }
 
     #[test]
