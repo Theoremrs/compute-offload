@@ -1537,7 +1537,7 @@ fn bare_atom_end(characters: &[char], start: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2467,15 +2467,20 @@ mod tests {
     }
 
     #[cfg(unix)]
-    struct FakeSolver {
-        directory: PathBuf,
-        binary: PathBuf,
+    pub(crate) struct FakeSolver {
+        pub(crate) directory: PathBuf,
+        pub(crate) binary: PathBuf,
         transcript: PathBuf,
     }
 
     #[cfg(unix)]
     impl FakeSolver {
-        fn new(version: &str, status: &str, payload: &str, behavior: Option<&str>) -> Self {
+        pub(crate) fn new(
+            version: &str,
+            status: &str,
+            payload: &str,
+            behavior: Option<&str>,
+        ) -> Self {
             use std::os::unix::fs::PermissionsExt;
 
             let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
@@ -2557,7 +2562,7 @@ mod tests {
         /// a moment has passed since it was first seen, so the dialogue is
         /// parked in the step after that line rather than racing the write
         /// that produced it.
-        fn cancel_after(&self, marker: &'static str) -> impl Fn() -> Option<String> {
+        pub(crate) fn cancel_after(&self, marker: &'static str) -> impl Fn() -> Option<String> {
             let transcript = self.transcript.clone();
             let seen = std::cell::Cell::new(None::<Instant>);
             move || {
@@ -2572,7 +2577,7 @@ mod tests {
             }
         }
 
-        fn config(&self, time_limit_ms: u64, seed: u64) -> SmtBackendConfig {
+        pub(crate) fn config(&self, time_limit_ms: u64, seed: u64) -> SmtBackendConfig {
             SmtBackendConfig {
                 binary: self.binary.clone(),
                 args: Vec::new(),

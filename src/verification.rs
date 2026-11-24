@@ -47,49 +47,37 @@ const SOLVER_VARIABLE_PREFIX: &str = "co_var_";
 /// Why a term, variable or assignment could not be constructed. This is the whole
 /// admission rule. It is an error carried in a `Result`, never a wire payload, so it
 /// reports through [`fmt::Display`] rather than serde.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Rejected {
-    InvalidVariableName {
-        name: String,
-        detail: String,
-    },
+    #[error("variable `{name}`: {detail}")]
+    InvalidVariableName { name: String, detail: String },
     /// Also the refusal of a second pin on one variable, which would make the
     /// recorded inputs unsatisfiable and every refutation vacuously `unsat`.
+    #[error("variable `{0}` declared twice")]
     DuplicateVariable(String),
+    #[error("more than {0} variables")]
     TooManyVariables(usize),
     /// Reaching this requires a constructor, because the term interior is private:
     /// an unbounded term cannot be built at all.
+    #[error("nesting exceeds {0}")]
     TooDeep(usize),
+    #[error("formula exceeds {0} nodes")]
     TooLarge(usize),
     /// `and`/`or` need at least one operand; use [`Formula::constant`] for a unit.
+    #[error("`{0}` needs an operand")]
     EmptyNary(&'static str),
     /// A re-check needs at least one new pin.
+    #[error("a candidate needs a new assignment")]
     EmptyCandidate,
     /// A candidate may not introduce a symbol the condition never declared, nor
     /// re-pin a recorded input to force the refutation `unsat`.
+    #[error("`{0}` is not declared")]
     UndeclaredVariable(String),
+    #[error("`{0}` assigned twice")]
     DuplicateAssignment(String),
+    #[error("`{0}` is a recorded input")]
     InputAlreadyRecorded(String),
 }
-
-impl fmt::Display for Rejected {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidVariableName { name, detail } => write!(f, "variable `{name}`: {detail}"),
-            Self::DuplicateVariable(name) => write!(f, "variable `{name}` declared twice"),
-            Self::TooManyVariables(limit) => write!(f, "more than {limit} variables"),
-            Self::TooDeep(limit) => write!(f, "nesting exceeds {limit}"),
-            Self::TooLarge(limit) => write!(f, "formula exceeds {limit} nodes"),
-            Self::EmptyNary(operator) => write!(f, "`{operator}` needs an operand"),
-            Self::EmptyCandidate => write!(f, "a candidate needs a new assignment"),
-            Self::UndeclaredVariable(name) => write!(f, "`{name}` is not declared"),
-            Self::DuplicateAssignment(name) => write!(f, "`{name}` assigned twice"),
-            Self::InputAlreadyRecorded(name) => write!(f, "`{name}` is a recorded input"),
-        }
-    }
-}
-
-impl std::error::Error for Rejected {}
 
 /// One declared Boolean variable.
 ///
@@ -351,38 +339,40 @@ impl Term {
             Self::Constant(value) => Some(*value),
             Self::Variable(variable) => lookup(variable.name()),
             Self::Not(inner) => inner.evaluate(lookup).map(|value| !value),
-            // Three-valued, so a partial model still decides what it fixes: a
-            // conjunction with one false operand is false however the rest read,
-            // and propagating the unknown instead would discard a checkable
-            // counterexample.
-            Self::And(operands) => {
-                let mut unknown = false;
-                for operand in operands {
-                    match operand.evaluate(lookup) {
-                        Some(false) => return Some(false),
-                        Some(true) => {}
-                        None => unknown = true,
-                    }
-                }
-                (!unknown).then_some(true)
-            }
-            Self::Or(operands) => {
-                let mut unknown = false;
-                for operand in operands {
-                    match operand.evaluate(lookup) {
-                        Some(true) => return Some(true),
-                        Some(false) => {}
-                        None => unknown = true,
-                    }
-                }
-                (!unknown).then_some(false)
-            }
-            Self::Implies(pair) => match (pair.0.evaluate(lookup), pair.1.evaluate(lookup)) {
-                (Some(false), _) | (_, Some(true)) => Some(true),
-                (Some(true), Some(false)) => Some(false),
-                _ => None,
-            },
+            Self::And(operands) => decided_by(operands, lookup, false),
+            Self::Or(operands) => decided_by(operands, lookup, true),
+            Self::Implies(pair) => implication(pair.0.evaluate(lookup), pair.1.evaluate(lookup)),
         }
+    }
+}
+
+/// Three-valued `and` (`dominant` false) or `or` (`dominant` true), so a partial
+/// model still decides what it fixes: one operand reading `dominant` settles the
+/// term however the rest read, and propagating the unknown instead would discard
+/// a checkable counterexample. Otherwise the term is `!dominant` only when every
+/// operand was known.
+fn decided_by(
+    operands: &[Term],
+    lookup: &dyn Fn(&str) -> Option<bool>,
+    dominant: bool,
+) -> Option<bool> {
+    let mut unknown = false;
+    for operand in operands {
+        match operand.evaluate(lookup) {
+            Some(value) if value == dominant => return Some(dominant),
+            Some(_) => {}
+            None => unknown = true,
+        }
+    }
+    (!unknown).then_some(!dominant)
+}
+
+/// Three-valued `=>`: a false premise or a true conclusion settles it.
+fn implication(premise: Option<bool>, conclusion: Option<bool>) -> Option<bool> {
+    match (premise, conclusion) {
+        (Some(false), _) | (_, Some(true)) => Some(true),
+        (Some(true), Some(false)) => Some(false),
+        _ => None,
     }
 }
 
@@ -819,34 +809,10 @@ impl VerificationEngine for SmtEngine {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
         };
-        // A process fault before the solver starts has no backend version.
-        let unanswered = output
-            .get("backend_version")
-            .is_none_or(|value| value.is_null());
-        let status = match text("status") {
-            "sat" => EngineStatus::Sat,
-            "unsat" => EngineStatus::Unsat,
-            "timeout" => EngineStatus::Timeout,
-            "unknown" => EngineStatus::Unknown,
-            "cancelled" => EngineStatus::Cancelled,
-            "invalid" if unanswered => EngineStatus::Fault,
-            "invalid" => EngineStatus::Invalid,
-            _ => EngineStatus::Fault,
-        };
         EngineReply {
-            status,
+            status: engine_status(output),
             problem_hash: text("formula_hash").to_string(),
-            core: output
-                .get("core")
-                .and_then(Value::as_array)
-                .map(|values| {
-                    values
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            core: core_ids(output),
             bindings: literal_bindings(output.get("model")),
             backend: text("backend").to_string(),
             backend_version: text("backend_version").to_string(),
@@ -862,6 +828,40 @@ impl VerificationEngine for SmtEngine {
                 .map(str::to_string),
         }
     }
+}
+
+/// The engine status a receipt's `status` names. `invalid` splits by whether a
+/// solver answered at all: a process fault before the solver starts has no
+/// backend version.
+fn engine_status(output: &Value) -> EngineStatus {
+    let unanswered = output
+        .get("backend_version")
+        .is_none_or(|value| value.is_null());
+    match output.get("status").and_then(Value::as_str) {
+        Some("sat") => EngineStatus::Sat,
+        Some("unsat") => EngineStatus::Unsat,
+        Some("timeout") => EngineStatus::Timeout,
+        Some("unknown") => EngineStatus::Unknown,
+        Some("cancelled") => EngineStatus::Cancelled,
+        Some("invalid") if unanswered => EngineStatus::Fault,
+        Some("invalid") => EngineStatus::Invalid,
+        _ => EngineStatus::Fault,
+    }
+}
+
+/// Assertion ids of the receipt's unsat core, if it carries one.
+fn core_ids(output: &Value) -> Vec<String> {
+    output
+        .get("core")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Read only literal Boolean bindings of the engine's model.
@@ -916,19 +916,7 @@ fn interpret(contract: &VerificationContract, problem: &Problem, reply: &EngineR
     // Attribution first: a reply carrying a stale hash is a correlation failure, not
     // a hold, whichever status it claims.
     if reply.problem_hash != problem.hash() {
-        return Verdict::Unresolved {
-            reason: Unresolved::Correlation {
-                detail: format!(
-                    "reply named problem {} for the problem sent as {}",
-                    if reply.problem_hash.is_empty() {
-                        "(none)"
-                    } else {
-                        &reply.problem_hash
-                    },
-                    problem.hash()
-                ),
-            },
-        };
+        return uncorrelated(problem, reply);
     }
     let evidence = evidence(reply);
     match reply.status {
@@ -940,20 +928,7 @@ fn interpret(contract: &VerificationContract, problem: &Problem, reply: &EngineR
                 evidence,
             }
         }
-        EngineStatus::Sat => match witness(contract, problem, reply) {
-            Some(counterexample) => Verdict::Violated {
-                counterexample,
-                evidence,
-            },
-            None => Verdict::Unresolved {
-                reason: Unresolved::Unwitnessed {
-                    detail: "the model's assignment does not falsify the acceptance \
-                     formula under the recorded inputs"
-                        .to_string(),
-                    evidence,
-                },
-            },
-        },
+        EngineStatus::Sat => checked_sat(contract, problem, reply, evidence),
         EngineStatus::Timeout => Verdict::Unresolved {
             reason: Unresolved::Timeout { evidence },
         },
@@ -976,6 +951,47 @@ fn interpret(contract: &VerificationContract, problem: &Problem, reply: &EngineR
         EngineStatus::Fault => Verdict::Unresolved {
             reason: Unresolved::Fault {
                 detail: detail(reply),
+            },
+        },
+    }
+}
+
+/// A reply carrying another problem's hash, named as the correlation failure it is.
+fn uncorrelated(problem: &Problem, reply: &EngineReply) -> Verdict {
+    let named = if reply.problem_hash.is_empty() {
+        "(none)"
+    } else {
+        &reply.problem_hash
+    };
+    Verdict::Unresolved {
+        reason: Unresolved::Correlation {
+            detail: format!(
+                "reply named problem {named} for the problem sent as {}",
+                problem.hash()
+            ),
+        },
+    }
+}
+
+/// A `sat` reply violates only with a witness checked here; otherwise it is
+/// unwitnessed.
+fn checked_sat(
+    contract: &VerificationContract,
+    problem: &Problem,
+    reply: &EngineReply,
+    evidence: Evidence,
+) -> Verdict {
+    match witness(contract, problem, reply) {
+        Some(counterexample) => Verdict::Violated {
+            counterexample,
+            evidence,
+        },
+        None => Verdict::Unresolved {
+            reason: Unresolved::Unwitnessed {
+                detail: "the model's assignment does not falsify the acceptance \
+                 formula under the recorded inputs"
+                    .to_string(),
+                evidence,
             },
         },
     }
@@ -2272,5 +2288,267 @@ mod tests {
                 .iter()
                 .all(|pin| { matches!(pin.variable.as_str(), "exit" | "refute") }));
         }
+    }
+
+    // ------------------------------------------------------- pinned behaviour
+
+    #[test]
+    fn rejections_render_their_stable_messages() {
+        let cases = [
+            (
+                Rejected::InvalidVariableName {
+                    name: "1st".to_string(),
+                    detail: "must start with a letter".to_string(),
+                },
+                "variable `1st`: must start with a letter",
+            ),
+            (
+                Rejected::DuplicateVariable("a".to_string()),
+                "variable `a` declared twice",
+            ),
+            (Rejected::TooManyVariables(64), "more than 64 variables"),
+            (Rejected::TooDeep(32), "nesting exceeds 32"),
+            (Rejected::TooLarge(512), "formula exceeds 512 nodes"),
+            (Rejected::EmptyNary("or"), "`or` needs an operand"),
+            (
+                Rejected::EmptyCandidate,
+                "a candidate needs a new assignment",
+            ),
+            (
+                Rejected::UndeclaredVariable("z".to_string()),
+                "`z` is not declared",
+            ),
+            (
+                Rejected::DuplicateAssignment("b".to_string()),
+                "`b` assigned twice",
+            ),
+            (
+                Rejected::InputAlreadyRecorded("c".to_string()),
+                "`c` is a recorded input",
+            ),
+        ];
+        for (rejected, message) in cases {
+            assert_eq!(rejected.to_string(), message);
+            assert!(std::error::Error::source(&rejected).is_none());
+        }
+    }
+
+    #[test]
+    fn evaluation_is_three_valued_and_decides_what_a_partial_model_fixes() {
+        // `t` is true, `f` false, `u` unbound.
+        let lookup = |name: &str| match name {
+            "t" => Some(true),
+            "f" => Some(false),
+            _ => None,
+        };
+        let eval = |formula: Formula| formula.evaluate(&lookup);
+        let implies = |premise: &str, conclusion: &str| f(premise).implies(f(conclusion)).unwrap();
+        assert_eq!(eval(Formula::constant(true)), Some(true));
+        assert_eq!(eval(f("u")), None);
+        assert_eq!(eval(not(f("t"))), Some(false));
+        assert_eq!(eval(not(f("u"))), None);
+
+        assert_eq!(eval(and([f("t"), f("t")])), Some(true));
+        assert_eq!(
+            eval(and([f("u"), f("f")])),
+            Some(false),
+            "false settles and"
+        );
+        assert_eq!(eval(and([f("t"), f("u")])), None);
+
+        assert_eq!(eval(or([f("f"), f("f")])), Some(false));
+        assert_eq!(eval(or([f("u"), f("t")])), Some(true), "true settles or");
+        assert_eq!(eval(or([f("f"), f("u")])), None);
+
+        assert_eq!(eval(implies("f", "u")), Some(true), "false premise");
+        assert_eq!(eval(implies("u", "t")), Some(true), "true conclusion");
+        assert_eq!(eval(implies("t", "f")), Some(false));
+        assert_eq!(eval(implies("t", "u")), None);
+        assert_eq!(eval(implies("u", "f")), None);
+    }
+
+    #[test]
+    fn a_reply_naming_no_problem_says_so() {
+        let condition = open();
+        let problem = compile(&condition, None);
+        let unnamed = reply(EngineStatus::Unsat);
+        let Verdict::Unresolved {
+            reason: Unresolved::Correlation { detail },
+        } = interpret(&condition, &problem, &unnamed)
+        else {
+            panic!("an unattributed reply must not resolve");
+        };
+        assert_eq!(
+            detail,
+            format!(
+                "reply named problem (none) for the problem sent as {}",
+                problem.hash()
+            )
+        );
+    }
+
+    #[test]
+    fn only_nullary_boolean_literals_in_the_variable_namespace_bind() {
+        let model = serde_json::json!({
+            "smtlib": "(...)",
+            "bindings": {
+                "co_var_a": {"arguments": [], "sort": "Bool", "value": true},
+                "co_var_b": {"arguments": [], "sort": "Bool", "value": false},
+                "co_var_f": {"arguments": [["x", "Bool"]], "sort": "Bool", "value": true},
+                "co_var_n": {"arguments": [], "sort": "Int", "value": 3},
+                "co_var_s": {"arguments": [], "sort": "Bool", "value": "(ite p true false)"},
+                "co_var_w": {"sort": "Bool", "value": true},
+                "refute": {"arguments": [], "sort": "Bool", "value": false},
+            }
+        });
+        assert_eq!(
+            literal_bindings(Some(&model)),
+            BTreeMap::from([("a".to_string(), true), ("b".to_string(), false)])
+        );
+        assert!(literal_bindings(None).is_empty());
+        assert!(literal_bindings(Some(&serde_json::json!({"smtlib": "()"}))).is_empty());
+        assert!(literal_bindings(Some(&serde_json::json!({"bindings": []}))).is_empty());
+    }
+
+    #[test]
+    fn a_receipt_status_maps_to_one_engine_status() {
+        let status = |status: Value, version: Value| {
+            engine_status(&serde_json::json!({"status": status, "backend_version": version}))
+        };
+        let answered = || Value::from("Z3 version 4.13.3");
+        assert_eq!(status("sat".into(), answered()), EngineStatus::Sat);
+        assert_eq!(status("unsat".into(), answered()), EngineStatus::Unsat);
+        assert_eq!(status("timeout".into(), answered()), EngineStatus::Timeout);
+        assert_eq!(status("unknown".into(), answered()), EngineStatus::Unknown);
+        assert_eq!(
+            status("cancelled".into(), Value::Null),
+            EngineStatus::Cancelled
+        );
+        assert_eq!(status("invalid".into(), answered()), EngineStatus::Invalid);
+        assert_eq!(status("invalid".into(), Value::Null), EngineStatus::Fault);
+        assert_eq!(
+            engine_status(&serde_json::json!({"status": "invalid"})),
+            EngineStatus::Fault,
+            "no version at all is a fault too"
+        );
+        assert_eq!(status("exploded".into(), answered()), EngineStatus::Fault);
+        assert_eq!(status(Value::Null, answered()), EngineStatus::Fault);
+        assert_eq!(
+            core_ids(&serde_json::json!({"core": ["input0", 7, "refute"]})),
+            vec!["input0", "refute"]
+        );
+        assert!(core_ids(&serde_json::json!({"core": "input0"})).is_empty());
+    }
+
+    // ------------------------------------------------- the shipped SMT engine
+
+    /// The shipped engine over a scripted solver installed under the name `z3`, so
+    /// the real executor dialogue runs without an installed backend.
+    #[cfg(unix)]
+    fn scripted(status: &str, payload: &str) -> (smt::tests::FakeSolver, SmtEngine) {
+        let solver = smt::tests::FakeSolver::new("Z3 version 4.13.3", status, payload, None);
+        let binary = solver.directory.join("z3");
+        std::os::unix::fs::symlink(&solver.binary, &binary).expect("name the fixture z3");
+        let mut config = solver.config(DEFAULT_TIME_LIMIT_MS, 0);
+        config.binary = binary;
+        (solver, SmtEngine { config })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shipped_engine_serves_only_the_backend_it_holds() {
+        let (_solver, engine) = scripted("sat", "()");
+        assert_eq!(engine.provides(&open()), None);
+        assert_eq!(engine.provides(&open().with_backend("z3")), None);
+        assert_eq!(
+            engine.provides(&open().with_backend("cvc5")).as_deref(),
+            Some("this engine holds z3, not cvc5")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shipped_engine_reports_a_model_as_a_checked_counterexample() {
+        let (_solver, engine) = scripted(
+            "sat",
+            "((define-fun co_var_a () Bool false) (define-fun refute () Bool true))",
+        );
+        let condition = open().with_time_limit_ms(1_234);
+        let problem = compile(&condition, None);
+        let answer = engine.solve(&problem, &condition);
+        assert_eq!(answer.status, EngineStatus::Sat, "{answer:?}");
+        assert_eq!(answer.problem_hash, problem.hash());
+        assert_eq!(answer.bindings, BTreeMap::from([("a".to_string(), false)]));
+        assert!(answer.core.is_empty());
+        assert_eq!(answer.backend, "z3");
+        assert_eq!(answer.backend_version, "Z3 version 4.13.3");
+        assert_eq!(answer.time_limit_ms, 1_234);
+        assert!(answer.receipt_hash.starts_with("sha256:"), "{answer:?}");
+        assert_eq!(answer.detail, None);
+        let Verdict::Violated { counterexample, .. } = interpret(&condition, &problem, &answer)
+        else {
+            panic!("a falsifying model must violate");
+        };
+        assert_eq!(
+            counterexample.assignment,
+            vec![Assignment {
+                variable: "a".to_string(),
+                value: false
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shipped_engine_reports_its_core_as_support() {
+        let (_solver, engine) = scripted("unsat", "(input0 refute)");
+        let condition = entailed();
+        let problem = compile(&condition, None);
+        let answer = engine.solve(&problem, &condition);
+        assert_eq!(answer.status, EngineStatus::Unsat, "{answer:?}");
+        assert_eq!(answer.core, vec!["input0", "refute"]);
+        assert!(answer.bindings.is_empty());
+        let Verdict::Holds { support, .. } = interpret(&condition, &problem, &answer) else {
+            panic!("an attributed unsat must hold");
+        };
+        assert_eq!(
+            support,
+            vec![Assignment {
+                variable: "a".to_string(),
+                value: true
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shipped_engine_reports_an_unknown_without_a_claim() {
+        let (_solver, engine) = scripted("unknown", "(:reason-unknown \"incomplete\")");
+        let condition = open();
+        let problem = compile(&condition, None);
+        let answer = engine.solve(&problem, &condition);
+        assert_eq!(answer.status, EngineStatus::Unknown, "{answer:?}");
+        assert!(answer.core.is_empty());
+        assert!(answer.bindings.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shipped_engine_separates_a_rejection_from_a_fault() {
+        let (_solver, engine) = scripted("(error \"unsupported\")", "()");
+        let condition = open();
+        let problem = compile(&condition, None);
+        let rejected = engine.solve(&problem, &condition);
+        assert_eq!(rejected.status, EngineStatus::Invalid, "{rejected:?}");
+        assert_eq!(rejected.backend_version, "Z3 version 4.13.3");
+        // A solver rejection settles as `invalid` with no `error` text.
+        assert_eq!(rejected.detail, None, "{rejected:?}");
+
+        let (solver, mut engine) = scripted("sat", "()");
+        engine.config.binary = solver.directory.join("missing").join("z3");
+        let fault = engine.solve(&problem, &condition);
+        assert_eq!(fault.status, EngineStatus::Fault, "{fault:?}");
+        assert_eq!(fault.backend_version, "");
+        assert!(fault.detail.is_some_and(|detail| !detail.is_empty()));
     }
 }
