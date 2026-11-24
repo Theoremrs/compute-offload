@@ -2174,11 +2174,16 @@
         "CO-CAP-04",
         "CO-PERF-03"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a general research session does not start Julia, R, Stan and every learned verifier merely because those adapters are installed.",
+      "status": "partial",
+      "implementation": ["src/conjunction.rs"],
+      "acceptance_tests": [
+        "tests/problog_activation.rs::a_refused_declaration_set_never_asks_for_a_worker",
+        "tests/problog_activation.rs::activation_is_per_call_and_retains_nothing"
+      ],
+      "evidence": [
+        {"class": "real_native_backend_integration", "path": "docs/plans/w12-statistics/RECORD.md#activation-admission-and-retained-state"}
+      ],
+      "remaining": "The opt-in ProbLog profile activates only after admission and records startup and memory observations. Multi-profile research-session admission and common startup and memory declarations remain open.",
       "next_gate": "W12 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T30",
@@ -3015,11 +3020,15 @@
         "CO-CAP-04",
         "CO-POLY-05"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "inactive specialist profiles consume no per-user worker allocation unless explicitly provisioned.",
+      "status": "partial",
+      "implementation": ["src/conjunction.rs", "scripts/problog_activation_probe.py"],
+      "acceptance_tests": [
+        "tests/problog_activation.rs::activation_is_per_call_and_retains_nothing"
+      ],
+      "evidence": [
+        {"class": "real_native_backend_integration", "path": "docs/plans/w12-statistics/RECORD.md#activation-admission-and-retained-state"}
+      ],
+      "remaining": "The admitted ProbLog profile uses one supervised worker per call and retains no resident worker. Concurrency and memory enforcement across profiles, host-wide limits, and deployment-wide evidence remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T33"
