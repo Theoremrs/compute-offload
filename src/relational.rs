@@ -348,3 +348,54 @@ fn invalid_request(reason: &str) -> TableQueryError {
         reason: reason.into(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_table_query_error_reads_as_its_fixed_message() {
+        let reason = || "why".to_string();
+        let cases = [
+            (
+                TableQueryError::Unavailable,
+                "the relational profile is unavailable",
+            ),
+            (
+                TableQueryError::InvalidRequest { reason: reason() },
+                "invalid table query: why",
+            ),
+            (
+                TableQueryError::UnsupportedSchema { reason: reason() },
+                "unsupported table schema: why",
+            ),
+            (
+                TableQueryError::InvalidArrow,
+                "invalid or unsupported Arrow IPC file",
+            ),
+            (
+                TableQueryError::LimitExceeded {
+                    axis: "input_rows".into(),
+                    maximum: 4096,
+                },
+                "table input_rows exceeds 4096",
+            ),
+            (
+                TableQueryError::Backend { reason: reason() },
+                "DataFusion query failed: why",
+            ),
+            (
+                TableQueryError::InvalidWorkerResult,
+                "the engine returned an invalid table result",
+            ),
+            (
+                TableQueryError::from(CorpusError::Expired),
+                "corpus grant expired",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+}
