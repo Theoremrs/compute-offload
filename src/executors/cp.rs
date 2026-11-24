@@ -266,115 +266,113 @@ enum BackendTemplate {
 }
 
 impl BackendTemplate {
+    /// Refuse a backend outcome whose payload contradicts its own fidelity or
+    /// this template, so a contradictory result is never published as a
+    /// solver result. Each check names the field it rejects.
     fn check_outcome(self, outcome: &CpOutcome) -> Result<(), CpError> {
-        let (template, rows, unit, task_count) = match self {
-            Self::Pack => ("pack", "chosen", ObjectiveUnit::ValueScaled, None),
-            Self::Schedule { task_count } => (
-                "schedule",
-                "tasks",
-                ObjectiveUnit::RelativeTime,
-                Some(task_count),
-            ),
-            Self::Assign { task_count } => (
-                "assign",
-                "assignments",
-                ObjectiveUnit::ValueScaled,
-                Some(task_count),
-            ),
-        };
         let fidelity = outcome.fidelity;
         let candidate = fidelity.solution_availability == SolutionAvailability::Available;
-        if outcome.template != template {
-            return Err(CpError::backend(
-                "template",
-                format!("expected {template} result"),
-            ));
+        let template = self.name();
+        require(
+            outcome.template == template,
+            "template",
+            format!("expected {template} result"),
+        )?;
+        require(
+            outcome.status == fidelity.status(),
+            "status",
+            "status does not match solver fidelity",
+        )?;
+        require(
+            self.searched_consistently(fidelity, candidate),
+            "solver_fidelity",
+            "inconsistent search result",
+        )?;
+        require(
+            self.solution_matches(&outcome.solution, candidate),
+            "solution",
+            "solution payload does not match availability",
+        )?;
+        require(
+            self.objective_matches(outcome.objective.as_ref(), candidate),
+            "objective",
+            "objective does not match candidate or template",
+        )?;
+        require(
+            outcome.proof.is_some() == (fidelity.certificate == CertificateReport::StoredUnchecked),
+            "proof",
+            "proof reference does not match certificate state",
+        )?;
+        require(
+            residuals_match(fidelity.residuals, &outcome.constraint_slack, candidate),
+            "constraint_slack",
+            "payload does not match residual state",
+        )
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Pack => "pack",
+            Self::Schedule { .. } => "schedule",
+            Self::Assign { .. } => "assign",
         }
-        if outcome.status != fidelity.status() {
-            return Err(CpError::backend(
-                "status",
-                "status does not match solver fidelity",
-            ));
-        }
-        if matches!(
+    }
+
+    /// A searched run whose axes are exactly what [`SolverFidelity::searched`]
+    /// would project for this template; a run that never searched is refused.
+    fn searched_consistently(self, fidelity: SolverFidelity, candidate: bool) -> bool {
+        let unit = match self {
+            Self::Schedule { .. } => ObjectiveUnit::RelativeTime,
+            Self::Pack | Self::Assign { .. } => ObjectiveUnit::ValueScaled,
+        };
+        !matches!(
             fidelity.termination,
             SolverTermination::NotRun { .. } | SolverTermination::AdapterFailed
-        ) || fidelity
-            != SolverFidelity::searched(
+        ) && fidelity
+            == SolverFidelity::searched(
                 fidelity.termination,
                 candidate,
                 fidelity.residuals,
                 fidelity.certificate,
                 unit,
             )
-        {
-            return Err(CpError::backend(
-                "solver_fidelity",
-                "inconsistent search result",
-            ));
+    }
+
+    /// A candidate has one well-formed row per task; no candidate, no rows.
+    fn solution_matches(self, solution: &Value, candidate: bool) -> bool {
+        if !candidate {
+            return solution.as_object().is_some_and(serde_json::Map::is_empty);
         }
-        let solution_matches = if candidate {
-            outcome.solution[rows].as_array().is_some_and(|rows| {
-                task_count.is_none_or(|count| rows.len() == count)
-                    && rows.iter().all(|row| match self {
-                        Self::Pack => row.is_string(),
-                        Self::Schedule { .. } => {
-                            row["task_id"].is_string()
-                                && row["start"].is_u64()
-                                && row["end"].is_u64()
-                        }
-                        Self::Assign { .. } => {
-                            row["task_id"].is_string()
-                                && row["agent_id"].is_string()
-                                && row["value_scaled"].is_u64()
-                        }
-                    })
-            })
-        } else {
-            outcome
-                .solution
-                .as_object()
-                .is_some_and(serde_json::Map::is_empty)
+        let (key, task_count) = match self {
+            Self::Pack => ("chosen", None),
+            Self::Schedule { task_count } => ("tasks", Some(task_count)),
+            Self::Assign { task_count } => ("assignments", Some(task_count)),
         };
-        if !solution_matches {
-            return Err(CpError::backend(
-                "solution",
-                "solution payload does not match availability",
-            ));
-        }
-        match &outcome.objective {
-            Some(objective) if candidate && self.has_objective(objective) => {}
-            None if !candidate => {}
-            _ => {
-                return Err(CpError::backend(
-                    "objective",
-                    "objective does not match candidate or template",
-                ))
+        solution[key].as_array().is_some_and(|rows| {
+            task_count.is_none_or(|count| rows.len() == count)
+                && rows.iter().all(|row| self.row_matches(row))
+        })
+    }
+
+    fn row_matches(self, row: &Value) -> bool {
+        match self {
+            Self::Pack => row.is_string(),
+            Self::Schedule { .. } => {
+                row["task_id"].is_string() && row["start"].is_u64() && row["end"].is_u64()
+            }
+            Self::Assign { .. } => {
+                row["task_id"].is_string()
+                    && row["agent_id"].is_string()
+                    && row["value_scaled"].is_u64()
             }
         }
-        if outcome.proof.is_some() != (fidelity.certificate == CertificateReport::StoredUnchecked) {
-            return Err(CpError::backend(
-                "proof",
-                "proof reference does not match certificate state",
-            ));
+    }
+
+    fn objective_matches(self, objective: Option<&Value>, candidate: bool) -> bool {
+        match objective {
+            Some(objective) => candidate && self.has_objective(objective),
+            None => !candidate,
         }
-        let constraints = outcome.constraint_slack.get("constraints");
-        let no_residuals =
-            || constraints.is_none_or(|value| value.as_array().is_some_and(Vec::is_empty));
-        let residuals_match = match fidelity.residuals {
-            ResidualReport::Recorded => constraints.and_then(Value::as_array).is_some_and(|rows| {
-                !rows.is_empty() && rows.iter().all(|row| row["slack"].is_number())
-            }),
-            ResidualReport::ValidationOnly => no_residuals(),
-            ResidualReport::NotApplicable => !candidate && no_residuals(),
-        };
-        if !residuals_match {
-            return Err(CpError::backend(
-                "constraint_slack",
-                "payload does not match residual state",
-            ));
-        }
-        Ok(())
     }
 
     fn has_objective(self, objective: &Value) -> bool {
@@ -386,6 +384,28 @@ impl BackendTemplate {
             }
             Self::Schedule { .. } => objective["kind"] == "makespan" && objective["value"].is_u64(),
         }
+    }
+}
+
+fn require(holds: bool, field: &str, message: impl Into<String>) -> Result<(), CpError> {
+    if holds {
+        Ok(())
+    } else {
+        Err(CpError::backend(field, message))
+    }
+}
+
+/// Recorded residuals are one numeric slack per constraint; otherwise none
+/// are reported, and `NotApplicable` additionally means there is no candidate.
+fn residuals_match(residuals: ResidualReport, slack: &Value, candidate: bool) -> bool {
+    let constraints = slack.get("constraints");
+    let none = || constraints.is_none_or(|value| value.as_array().is_some_and(Vec::is_empty));
+    match residuals {
+        ResidualReport::Recorded => constraints.and_then(Value::as_array).is_some_and(|rows| {
+            !rows.is_empty() && rows.iter().all(|row| row["slack"].is_number())
+        }),
+        ResidualReport::ValidationOnly => none(),
+        ResidualReport::NotApplicable => !candidate && none(),
     }
 }
 
@@ -1640,18 +1660,19 @@ fn format_scaled(value_scaled: u64) -> String {
 }
 
 fn schedule_start(scheduled: &[Value], task_id: &str) -> u64 {
-    scheduled
-        .iter()
-        .find(|entry| entry["task_id"] == task_id)
-        .and_then(|entry| entry["start"].as_u64())
-        .unwrap_or(0)
+    schedule_bound(scheduled, task_id, "start")
 }
 
 fn schedule_end(scheduled: &[Value], task_id: &str) -> u64 {
+    schedule_bound(scheduled, task_id, "end")
+}
+
+/// One bound (`start` or `end`) of a scheduled task's row, or 0 when absent.
+fn schedule_bound(scheduled: &[Value], task_id: &str, bound: &str) -> u64 {
     scheduled
         .iter()
         .find(|entry| entry["task_id"] == task_id)
-        .and_then(|entry| entry["end"].as_u64())
+        .and_then(|entry| entry[bound].as_u64())
         .unwrap_or(0)
 }
 
@@ -2294,6 +2315,103 @@ mod tests {
                 "adapter_failed"
             );
             assert_eq!(receipt.cost.quality, 0.0);
+        }
+    }
+
+    /// The field a backend outcome is rejected on when the executor checks it
+    /// against `input`, or `None` when it is published as a solver result.
+    fn rejected_on(input: ConstraintOptimizeInput, outcome: CpOutcome) -> Option<String> {
+        let mut operation = Operation::new("check-backend", OperationKind::ConstraintOptimize);
+        operation.input_key = serde_json::to_value(input).unwrap();
+        let receipt = ConstraintOptimizeExecutor::with_backend(FixtureBackend(Ok(outcome)))
+            .execute(&operation, &ExecutionContext::default());
+        receipt.output["error"]["field"].as_str().map(String::from)
+    }
+
+    #[test]
+    fn schedule_and_assign_outcomes_must_match_their_template() {
+        let schedule = ScheduleProblem {
+            tasks: vec![schedule_task("first", 2), schedule_task("second", 1)],
+            capacity: 2,
+        };
+        let assign = AssignProblem {
+            tasks: vec!["t1".to_string()],
+            agents: vec![agent("a", 1, &[("t1", 5_000)])],
+            forbidden: vec![],
+        };
+        let pack = PackProblem {
+            items: vec![pack_item("a", 1, 1_000)],
+            budget: 1,
+        };
+        let backend = PumpkinBackend::default();
+        let scheduled = backend.optimise_schedule(&schedule).unwrap();
+        let assigned = backend.optimise_assign(&assign).unwrap();
+        let packed = backend.optimise_pack(&pack).unwrap();
+        let as_schedule =
+            |outcome| rejected_on(ConstraintOptimizeInput::Schedule(schedule.clone()), outcome);
+        let as_assign =
+            |outcome| rejected_on(ConstraintOptimizeInput::Assign(assign.clone()), outcome);
+
+        assert_eq!(as_schedule(scheduled.clone()), None);
+        assert_eq!(as_assign(assigned.clone()), None);
+
+        let with_rows = |outcome: &CpOutcome, key: &str, rows: Value| CpOutcome {
+            solution: json!({ key: rows }),
+            ..outcome.clone()
+        };
+        let cases = [
+            ("template", as_schedule(packed.clone())),
+            ("template", as_assign(scheduled.clone())),
+            (
+                "solver_fidelity",
+                as_schedule(CpOutcome {
+                    fidelity: SolverFidelity::not_run(NotRunReason::AdmissionRefused),
+                    status: SolverFidelity::not_run(NotRunReason::AdmissionRefused).status(),
+                    ..scheduled.clone()
+                }),
+            ),
+            // One row for a two-task schedule.
+            (
+                "solution",
+                as_schedule(with_rows(
+                    &scheduled,
+                    "tasks",
+                    json!([{"task_id": "first", "start": 0, "end": 2}]),
+                )),
+            ),
+            (
+                "solution",
+                as_schedule(with_rows(
+                    &scheduled,
+                    "tasks",
+                    json!([{"task_id": "first", "start": 0}, {"task_id": "second", "start": 0, "end": 1}]),
+                )),
+            ),
+            (
+                "solution",
+                as_assign(with_rows(
+                    &assigned,
+                    "assignments",
+                    json!([{"task_id": "t1", "agent_id": "a"}]),
+                )),
+            ),
+            (
+                "objective",
+                as_schedule(CpOutcome {
+                    objective: assigned.objective.clone(),
+                    ..scheduled.clone()
+                }),
+            ),
+            (
+                "objective",
+                as_assign(CpOutcome {
+                    objective: scheduled.objective.clone(),
+                    ..assigned.clone()
+                }),
+            ),
+        ];
+        for (index, (field, rejected)) in cases.into_iter().enumerate() {
+            assert_eq!(rejected.as_deref(), Some(field), "case {index}");
         }
     }
 
