@@ -118,11 +118,40 @@ No Python interpreter is needed for the default Rust suite, and
 `a_refused_declaration_set_never_asks_for_a_worker` in the new suite runs inside
 it; the two ignored suites and the probe all need the locked environment.
 
+## Diagnostics and adequacy
+
+Every report now carries `diagnostics` and `adequacy` (CO-STAT-03). Each
+diagnostic family states whether this profile supports it:
+
+- convergence is `not_applicable`, because exact knowledge compilation neither
+  iterates nor samples;
+- residuals are `not_applicable`, because nothing is fitted to data;
+- the predictive check is `unavailable`, because the profile receives no
+  observations to check against;
+- sensitivity is `supported`. Every latent is required by the query, so the
+  probability is the product of the latent priors. Its first-order derivative
+  with respect to one prior is the product of the others. That figure follows
+  from the admitted structure and is computed by the Rust adapter, not by the
+  backend.
+
+`adequacy.state` is always `not_established`. The priors are declared rather
+than calibrated, and no prediction was checked. A finished compile therefore
+says what the declarations imply, not that they describe the world. Causal
+queries are `unresolved`, because a conjunction of declared beliefs identifies
+none.
+
+`diagnostics_state_what_this_profile_can_and_cannot_check` and
+`process_success_never_establishes_adequacy` cover this in the default suite.
+`the_report_is_one_scoped_record` checks it against the locked backend: each
+latent's derivative equals the other latent's prior, and the compiled
+probability is their product. That suite passed on macOS with the locked
+environment, and `mutator` killed the one mutation site in the new code.
+
 ## Still open
 
 `CO-STAT-04`, `CO-PERF-03` and T33 remain partial. The observations qualify
 one opt-in Rust profile, not concurrency, hard memory enforcement or shared
 pool behavior across specialist deployments. Measured costs are not yet in
 capability metadata or receipts. Conditioning, negation, correlated
-sources, causal inference, adequacy diagnostics and an MCP route remain open
-for this profile.
+sources, causal inference, a predictive check against observations, and an MCP
+route remain open for this profile.

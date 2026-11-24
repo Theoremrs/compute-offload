@@ -2154,11 +2154,17 @@
         "CO-STAT-01",
         "CO-STAT-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "process success alone does not satisfy the profile's adequacy gate; unidentified causal queries remain unresolved.",
+      "status": "partial",
+      "implementation": ["src/conjunction.rs"],
+      "acceptance_tests": [
+        "src/conjunction.rs::tests::diagnostics_state_what_this_profile_can_and_cannot_check",
+        "src/conjunction.rs::tests::process_success_never_establishes_adequacy",
+        "tests/problog_conjunction.rs::the_report_is_one_scoped_record"
+      ],
+      "evidence": [
+        {"class": "real_native_backend_integration", "path": "docs/plans/w12-statistics/RECORD.md#diagnostics-and-adequacy"}
+      ],
+      "remaining": "The ProbLog conjunction profile states each diagnostic family, supplies analytic sensitivity, never passes its adequacy gate on process success, and leaves causal queries unresolved. A predictive check against observations, and diagnostics for any sampling or fitted profile, remain open.",
       "next_gate": "W12 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T30"
