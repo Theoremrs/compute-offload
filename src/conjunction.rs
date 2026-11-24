@@ -368,44 +368,55 @@ impl Backend {
             Error::invalid("the emitted model cannot be framed for the transport".into())
                 .caused_by(error)
         })?;
-        let reply: Value = self.command.exchange(frame, allowance).map_err(|error| {
-            match error {
-                // A deadline stays a deadline: it says nothing about the model.
-                TransportError::Timeout => Error::indeterminate(format!(
-                    "the worker exceeded its {} ms allowance before returning a value",
-                    allowance.as_millis()
-                )),
-                // A backend that never started is a deployment matter.
-                TransportError::Spawn(_) | TransportError::InvalidCommand => {
-                    Error::unavailable("could not start the worker".into())
-                }
-                _ => Error::indeterminate("the worker exchange failed".into()),
-            }
-            .caused_by(error)
-        })?;
+        let reply: Value = self
+            .command
+            .exchange(frame, allowance)
+            .map_err(|error| transport_failure(error, allowance))?;
         if reply.get("protocol") != Some(&json!(CONTRACT)) {
             return Err(Error::indeterminate(format!(
                 "the reply protocol {:?} is not {CONTRACT}",
                 reply.get("protocol")
             )));
         }
-        let reason = |reply: &Value| {
-            reply
-                .get("detail")
-                .and_then(Value::as_str)
-                .unwrap_or("the worker gave no reason")
-                .to_string()
-        };
-        match reply.get("status").and_then(Value::as_str) {
-            Some("ok") => Ok(reply),
-            Some("unsupported") => Err(Error::unsupported(reason(&reply))),
-            Some("unavailable") => Err(Error::unavailable(reason(&reply))),
-            Some(other) => Err(Error::indeterminate(format!(
-                "worker status {other}: {}",
-                reason(&reply)
-            ))),
-            None => Err(Error::indeterminate("the reply carries no status".into())),
+        reply_status(reply)
+    }
+}
+
+/// Classify a failed exchange, keeping the transport error as the source.
+fn transport_failure(error: TransportError, allowance: Duration) -> Error {
+    match error {
+        // A deadline stays a deadline: it says nothing about the model.
+        TransportError::Timeout => Error::indeterminate(format!(
+            "the worker exceeded its {} ms allowance before returning a value",
+            allowance.as_millis()
+        )),
+        // A backend that never started is a deployment matter.
+        TransportError::Spawn(_) | TransportError::InvalidCommand => {
+            Error::unavailable("could not start the worker".into())
         }
+        _ => Error::indeterminate("the worker exchange failed".into()),
+    }
+    .caused_by(error)
+}
+
+/// Pass an `ok` reply through; any other status becomes its typed error.
+fn reply_status(reply: Value) -> Result<Value, Error> {
+    let reason = |reply: &Value| {
+        reply
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("the worker gave no reason")
+            .to_string()
+    };
+    match reply.get("status").and_then(Value::as_str) {
+        Some("ok") => Ok(reply),
+        Some("unsupported") => Err(Error::unsupported(reason(&reply))),
+        Some("unavailable") => Err(Error::unavailable(reason(&reply))),
+        Some(other) => Err(Error::indeterminate(format!(
+            "worker status {other}: {}",
+            reason(&reply)
+        ))),
+        None => Err(Error::indeterminate("the reply carries no status".into())),
     }
 }
 
