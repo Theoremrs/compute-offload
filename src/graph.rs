@@ -455,4 +455,173 @@ mod tests {
 
         assert_eq!(path, vec!["a", "b", "z"]);
     }
+
+    fn tombstoned(mut edge: EdgeRecord) -> EdgeRecord {
+        edge.tombstone = true;
+        edge
+    }
+
+    fn close(actual: f64, expected: f64) -> bool {
+        (actual - expected).abs() < 1e-9
+    }
+
+    #[test]
+    fn shortest_path_handles_trivial_unreachable_and_tombstoned_routes() {
+        let edges = vec![
+            edge("ab", "a", "b", 0.5),
+            tombstoned(edge("bc-dead", "b", "c", 1.0)),
+        ];
+        assert_eq!(paths_shortest_weighted(&edges, "", "b", 4), None);
+        assert_eq!(paths_shortest_weighted(&edges, "a", "", 4), None);
+        assert_eq!(
+            paths_shortest_weighted(&edges, "a", "a", 0),
+            Some((vec!["a".to_string()], 0.0))
+        );
+        assert_eq!(paths_shortest_weighted(&edges, "a", "c", 4), None);
+        assert_eq!(paths_shortest_weighted(&edges, "a", "b", 0), None);
+        assert_eq!(paths_shortest_weighted(&edges, "q", "b", 4), None);
+        let (path, cost) = paths_shortest_weighted(&edges, "a", "b", 1).unwrap();
+        assert_eq!(path, vec!["a", "b"]);
+        assert!(close(cost, 0.5));
+    }
+
+    #[test]
+    fn shortest_path_prefers_the_cheaper_route_and_reports_its_cost() {
+        let edges = vec![
+            edge("direct", "a", "d", 0.1),
+            edge("ab", "a", "b", 0.9),
+            edge("bc", "b", "c", 0.9),
+            edge("cd", "c", "d", 0.9),
+            edge("ab-worse", "a", "b", 0.5),
+        ];
+        let (path, cost) = paths_shortest_weighted(&edges, "a", "d", 8).unwrap();
+        assert_eq!(path, vec!["a", "b", "c", "d"]);
+        assert!(close(cost, 0.3), "{cost}");
+        let (path, cost) = paths_shortest_weighted(&edges, "a", "d", 2).unwrap();
+        assert_eq!(path, vec!["a", "d"]);
+        assert!(close(cost, 0.9), "{cost}");
+    }
+
+    #[test]
+    fn shortest_path_discards_a_stale_queue_entry_for_an_improved_state() {
+        // `(b, 2)` is first queued at cost 0.4 through `c`, then improved to 0.2
+        // through `x`. The stale 0.4 entry must not extend a path.
+        let edges = vec![
+            edge("ac", "a", "c", 0.9),
+            edge("ax", "a", "x", 0.85),
+            edge("cb", "c", "b", 0.7),
+            edge("xb", "x", "b", 0.95),
+            edge("bz", "b", "z", 0.5),
+        ];
+        let (path, cost) = paths_shortest_weighted(&edges, "a", "z", 3).unwrap();
+        assert_eq!(path, vec!["a", "x", "b", "z"]);
+        assert!(close(cost, 0.7), "{cost}");
+    }
+
+    #[test]
+    fn pagerank_spreads_dangling_mass_and_stops_at_tolerance() {
+        assert!(pagerank(&[], 0.85, 50, 1e-9).is_empty());
+        assert!(pagerank(&[tombstoned(edge("x", "a", "b", 1.0))], 0.85, 50, 1e-9).is_empty());
+
+        let cycle = vec![
+            edge("ab", "a", "b", 1.0),
+            edge("bc", "b", "c", 1.0),
+            edge("ca", "c", "a", 1.0),
+        ];
+        let ranks = pagerank(&cycle, 0.85, 50, 1e-12);
+        assert_eq!(ranks.len(), 3);
+        for score in ranks.values() {
+            assert!(close(*score, 1.0 / 3.0));
+        }
+
+        // `b` is dangling, so its mass is redistributed to every node.
+        let chain = vec![edge("ab", "a", "b", 1.0)];
+        let one = pagerank(&chain, 0.85, 1, 0.0);
+        assert!(close(one["a"], 0.075 + 0.85 * 0.25), "{one:?}");
+        assert!(close(one["b"], 0.075 + 0.85 * 0.25 + 0.85 * 0.5), "{one:?}");
+        let converged = pagerank(&chain, 0.85, 200, 1e-12);
+        assert!(close(converged.values().sum::<f64>(), 1.0));
+        assert!(converged["b"] > converged["a"]);
+        let unconverged = pagerank(&chain, 0.85, 0, 1e-12);
+        assert!(close(unconverged["a"], 0.5) && close(unconverged["b"], 0.5));
+    }
+
+    fn partition(communities: &HashMap<String, u64>) -> Vec<Vec<String>> {
+        let mut groups: HashMap<u64, Vec<String>> = HashMap::new();
+        for (node, id) in communities {
+            groups.entry(*id).or_default().push(node.clone());
+        }
+        let mut groups: Vec<Vec<String>> = groups
+            .into_values()
+            .map(|mut group| {
+                group.sort();
+                group
+            })
+            .collect();
+        groups.sort();
+        groups
+    }
+
+    #[test]
+    fn communities_of_an_empty_or_tombstoned_graph_are_empty() {
+        let (communities, modularity) = label_propagation_communities(&[]);
+        assert!(communities.is_empty());
+        assert_eq!(modularity, 0.0);
+        let (communities, modularity) =
+            label_propagation_communities(&[tombstoned(edge("ab", "a", "b", 1.0))]);
+        assert!(communities.is_empty());
+        assert_eq!(modularity, 0.0);
+    }
+
+    #[test]
+    fn communities_split_two_dense_groups_joined_by_a_weak_edge() {
+        let edges = vec![
+            edge("ab", "a", "b", 1.0),
+            edge("bc", "b", "c", 1.0),
+            edge("ca", "c", "a", 1.0),
+            edge("de", "d", "e", 1.0),
+            edge("ef", "e", "f", 1.0),
+            edge("fd", "f", "d", 1.0),
+            edge("cd", "c", "d", 0.1),
+            tombstoned(edge("ad", "a", "d", 1.0)),
+        ];
+        let (communities, modularity) = label_propagation_communities(&edges);
+        assert_eq!(
+            partition(&communities),
+            vec![vec!["a", "b", "c"], vec!["d", "e", "f"]]
+        );
+        let ids: std::collections::BTreeSet<u64> = communities.values().copied().collect();
+        assert_eq!(ids, [0, 1].into_iter().collect());
+        // m2 = 2 * 6.1 = 12.2. The sum runs over adjacent pairs only: per
+        // group six directed unit edges, with strength products 2*2 twice and
+        // 2*2.1 four times, so 6 - 24.8 / 12.2, and Q = 2 * that / 12.2.
+        assert!(
+            close(modularity, 2.0 * (6.0 - 24.8 / 12.2) / 12.2),
+            "{modularity}"
+        );
+    }
+
+    #[test]
+    fn communities_update_synchronously_and_floor_zero_confidence() {
+        // A single zero-confidence edge still links its endpoints. Every node
+        // votes from the previous round's labels, so two nodes swap labels each
+        // round, and after the 32-round cap they hold their own labels again.
+        let (communities, modularity) = label_propagation_communities(&[edge("ab", "a", "b", 0.0)]);
+        assert_eq!(partition(&communities), vec![vec!["a"], vec!["b"]]);
+        assert_eq!(modularity, 0.0);
+
+        // A star oscillates the same way: the hub and its leaves trade labels,
+        // and the leaves always agree with each other.
+        let star = vec![
+            edge("hx", "hub", "x", 1.0),
+            edge("hy", "hub", "y", 1.0),
+            edge("hz", "hub", "z", 1.0),
+        ];
+        let (communities, modularity) = label_propagation_communities(&star);
+        assert_eq!(
+            partition(&communities),
+            vec![vec!["hub"], vec!["x", "y", "z"]]
+        );
+        assert_eq!(modularity, 0.0);
+    }
 }
