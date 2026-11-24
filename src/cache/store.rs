@@ -1711,6 +1711,20 @@ mod tests {
     }
 
     #[test]
+    fn an_encoding_may_fill_its_bound_but_not_exceed_it() {
+        // "aaaaaaaa" encodes as ten bytes, quotes included.
+        let value = "a".repeat(8);
+        assert_eq!(
+            encode_bounded(&value, "text", 10, "text is oversized"),
+            Ok(b"\"aaaaaaaa\"".to_vec())
+        );
+        assert_eq!(
+            encode_bounded(&value, "text", 9, "text is oversized"),
+            Err(CacheError::InvalidRecord("text is oversized".to_string()))
+        );
+    }
+
+    #[test]
     fn read_marker_bytes_reads_only_a_bounded_marker_file() {
         let temp = tempfile::tempdir().expect("temporary directory");
         let markers = temp.path().join(MARKERS_DIRECTORY);
