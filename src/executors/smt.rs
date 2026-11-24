@@ -16,12 +16,11 @@
 
 use std::collections::BTreeSet;
 use std::env;
-use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -163,115 +162,52 @@ impl PreparedScript {
 }
 
 /// Failures in preparation, process control, or solver protocol handling.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum SmtError {
-    InvalidInput {
-        message: String,
-    },
-    MalformedScript {
-        message: String,
-    },
-    DisallowedCommand {
-        command: String,
-    },
-    InvalidAssertionId {
-        assertion_id: String,
-    },
-    DuplicateAssertionId {
-        assertion_id: String,
-    },
-    InvalidConfig {
-        message: String,
-    },
-    Spawn {
-        binary: PathBuf,
-        source: io::Error,
-    },
+    #[error("invalid SMT input: {message}")]
+    InvalidInput { message: String },
+    #[error("malformed SMT-LIB script: {message}")]
+    MalformedScript { message: String },
+    #[error("disallowed SMT-LIB command: {command}")]
+    DisallowedCommand { command: String },
+    #[error("invalid SMT assertion id: {assertion_id}")]
+    InvalidAssertionId { assertion_id: String },
+    #[error("duplicate SMT assertion id: {assertion_id}")]
+    DuplicateAssertionId { assertion_id: String },
+    #[error("invalid SMT config: {message}")]
+    InvalidConfig { message: String },
+    #[error("spawn SMT backend {}: {source}", .binary.display())]
+    Spawn { binary: PathBuf, source: io::Error },
+    #[error("SMT {stage}: {source}")]
     Io {
         stage: &'static str,
         source: io::Error,
     },
-    VersionProbe {
-        binary: PathBuf,
-        message: String,
-    },
-    UnsupportedBackend {
-        binary: PathBuf,
-        version: String,
-    },
-    Protocol {
-        message: String,
-    },
-    SolverExit {
-        code: Option<i32>,
-        stderr: String,
-    },
-    Cancelled {
-        reason: String,
-    },
+    #[error("probe SMT backend version {}: {message}", .binary.display())]
+    VersionProbe { binary: PathBuf, message: String },
+    #[error("unsupported SMT backend {} ({version})", .binary.display())]
+    UnsupportedBackend { binary: PathBuf, version: String },
+    #[error("invalid SMT response: {message}")]
+    Protocol { message: String },
+    #[error("SMT backend exited with {code:?}{}", colon_detail(.stderr))]
+    SolverExit { code: Option<i32>, stderr: String },
+    #[error("SMT execution cancelled: {reason}")]
+    Cancelled { reason: String },
+}
+
+/// `": detail"`, or nothing when there is no detail to add.
+fn colon_detail(detail: &str) -> String {
+    if detail.is_empty() {
+        String::new()
+    } else {
+        format!(": {detail}")
+    }
 }
 
 impl SmtError {
     /// Stable explanation suitable for an `invalid` execution receipt.
     pub fn receipt_message(&self) -> String {
         self.to_string()
-    }
-}
-
-impl fmt::Display for SmtError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidInput { message } => write!(formatter, "invalid SMT input: {message}"),
-            Self::MalformedScript { message } => {
-                write!(formatter, "malformed SMT-LIB script: {message}")
-            }
-            Self::DisallowedCommand { command } => {
-                write!(formatter, "disallowed SMT-LIB command: {command}")
-            }
-            Self::InvalidAssertionId { assertion_id } => {
-                write!(formatter, "invalid SMT assertion id: {assertion_id}")
-            }
-            Self::DuplicateAssertionId { assertion_id } => {
-                write!(formatter, "duplicate SMT assertion id: {assertion_id}")
-            }
-            Self::InvalidConfig { message } => write!(formatter, "invalid SMT config: {message}"),
-            Self::Spawn { binary, source } => {
-                write!(
-                    formatter,
-                    "spawn SMT backend {}: {source}",
-                    binary.display()
-                )
-            }
-            Self::Io { stage, source } => write!(formatter, "SMT {stage}: {source}"),
-            Self::VersionProbe { binary, message } => write!(
-                formatter,
-                "probe SMT backend version {}: {message}",
-                binary.display()
-            ),
-            Self::UnsupportedBackend { binary, version } => write!(
-                formatter,
-                "unsupported SMT backend {} ({version})",
-                binary.display()
-            ),
-            Self::Protocol { message } => write!(formatter, "invalid SMT response: {message}"),
-            Self::SolverExit { code, stderr } => {
-                write!(formatter, "SMT backend exited with {code:?}")?;
-                if !stderr.is_empty() {
-                    write!(formatter, ": {stderr}")?;
-                }
-                Ok(())
-            }
-            Self::Cancelled { reason } => write!(formatter, "SMT execution cancelled: {reason}"),
-        }
-    }
-}
-
-impl std::error::Error for SmtError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Spawn { source, .. } | Self::Io { source, .. } => Some(source),
-            _ => None,
-        }
     }
 }
 
@@ -342,44 +278,60 @@ pub fn prepare_script(script: &str) -> Result<PreparedScript, SmtError> {
     let mut ids = Vec::new();
     let mut seen = BTreeSet::new();
     let mut generated_index = 0usize;
-    for expression in expressions {
-        let list = expression
-            .as_list()
-            .ok_or_else(|| SmtError::MalformedScript {
-                message: "every top-level form must be a command list".to_string(),
-            })?;
-        let command =
-            list.first()
-                .and_then(SExpr::as_atom)
-                .ok_or_else(|| SmtError::MalformedScript {
-                    message: "command head must be a symbol".to_string(),
-                })?;
-        if !ALLOWED_COMMANDS.contains(&command) {
-            return Err(SmtError::DisallowedCommand {
-                command: command.to_string(),
-            });
-        }
+    for expression in &expressions {
+        let (command, list) = script_command(expression)?;
         if command != "assert" {
             commands.push(expression.render());
             continue;
         }
-        if list.len() != 2 {
-            return Err(SmtError::MalformedScript {
-                message: "assert expects exactly one formula".to_string(),
-            });
-        }
-
         generated_index += 1;
         let generated = format!("assertion_{generated_index:04}");
-        let (id, rendered) = name_script_assertion(&list[1], &generated)?;
-        if !seen.insert(id.clone()) {
-            return Err(SmtError::DuplicateAssertionId { assertion_id: id });
-        }
+        let (id, rendered) = script_assertion(list, &generated, &mut seen)?;
         ids.push(id);
         commands.push(rendered);
     }
 
     Ok(finalize_prepared(commands, ids))
+}
+
+/// The allowlisted command head of one top-level form, with the form's items.
+fn script_command(expression: &SExpr) -> Result<(&str, &[SExpr]), SmtError> {
+    let list = expression
+        .as_list()
+        .ok_or_else(|| SmtError::MalformedScript {
+            message: "every top-level form must be a command list".to_string(),
+        })?;
+    let command =
+        list.first()
+            .and_then(SExpr::as_atom)
+            .ok_or_else(|| SmtError::MalformedScript {
+                message: "command head must be a symbol".to_string(),
+            })?;
+    if !ALLOWED_COMMANDS.contains(&command) {
+        return Err(SmtError::DisallowedCommand {
+            command: command.to_string(),
+        });
+    }
+    Ok((command, list))
+}
+
+/// The id and canonical rendering of one `assert` form, refusing an id the
+/// script already used.
+fn script_assertion(
+    list: &[SExpr],
+    generated: &str,
+    seen: &mut BTreeSet<String>,
+) -> Result<(String, String), SmtError> {
+    let [_, formula] = list else {
+        return Err(SmtError::MalformedScript {
+            message: "assert expects exactly one formula".to_string(),
+        });
+    };
+    let (id, rendered) = name_script_assertion(formula, generated)?;
+    if !seen.insert(id.clone()) {
+        return Err(SmtError::DuplicateAssertionId { assertion_id: id });
+    }
+    Ok((id, rendered))
 }
 
 /// Probe `--version`; the exact first nonempty line is stored in receipts.
@@ -391,6 +343,16 @@ fn probe_version_controlled(
     config: &SmtBackendConfig,
     cancellation: &dyn Fn() -> Option<String>,
 ) -> Result<String, SmtError> {
+    let output = run_version_probe(config, cancellation)?;
+    version_line(config, &output)
+}
+
+/// Run `--version` to completion under the probe timeout and the host's
+/// cancellation boundary, killing a probe that overstays either.
+fn run_version_probe(
+    config: &SmtBackendConfig,
+    cancellation: &dyn Fn() -> Option<String>,
+) -> Result<Output, SmtError> {
     if let Some(reason) = cancellation() {
         return Err(SmtError::Cancelled { reason });
     }
@@ -419,32 +381,31 @@ fn probe_version_controlled(
             return Err(SmtError::Cancelled { reason });
         }
     }
-    let output = child
+    child
         .wait_with_output()
         .map_err(|source| SmtError::VersionProbe {
             binary: config.binary.clone(),
             message: source.to_string(),
-        })?;
+        })
+}
+
+/// The first nonempty stdout line of a successful probe.
+fn version_line(config: &SmtBackendConfig, output: &Output) -> Result<String, SmtError> {
+    let refused = |message: String| SmtError::VersionProbe {
+        binary: config.binary.clone(),
+        message,
+    };
     if !output.status.success() {
-        return Err(SmtError::VersionProbe {
-            binary: config.binary.clone(),
-            message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
+        return Err(refused(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let version = stdout
+    String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .unwrap_or_default()
-        .to_string();
-    if version.is_empty() {
-        return Err(SmtError::VersionProbe {
-            binary: config.binary.clone(),
-            message: "empty version output".to_string(),
-        });
-    }
-    Ok(version)
+        .map(str::to_string)
+        .ok_or_else(|| refused("empty version output".to_string()))
 }
 
 /// Execute one interactive check-sat dialogue over solver stdin/stdout.
@@ -468,261 +429,349 @@ pub fn run_dialogue_controlled(
             message: "time_limit_ms must be greater than zero".to_string(),
         });
     }
+    converse(config, script, cancellation).or_else(|Halt(result)| *result)
+}
 
-    let backend_version = match probe_version_controlled(config, cancellation) {
-        Ok(version) => version,
-        Err(SmtError::Cancelled { reason }) => return Ok(cancelled_outcome(reason)),
-        Err(error) => return Err(error),
-    };
+/// A dialogue that stopped before its normal close, carrying what it reports.
+struct Halt(Box<Result<SmtOutcome, SmtError>>);
+
+impl Halt {
+    fn new(result: Result<SmtOutcome, SmtError>) -> Self {
+        Self(Box::new(result))
+    }
+}
+
+impl From<SmtError> for Halt {
+    fn from(error: SmtError) -> Self {
+        Self::new(Err(error))
+    }
+}
+
+/// Probe, spawn, ask `check-sat`, collect the witness its answer owes, and
+/// close the solver, stopping at the first step that settles the outcome.
+fn converse(
+    config: &SmtBackendConfig,
+    script: &PreparedScript,
+    cancellation: &dyn Fn() -> Option<String>,
+) -> Result<SmtOutcome, Halt> {
+    let (backend, backend_version) = identify_backend(config, cancellation)?;
+    if let Some(reason) = cancellation() {
+        return Err(Halt::new(Ok(cancelled_outcome(reason))));
+    }
+    let mut dialogue = Dialogue::spawn(config, backend, backend_version, cancellation)?;
+    let status = dialogue.check_sat(config, script)?;
+    let result = dialogue.follow_up(status, script)?;
+    dialogue.close(result)
+}
+
+/// The allowlisted backend id and the probed version its replies attribute to.
+fn identify_backend(
+    config: &SmtBackendConfig,
+    cancellation: &dyn Fn() -> Option<String>,
+) -> Result<(String, String), Halt> {
+    let backend_version =
+        probe_version_controlled(config, cancellation).map_err(|error| match error {
+            SmtError::Cancelled { reason } => Halt::new(Ok(cancelled_outcome(reason))),
+            error => Halt::new(Err(error)),
+        })?;
     let backend = backend_id(&config.binary, &backend_version).ok_or_else(|| {
         SmtError::UnsupportedBackend {
             binary: config.binary.clone(),
             version: backend_version.clone(),
         }
     })?;
-    if let Some(reason) = cancellation() {
-        return Ok(cancelled_outcome(reason));
-    }
-    let mut child = SolverChild::new(
-        Command::new(&config.binary)
-            .args(&config.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|source| SmtError::Spawn {
-                binary: config.binary.clone(),
-                source,
-            })?,
-    );
-    let stdin = child.stdin.take().ok_or_else(|| SmtError::Protocol {
-        message: "solver stdin pipe was not created".to_string(),
-    })?;
-    let stdout = child.stdout.take().ok_or_else(|| SmtError::Protocol {
-        message: "solver stdout pipe was not created".to_string(),
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| SmtError::Protocol {
-        message: "solver stderr pipe was not created".to_string(),
-    })?;
-    let stdout_rx = spawn_line_reader(stdout);
-    let stderr_reader = spawn_byte_reader(stderr);
-    let deadline = Instant::now() + Duration::from_millis(config.time_limit_ms);
-    let mut stdin = Some(stdin);
+    Ok((backend, backend_version))
+}
 
-    macro_rules! write_before_deadline {
-        ($bytes:expr, $stage:literal) => {{
-            let current = stdin
-                .take()
-                .expect("solver stdin remains present until the dialogue exits");
-            match write_solver_until(current, $bytes, $stage, deadline, cancellation) {
-                Ok(next) => stdin = Some(next),
-                Err(TimedWriteError::Timeout) => {
-                    terminate_child(&mut child);
-                    let _ = stderr_reader.join();
-                    return Ok(outcome(
-                        SmtStatus::Timeout,
-                        backend.clone(),
-                        backend_version.clone(),
-                    ));
-                }
-                Err(TimedWriteError::Io(error)) => {
-                    terminate_child(&mut child);
-                    let _ = stderr_reader.join();
-                    return Err(SmtError::Io {
-                        stage: $stage,
-                        source: error,
-                    });
-                }
-                Err(TimedWriteError::Cancelled(reason)) => {
-                    terminate_child(&mut child);
-                    let _ = stderr_reader.join();
-                    return Ok(cancelled_outcome(reason));
-                }
+fn take_pipe<T>(pipe: Option<T>, name: &str) -> Result<T, SmtError> {
+    pipe.ok_or_else(|| SmtError::Protocol {
+        message: format!("solver {name} pipe was not created"),
+    })
+}
+
+/// One spawned solver and its pipes, all bounded by the same deadline and
+/// cancellation boundary. Every early stop goes through [`Dialogue::abort`],
+/// which kills and reaps the child before the outcome is reported.
+struct Dialogue<'a> {
+    child: SolverChild,
+    stdin: Option<ChildStdin>,
+    stdout: Receiver<ReaderEvent>,
+    stderr: Option<thread::JoinHandle<io::Result<Vec<u8>>>>,
+    deadline: Instant,
+    cancellation: &'a dyn Fn() -> Option<String>,
+    backend: String,
+    backend_version: String,
+}
+
+impl<'a> Dialogue<'a> {
+    fn spawn(
+        config: &SmtBackendConfig,
+        backend: String,
+        backend_version: String,
+        cancellation: &'a dyn Fn() -> Option<String>,
+    ) -> Result<Self, SmtError> {
+        let mut child = SolverChild::new(
+            Command::new(&config.binary)
+                .args(&config.args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|source| SmtError::Spawn {
+                    binary: config.binary.clone(),
+                    source,
+                })?,
+        );
+        let stdin = take_pipe(child.stdin.take(), "stdin")?;
+        let stdout = take_pipe(child.stdout.take(), "stdout")?;
+        let stderr = take_pipe(child.stderr.take(), "stderr")?;
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout: spawn_line_reader(stdout),
+            stderr: Some(spawn_byte_reader(stderr)),
+            deadline: Instant::now() + Duration::from_millis(config.time_limit_ms),
+            cancellation,
+            backend,
+            backend_version,
+        })
+    }
+
+    /// Kill and reap the solver, drain its stderr, then report `result`.
+    fn abort(&mut self, result: Result<SmtOutcome, SmtError>) -> Halt {
+        terminate_child(&mut self.child);
+        if let Some(reader) = self.stderr.take() {
+            let _ = reader.join();
+        }
+        Halt::new(result)
+    }
+
+    fn timed_out(&self) -> SmtOutcome {
+        outcome(
+            SmtStatus::Timeout,
+            self.backend.clone(),
+            self.backend_version.clone(),
+        )
+    }
+
+    fn take_stdin(&mut self) -> ChildStdin {
+        self.stdin
+            .take()
+            .expect("solver stdin remains present until the dialogue exits")
+    }
+
+    fn write(&mut self, bytes: Vec<u8>, stage: &'static str) -> Result<(), Halt> {
+        let current = self.take_stdin();
+        match write_solver_until(current, bytes, stage, self.deadline, self.cancellation) {
+            Ok(next) => {
+                self.stdin = Some(next);
+                Ok(())
             }
-        }};
-    }
-
-    let dialogue = render_dialogue_prefix(&backend, config, script);
-    write_before_deadline!(dialogue.into_bytes(), "write dialogue prefix");
-    write_before_deadline!(b"(check-sat)\n".to_vec(), "write check-sat");
-
-    let initial = match read_status(&stdout_rx, deadline, cancellation) {
-        Ok(status) => status,
-        Err(ReadResponseError::Timeout) => {
-            terminate_child(&mut child);
-            let _ = stderr_reader.join();
-            return Ok(outcome(SmtStatus::Timeout, backend, backend_version));
-        }
-        Err(ReadResponseError::Eof) => {
-            return finish_early_exit(
-                &mut child,
-                stderr_reader,
-                deadline,
-                backend,
-                backend_version,
-                cancellation,
-            )
-        }
-        Err(ReadResponseError::Io(message)) => {
-            terminate_child(&mut child);
-            let _ = stderr_reader.join();
-            return Err(SmtError::Protocol { message });
-        }
-        Err(ReadResponseError::Cancelled(reason)) => {
-            terminate_child(&mut child);
-            let _ = stderr_reader.join();
-            return Ok(cancelled_outcome(reason));
-        }
-    };
-
-    let mut result = outcome(initial, backend.clone(), backend_version.clone());
-    match initial {
-        SmtStatus::Sat => {
-            write_before_deadline!(b"(get-model)\n".to_vec(), "write get-model");
-            match read_sexpr_response(&stdout_rx, deadline, cancellation) {
-                Ok(response) if response.trim_start().starts_with("(error") => {
-                    result.status = SmtStatus::Invalid;
-                }
-                Ok(response) => result.model = Some(parse_model(&response)?),
-                Err(ReadResponseError::Timeout) => result.status = SmtStatus::Timeout,
-                // The solver answered `sat`, then closed stdout, so the model never
-                // arrived. That absence is nobody's rejection, and the child is
-                // killed here, so its exit code would report our termination rather
-                // than a fault of the backend's. Name the reply that went missing.
-                Err(ReadResponseError::Eof) => {
-                    terminate_child(&mut child);
-                    let _ = stderr_reader.join();
-                    return Err(SmtError::Protocol {
-                        message: "solver closed stdout before the model reply".to_string(),
-                    });
-                }
-                Err(ReadResponseError::Io(message)) => {
-                    terminate_child(&mut child);
-                    let _ = stderr_reader.join();
-                    return Err(SmtError::Protocol { message });
-                }
-                Err(ReadResponseError::Cancelled(reason)) => {
-                    terminate_child(&mut child);
-                    let _ = stderr_reader.join();
-                    return Ok(cancelled_outcome(reason));
-                }
+            Err(TimedWriteError::Timeout) => Err(self.abort(Ok(self.timed_out()))),
+            Err(TimedWriteError::Io(source)) => {
+                Err(self.abort(Err(SmtError::Io { stage, source })))
+            }
+            Err(TimedWriteError::Cancelled(reason)) => {
+                Err(self.abort(Ok(cancelled_outcome(reason))))
             }
         }
-        SmtStatus::Unsat => {
-            write_before_deadline!(b"(get-unsat-core)\n".to_vec(), "write get-unsat-core");
-            match read_sexpr_response(&stdout_rx, deadline, cancellation) {
-                Ok(response) if response.trim_start().starts_with("(error") => {
-                    result.status = SmtStatus::Invalid;
-                }
-                Ok(response) => result.core = parse_core(&response, script.assertion_ids())?,
-                Err(ReadResponseError::Timeout) => result.status = SmtStatus::Timeout,
-                // As for the model: a core that never arrived is not a rejection,
-                // and the support it would have named stays unattributed.
-                Err(ReadResponseError::Eof) => {
-                    terminate_child(&mut child);
-                    let _ = stderr_reader.join();
-                    return Err(SmtError::Protocol {
-                        message: "solver closed stdout before the unsat core reply".to_string(),
-                    });
-                }
-                Err(ReadResponseError::Io(message)) => {
-                    terminate_child(&mut child);
-                    let _ = stderr_reader.join();
-                    return Err(SmtError::Protocol { message });
-                }
-                Err(ReadResponseError::Cancelled(reason)) => {
-                    terminate_child(&mut child);
-                    let _ = stderr_reader.join();
-                    return Ok(cancelled_outcome(reason));
-                }
-            }
-        }
-        SmtStatus::Unknown => {
-            write_before_deadline!(
-                b"(get-info :reason-unknown)\n".to_vec(),
-                "write reason-unknown query"
-            );
-            match read_sexpr_response(&stdout_rx, deadline, cancellation) {
-                Ok(reason) if is_timeout_reason(&reason) => result.status = SmtStatus::Timeout,
-                Ok(_) => {}
-                Err(ReadResponseError::Timeout) => result.status = SmtStatus::Timeout,
-                // The backend already answered `unknown`, which is what this
-                // verdict attributes to. A missing explanation enriches nothing, so
-                // the reply stands rather than becoming a fault.
-                Err(ReadResponseError::Eof) => {}
-                Err(ReadResponseError::Io(message)) => {
-                    terminate_child(&mut child);
-                    let _ = stderr_reader.join();
-                    return Err(SmtError::Protocol { message });
-                }
-                Err(ReadResponseError::Cancelled(reason)) => {
-                    terminate_child(&mut child);
-                    let _ = stderr_reader.join();
-                    return Ok(cancelled_outcome(reason));
-                }
-            }
-        }
-        SmtStatus::Timeout | SmtStatus::Cancelled | SmtStatus::Invalid => {}
     }
 
-    if result.status == SmtStatus::Timeout {
-        terminate_child(&mut child);
-        let _ = stderr_reader.join();
-        return Ok(result);
+    /// A reply, or `None` when the solver closed stdout before making it. What
+    /// that absence means depends on the reply that was owed, so callers decide.
+    fn reply<T>(&mut self, read: Result<T, ReadResponseError>) -> Result<Option<T>, Halt> {
+        match read {
+            Ok(reply) => Ok(Some(reply)),
+            Err(ReadResponseError::Eof) => Ok(None),
+            Err(ReadResponseError::Timeout) => Err(self.abort(Ok(self.timed_out()))),
+            Err(ReadResponseError::Cancelled(reason)) => {
+                Err(self.abort(Ok(cancelled_outcome(reason))))
+            }
+            Err(ReadResponseError::Io(message)) => {
+                Err(self.abort(Err(SmtError::Protocol { message })))
+            }
+        }
     }
 
-    let Some(current) = stdin.take() else {
-        return Err(SmtError::Protocol {
-            message: "solver stdin disappeared before exit".to_string(),
-        });
-    };
-    match write_solver_until(
-        current,
-        b"(exit)\n".to_vec(),
-        "write exit",
-        deadline,
-        cancellation,
-    ) {
-        Ok(next) => drop(next),
-        Err(TimedWriteError::Timeout) => {
-            terminate_child(&mut child);
-            let _ = stderr_reader.join();
-            return Ok(result);
-        }
-        Err(TimedWriteError::Io(_)) => {}
-        Err(TimedWriteError::Cancelled(reason)) => {
-            terminate_child(&mut child);
-            let _ = stderr_reader.join();
-            return Ok(cancelled_outcome(reason));
+    fn check_sat(
+        &mut self,
+        config: &SmtBackendConfig,
+        script: &PreparedScript,
+    ) -> Result<SmtStatus, Halt> {
+        let prefix = render_dialogue_prefix(&self.backend, config, script);
+        self.write(prefix.into_bytes(), "write dialogue prefix")?;
+        self.write(b"(check-sat)\n".to_vec(), "write check-sat")?;
+        let read = read_status(&self.stdout, self.deadline, self.cancellation);
+        let Some(status) = self.reply(read)? else {
+            return Err(self.early_exit());
+        };
+        Ok(status)
+    }
+
+    /// No check-sat reply ever reached us, so the dialogue attributes nothing to
+    /// the probed version: whether the process exited cleanly or crashed, its
+    /// exit is the observed cause of the missing answer and the only grounded
+    /// explanation available. Report it as a fault rather than an `invalid`
+    /// reply a caller would have to read as the solver refusing the problem.
+    fn early_exit(&mut self) -> Halt {
+        let timed_out = self.timed_out();
+        match self.wait_exit(&timed_out) {
+            Ok(status) => Halt::new(Err(self.stderr_text().map_or_else(
+                |error| error,
+                |stderr| SmtError::SolverExit {
+                    code: status.code(),
+                    stderr,
+                },
+            ))),
+            Err(halt) => halt,
         }
     }
-    let exit = wait_until(&mut child, deadline, cancellation)?;
-    match exit {
-        WaitResult::TimedOut => {
-            terminate_child(&mut child);
-            let _ = stderr_reader.join();
-            return Ok(result);
-        }
-        WaitResult::Cancelled(reason) => {
-            terminate_child(&mut child);
-            let _ = stderr_reader.join();
-            return Ok(cancelled_outcome(reason));
-        }
-        WaitResult::Exited(_) => {}
+
+    /// Collect the witness the check-sat answer owes. `None` is the backend's
+    /// own `(error ...)` refusal of the follow-up, which stays its attributed
+    /// reply. A witness that never arrived is nobody's rejection, and the child
+    /// is killed here, so its exit code would report our termination rather
+    /// than a fault of the backend's: the fault names the reply that went
+    /// missing.
+    fn witness(
+        &mut self,
+        query: &[u8],
+        stage: &'static str,
+        owed: &str,
+    ) -> Result<Option<String>, Halt> {
+        self.write(query.to_vec(), stage)?;
+        let read = read_sexpr_response(&self.stdout, self.deadline, self.cancellation);
+        let Some(reply) = self.reply(read)? else {
+            return Err(self.abort(Err(SmtError::Protocol {
+                message: format!("solver closed stdout before {owed}"),
+            })));
+        };
+        Ok((!reply.trim_start().starts_with("(error")).then_some(reply))
     }
-    let stderr = join_byte_reader(stderr_reader, "stderr")?;
-    match exit {
-        WaitResult::TimedOut => unreachable!("timeout returned before joining stderr"),
-        WaitResult::Cancelled(_) => unreachable!("cancellation returned before joining stderr"),
-        WaitResult::Exited(status) if status.success() => Ok(result),
-        // A solver that rejected the problem may also exit nonzero. Its reply is
-        // still its own, so the outcome stays an attributed `invalid` rather than
-        // becoming an exit fault.
-        WaitResult::Exited(_status) if result.status == SmtStatus::Invalid => Ok(result),
-        WaitResult::Exited(status) => Err(SmtError::SolverExit {
+
+    fn follow_up(
+        &mut self,
+        status: SmtStatus,
+        script: &PreparedScript,
+    ) -> Result<SmtOutcome, Halt> {
+        let result = outcome(status, self.backend.clone(), self.backend_version.clone());
+        match status {
+            SmtStatus::Sat => self.read_model(result),
+            SmtStatus::Unsat => self.read_core(result, script),
+            SmtStatus::Unknown => self.explain_unknown(result),
+            SmtStatus::Timeout | SmtStatus::Cancelled | SmtStatus::Invalid => Ok(result),
+        }
+    }
+
+    fn read_model(&mut self, mut result: SmtOutcome) -> Result<SmtOutcome, Halt> {
+        match self.witness(b"(get-model)\n", "write get-model", "the model reply")? {
+            Some(reply) => result.model = Some(parse_model(&reply)?),
+            None => result.status = SmtStatus::Invalid,
+        }
+        Ok(result)
+    }
+
+    fn read_core(
+        &mut self,
+        mut result: SmtOutcome,
+        script: &PreparedScript,
+    ) -> Result<SmtOutcome, Halt> {
+        match self.witness(
+            b"(get-unsat-core)\n",
+            "write get-unsat-core",
+            "the unsat core reply",
+        )? {
+            Some(reply) => result.core = parse_core(&reply, script.assertion_ids())?,
+            None => result.status = SmtStatus::Invalid,
+        }
+        Ok(result)
+    }
+
+    /// The backend already answered `unknown`, which is what this verdict
+    /// attributes to. A missing explanation enriches nothing, so the reply
+    /// stands rather than becoming a fault; only a timeout reason changes it.
+    fn explain_unknown(&mut self, mut result: SmtOutcome) -> Result<SmtOutcome, Halt> {
+        self.write(
+            b"(get-info :reason-unknown)\n".to_vec(),
+            "write reason-unknown query",
+        )?;
+        let read = read_sexpr_response(&self.stdout, self.deadline, self.cancellation);
+        if self
+            .reply(read)?
+            .is_some_and(|reason| is_timeout_reason(&reason))
+        {
+            result.status = SmtStatus::Timeout;
+        }
+        Ok(result)
+    }
+
+    /// Ask the solver to exit and judge how it did.
+    fn close(mut self, result: SmtOutcome) -> Result<SmtOutcome, Halt> {
+        if result.status == SmtStatus::Timeout {
+            return Err(self.abort(Ok(result)));
+        }
+        self.send_exit(&result)?;
+        let status = self.wait_exit(&result)?;
+        let stderr = self.stderr_text()?;
+        exit_verdict(result, status, stderr).map_err(Halt::from)
+    }
+
+    /// A write failure here is ignored: the solver may already have exited,
+    /// and its exit status is judged next.
+    fn send_exit(&mut self, result: &SmtOutcome) -> Result<(), Halt> {
+        let current = self.take_stdin();
+        match write_solver_until(
+            current,
+            b"(exit)\n".to_vec(),
+            "write exit",
+            self.deadline,
+            self.cancellation,
+        ) {
+            Ok(next) => drop(next),
+            Err(TimedWriteError::Io(_)) => {}
+            Err(TimedWriteError::Timeout) => return Err(self.abort(Ok(result.clone()))),
+            Err(TimedWriteError::Cancelled(reason)) => {
+                return Err(self.abort(Ok(cancelled_outcome(reason))))
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for the solver to exit by the deadline; a timeout reports
+    /// `on_timeout`, whatever the dialogue had established by then.
+    fn wait_exit(&mut self, on_timeout: &SmtOutcome) -> Result<ExitStatus, Halt> {
+        match wait_until(&mut self.child, self.deadline, self.cancellation)? {
+            WaitResult::Exited(status) => Ok(status),
+            WaitResult::TimedOut => Err(self.abort(Ok(on_timeout.clone()))),
+            WaitResult::Cancelled(reason) => Err(self.abort(Ok(cancelled_outcome(reason)))),
+        }
+    }
+
+    fn stderr_text(&mut self) -> Result<String, SmtError> {
+        let reader = self
+            .stderr
+            .take()
+            .expect("the stderr reader is joined once, after the solver exits");
+        let stderr = join_byte_reader(reader, "stderr")?;
+        Ok(String::from_utf8_lossy(&stderr).trim().to_string())
+    }
+}
+
+/// A solver that rejected the problem may also exit nonzero. Its reply is
+/// still its own, so the outcome stays an attributed `invalid` rather than
+/// becoming an exit fault.
+fn exit_verdict(
+    result: SmtOutcome,
+    status: ExitStatus,
+    stderr: String,
+) -> Result<SmtOutcome, SmtError> {
+    if status.success() || result.status == SmtStatus::Invalid {
+        Ok(result)
+    } else {
+        Err(SmtError::SolverExit {
             code: status.code(),
-            stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
-        }),
+            stderr,
+        })
     }
 }
 
@@ -848,8 +897,10 @@ fn is_simple_symbol_character(character: char) -> bool {
 }
 
 fn normalize_symbol(raw: &str) -> Result<String, SmtError> {
-    if raw.starts_with('|') && raw.ends_with('|') && raw.len() >= 2 {
-        let id = &raw[1..raw.len() - 1];
+    if let Some(id) = raw
+        .strip_prefix('|')
+        .and_then(|rest| rest.strip_suffix('|'))
+    {
         if id.contains('|') || id.contains('\\') {
             return Err(SmtError::InvalidAssertionId {
                 assertion_id: raw.to_string(),
@@ -1052,18 +1103,22 @@ fn read_status(
         if trimmed.is_empty() || trimmed == "success" {
             continue;
         }
-        return Ok(match trimmed {
-            "sat" => SmtStatus::Sat,
-            "unsat" => SmtStatus::Unsat,
-            "unknown" => SmtStatus::Unknown,
-            "timeout" => SmtStatus::Timeout,
-            _ if trimmed.starts_with("(error") || trimmed == "unsupported" => SmtStatus::Invalid,
-            _ => {
-                return Err(ReadResponseError::Io(format!(
-                    "unexpected check-sat response `{trimmed}`"
-                )))
-            }
+        return check_sat_status(trimmed).ok_or_else(|| {
+            ReadResponseError::Io(format!("unexpected check-sat response `{trimmed}`"))
         });
+    }
+}
+
+/// The status a `check-sat` answer reports, or `None` for an answer that is
+/// not one.
+fn check_sat_status(answer: &str) -> Option<SmtStatus> {
+    match answer {
+        "sat" => Some(SmtStatus::Sat),
+        "unsat" => Some(SmtStatus::Unsat),
+        "unknown" => Some(SmtStatus::Unknown),
+        "timeout" => Some(SmtStatus::Timeout),
+        "unsupported" => Some(SmtStatus::Invalid),
+        _ => answer.starts_with("(error").then_some(SmtStatus::Invalid),
     }
 }
 
@@ -1143,39 +1198,6 @@ fn wait_until(
 fn terminate_child(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
-}
-
-fn finish_early_exit(
-    child: &mut Child,
-    stderr_reader: thread::JoinHandle<io::Result<Vec<u8>>>,
-    deadline: Instant,
-    backend: String,
-    backend_version: String,
-    cancellation: &dyn Fn() -> Option<String>,
-) -> Result<SmtOutcome, SmtError> {
-    let status = match wait_until(child, deadline, cancellation)? {
-        WaitResult::Exited(status) => status,
-        WaitResult::TimedOut => {
-            terminate_child(child);
-            let _ = stderr_reader.join();
-            return Ok(outcome(SmtStatus::Timeout, backend, backend_version));
-        }
-        WaitResult::Cancelled(reason) => {
-            terminate_child(child);
-            let _ = stderr_reader.join();
-            return Ok(cancelled_outcome(reason));
-        }
-    };
-    let stderr = join_byte_reader(stderr_reader, "stderr")?;
-    // No check-sat reply ever reached us, so the dialogue attributes nothing to
-    // the probed version: whether the process exited cleanly or crashed, its exit
-    // is the observed cause of the missing answer and the only grounded
-    // explanation available. Report it as a fault rather than an `invalid` reply
-    // a caller would have to read as the solver refusing the problem.
-    Err(SmtError::SolverExit {
-        code: status.code(),
-        stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
-    })
 }
 
 struct SolverChild {
@@ -1314,30 +1336,39 @@ impl SExpr {
             Self::List(values) => Value::Array(values.iter().map(Self::to_json).collect()),
             Self::Atom(atom) if atom == "true" => Value::Bool(true),
             Self::Atom(atom) if atom == "false" => Value::Bool(false),
-            Self::Atom(atom) => {
-                if let Ok(integer) = atom.parse::<i64>() {
-                    Value::from(integer)
-                } else if let Ok(integer) = atom.parse::<u64>() {
-                    Value::from(integer)
-                } else if let Some(number) = atom
-                    .parse::<f64>()
-                    .ok()
-                    .and_then(serde_json::Number::from_f64)
-                {
-                    Value::Number(number)
-                } else {
-                    Value::String(unquote_smt_string(atom))
-                }
-            }
+            Self::Atom(atom) => atom_json(atom),
         }
     }
 }
 
+/// A non-Boolean model atom as the narrowest JSON value that holds it exactly.
+fn atom_json(atom: &str) -> Value {
+    if let Ok(integer) = atom.parse::<i64>() {
+        Value::from(integer)
+    } else if let Ok(integer) = atom.parse::<u64>() {
+        Value::from(integer)
+    } else if let Some(number) = atom
+        .parse::<f64>()
+        .ok()
+        .and_then(serde_json::Number::from_f64)
+    {
+        Value::Number(number)
+    } else {
+        Value::String(unquote_smt_string(atom))
+    }
+}
+
 fn unquote_smt_string(atom: &str) -> String {
-    if atom.starts_with('"') && atom.ends_with('"') && atom.len() >= 2 {
-        atom[1..atom.len() - 1].replace("\"\"", "\"")
-    } else if atom.starts_with('|') && atom.ends_with('|') && atom.len() >= 2 {
-        atom[1..atom.len() - 1].to_string()
+    if let Some(text) = atom
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        text.replace("\"\"", "\"")
+    } else if let Some(symbol) = atom
+        .strip_prefix('|')
+        .and_then(|rest| rest.strip_suffix('|'))
+    {
+        symbol.to_string()
     } else {
         atom.to_string()
     }
@@ -1361,50 +1392,61 @@ fn parse_single_expression(input: &str) -> Result<SExpr, SmtError> {
 }
 
 fn parse_expressions(input: &str) -> Result<Vec<SExpr>, SmtError> {
+    let mut builder = ExpressionBuilder::default();
+    for token in tokenize(input)? {
+        builder.accept(token)?;
+    }
+    builder.finish()
+}
+
+/// Folds tokens into top-level expressions, bounding the nesting depth.
+#[derive(Default)]
+struct ExpressionBuilder {
+    open: Vec<Vec<SExpr>>,
+    complete: Vec<SExpr>,
+}
+
+impl ExpressionBuilder {
     const MAX_SEXPR_DEPTH: usize = 256;
 
-    let tokens = tokenize(input)?;
-    let mut stack: Vec<Vec<SExpr>> = Vec::new();
-    let mut expressions = Vec::new();
-    for token in tokens {
-        match token {
-            Token::Open => {
-                if stack.len() >= MAX_SEXPR_DEPTH {
-                    return Err(SmtError::MalformedScript {
-                        message: format!(
-                            "S-expression nesting exceeds the limit of {MAX_SEXPR_DEPTH}"
-                        ),
-                    });
-                }
-                stack.push(Vec::new());
-            }
+    fn accept(&mut self, token: Token) -> Result<(), SmtError> {
+        let expression = match token {
+            Token::Open => return self.open_list(),
             Token::Close => {
-                let values = stack.pop().ok_or_else(|| SmtError::MalformedScript {
+                SExpr::List(self.open.pop().ok_or_else(|| SmtError::MalformedScript {
                     message: "unexpected closing parenthesis".to_string(),
-                })?;
-                let expression = SExpr::List(values);
-                if let Some(parent) = stack.last_mut() {
-                    parent.push(expression);
-                } else {
-                    expressions.push(expression);
-                }
+                })?)
             }
-            Token::Atom(atom) => {
-                let expression = SExpr::Atom(atom);
-                if let Some(parent) = stack.last_mut() {
-                    parent.push(expression);
-                } else {
-                    expressions.push(expression);
-                }
-            }
+            Token::Atom(atom) => SExpr::Atom(atom),
+        };
+        self.open
+            .last_mut()
+            .unwrap_or(&mut self.complete)
+            .push(expression);
+        Ok(())
+    }
+
+    fn open_list(&mut self) -> Result<(), SmtError> {
+        if self.open.len() >= Self::MAX_SEXPR_DEPTH {
+            return Err(SmtError::MalformedScript {
+                message: format!(
+                    "S-expression nesting exceeds the limit of {}",
+                    Self::MAX_SEXPR_DEPTH
+                ),
+            });
         }
+        self.open.push(Vec::new());
+        Ok(())
     }
-    if !stack.is_empty() {
-        return Err(SmtError::MalformedScript {
-            message: "unclosed parenthesis".to_string(),
-        });
+
+    fn finish(self) -> Result<Vec<SExpr>, SmtError> {
+        if !self.open.is_empty() {
+            return Err(SmtError::MalformedScript {
+                message: "unclosed parenthesis".to_string(),
+            });
+        }
+        Ok(self.complete)
     }
-    Ok(expressions)
 }
 
 fn tokenize(input: &str) -> Result<Vec<Token>, SmtError> {
@@ -1414,75 +1456,84 @@ fn tokenize(input: &str) -> Result<Vec<Token>, SmtError> {
     while index < characters.len() {
         match characters[index] {
             character if character.is_whitespace() => index += 1,
-            ';' => {
-                while index < characters.len() && characters[index] != '\n' {
-                    index += 1;
-                }
-            }
-            '(' => {
-                tokens.push(Token::Open);
-                index += 1;
-            }
-            ')' => {
-                tokens.push(Token::Close);
-                index += 1;
-            }
-            '"' => {
-                let start = index;
-                index += 1;
-                let mut closed = false;
-                while index < characters.len() {
-                    if characters[index] == '"' {
-                        if characters.get(index + 1) == Some(&'"') {
-                            index += 2;
-                        } else {
-                            index += 1;
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        index += 1;
-                    }
-                }
-                if !closed {
-                    return Err(SmtError::MalformedScript {
-                        message: "unterminated string literal".to_string(),
-                    });
-                }
-                tokens.push(Token::Atom(characters[start..index].iter().collect()));
-            }
-            '|' => {
-                let start = index;
-                index += 1;
-                while index < characters.len() && characters[index] != '|' {
-                    if characters[index] == '\\' {
-                        return Err(SmtError::MalformedScript {
-                            message: "backslash is not allowed in a quoted symbol".to_string(),
-                        });
-                    }
-                    index += 1;
-                }
-                if index == characters.len() {
-                    return Err(SmtError::MalformedScript {
-                        message: "unterminated quoted symbol".to_string(),
-                    });
-                }
-                index += 1;
-                tokens.push(Token::Atom(characters[start..index].iter().collect()));
-            }
+            ';' => index = comment_end(&characters, index),
             _ => {
-                let start = index;
-                while index < characters.len()
-                    && !characters[index].is_whitespace()
-                    && !matches!(characters[index], '(' | ')' | ';')
-                {
-                    index += 1;
-                }
-                tokens.push(Token::Atom(characters[start..index].iter().collect()));
+                let (token, next) = scan_token(&characters, index)?;
+                tokens.push(token);
+                index = next;
             }
         }
     }
     Ok(tokens)
+}
+
+/// The token that starts at `start`, and the index just past it.
+fn scan_token(characters: &[char], start: usize) -> Result<(Token, usize), SmtError> {
+    let atom = |end: usize| (Token::Atom(characters[start..end].iter().collect()), end);
+    match characters[start] {
+        '(' => Ok((Token::Open, start + 1)),
+        ')' => Ok((Token::Close, start + 1)),
+        '"' => string_literal_end(characters, start).map(atom),
+        '|' => quoted_symbol_end(characters, start).map(atom),
+        _ => Ok(atom(bare_atom_end(characters, start))),
+    }
+}
+
+/// A comment runs to the end of its line; the newline is left as whitespace.
+fn comment_end(characters: &[char], start: usize) -> usize {
+    let mut index = start;
+    while index < characters.len() && characters[index] != '\n' {
+        index += 1;
+    }
+    index
+}
+
+/// Past the closing quote of the string literal opening at `start`; a doubled
+/// quote is an escaped quote inside the literal.
+fn string_literal_end(characters: &[char], start: usize) -> Result<usize, SmtError> {
+    let mut index = start + 1;
+    while index < characters.len() {
+        if characters[index] != '"' {
+            index += 1;
+        } else if characters.get(index + 1) == Some(&'"') {
+            index += 2;
+        } else {
+            return Ok(index + 1);
+        }
+    }
+    Err(SmtError::MalformedScript {
+        message: "unterminated string literal".to_string(),
+    })
+}
+
+/// Past the closing bar of the quoted symbol opening at `start`.
+fn quoted_symbol_end(characters: &[char], start: usize) -> Result<usize, SmtError> {
+    let mut index = start + 1;
+    while index < characters.len() && characters[index] != '|' {
+        if characters[index] == '\\' {
+            return Err(SmtError::MalformedScript {
+                message: "backslash is not allowed in a quoted symbol".to_string(),
+            });
+        }
+        index += 1;
+    }
+    if index == characters.len() {
+        return Err(SmtError::MalformedScript {
+            message: "unterminated quoted symbol".to_string(),
+        });
+    }
+    Ok(index + 1)
+}
+
+fn bare_atom_end(characters: &[char], start: usize) -> usize {
+    let mut index = start;
+    while index < characters.len()
+        && !characters[index].is_whitespace()
+        && !matches!(characters[index], '(' | ')' | ';')
+    {
+        index += 1;
+    }
+    index
 }
 
 #[cfg(test)]
