@@ -1587,3 +1587,48 @@ impl IncrementalView {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_view_error_reads_as_its_fixed_message() {
+        let fact = FactId::new("row-1").expect("valid fact id");
+        let cases = [
+            (
+                ViewError::UnsupportedSemantics {
+                    reason: "not pinned".into(),
+                },
+                "unsupported semantics: not pinned",
+            ),
+            (ViewError::limit("changes", 8), "view changes exceeds 8"),
+            (
+                ViewError::UpdateIdentityConflict {
+                    slot: 3,
+                    claimed: UpdateId::new("update-1").expect("valid update id"),
+                },
+                "revision 3 is already claimed by update-1",
+            ),
+            (
+                ViewError::UnknownFact { fact: fact.clone() },
+                "unknown base fact row-1",
+            ),
+            (
+                ViewError::FactIdentityConflict { fact },
+                "base fact row-1 already holds different endpoints",
+            ),
+            (
+                ViewError::UnknownPath {
+                    src: NodeId::new("a").expect("valid node"),
+                    dst: NodeId::new("b").expect("valid node"),
+                },
+                "no derived conclusion a to b to cite",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+}
