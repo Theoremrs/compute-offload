@@ -64,6 +64,10 @@ The harness in [`bench/`](bench) compares two configurations on the same queries
 A sends each whole query to the model. B runs the planner and CPU executors and
 calls the model only for writing.
 
+`run` and `curves` support `mock` (the default), `runpod`, `openai`, and
+`anthropic`. Unsupported names, including `theorem-proxy`, are rejected before
+any benchmark runs; this harness does not verify native Theorem proxy receipts.
+
 The benchmark's chart renderer uses system font libraries. On Debian/Ubuntu,
 install `pkg-config libfreetype6-dev libfontconfig1-dev` before building the
 benchmark. The core library does not require these chart dependencies.
@@ -163,6 +167,31 @@ returned schedule. Feasible incumbents require explicit host admission. Builds
 without `aries` return a typed `unavailable` result for this template.
 See the [temporal request and result contract](spec/decompose-contract.md#kinds).
 
+`equality_rewrite` is available through `execute_operations` and MCP
+`execute_plan`, including in the exact-only build. Its first profile uses the
+pinned RustyRedDB equality engine to remove `+ 0` from pure signed-integer
+expressions. See the [request, limits and receipt contract](spec/decompose-contract.md#equality-rewrite).
+
+`unary_synthesis` synthesizes one closed term from a declared grammar that must
+equal an affine reference at every integer of a declared interval, by searching a
+host-attested cvc5 deployment. It uses the same `execute_operations` and MCP
+`execute_plan` route. The host opts in once, outside the operation:
+`SynthesisExecutor::connect` with an absolute executable plus real deployment and
+interpretation digests, or for the MCP server `OFFLOAD_CVC5_BINARY`,
+`OFFLOAD_CVC5_DEPLOYMENT_REVISION` and `OFFLOAD_CVC5_SOURCE_REVISION`. An
+operation can never name a binary, arguments, or either revision, and there is no
+automatic fallthrough: without an attested capability the receipt status is
+`unavailable` rather than a model or cached answer. A `solution` names the term,
+the independent affine-endpoint validator, and a reuse scope limited to that
+process's in-memory report; `no_solution` is cvc5's result for the posed grammar
+and interval, not an independent unsatisfiability proof. `unknown`, `timeout`,
+`protocol_failure`, `transport_failure`, `invalid_candidate`, `invalid_input` and
+`stale_backend` carry no assurance about the problem. Separately, a Rust host
+can use `Cvc5Synthesis::readmit` to check a saved typed report and evaluate its
+term without rerunning search. See the [canonical request
+schema](spec/schemas/unary_synthesis_request.json) and the [canonical result
+schema](spec/schemas/unary_synthesis_run.json).
+
 ## How it fits together
 
 The expanded architecture starts with a separate [version 1 planner contract](spec/SPEC-PLANNER-CONTRACT-v1.md).
@@ -210,8 +239,54 @@ contain plans, prompts, and result data and inherit the host's retention policy.
 
 Set `interpretation.synthesis_output_schema` on a synthesis operation to validate
 its reply with an offline JSON Schema Draft 2020-12 validator. The legacy MCP
-tool validates `results[].output`. Native MCP retry validates the corresponding
+tool validates `results[].output`. Native retry validates the corresponding
 sampling response object.
+
+## Hold a synthesis prompt limit over MCP
+
+By default `execute_plan` hands each synthesis prompt to the client unchecked, as
+in v0. To make a limit hold, opt in on the call: pass `token_limit` together with
+`tokenizer_attestation = "one_token_per_original_byte_with_framing_included"`. No
+target tokenizer can cross JSON, so the limit rides the same attested
+one-token-per-original-byte bound and the same envelope keys
+(`stable_prefix_tokens`, `tool_overhead_tokens`, `reserved_output_tokens`)
+`route_operation` already uses, and the shared [`context::PromptPolicy`](src/context.rs)
+counts the prompt plus that framing inside the limit — before any budget is held
+and before the prompt is dispatched. A prompt that does not fit returns a typed
+`prompt_refused` failure with `needs_more_budget` rather than a value, and any hold
+its siblings in the same frontier already took is released instead of recorded as
+exposure.
+
+Your provider framing has to match the declaration: every normalization,
+chat-template marker and framing token you are billed for must sit inside the
+counted prompt or inside the envelope you charged. This server's own output-schema
+instruction is not yours to price: a request that declares
+`interpretation.synthesis_output_schema` is admitted against exactly the message
+native sampling sends, instruction included, so it is counted once as prompt and
+never also as your framing. Strict synthesis reserves a positive
+`reserved_output_tokens`, defaulting to 2048. Native sampling requests at most
+the reserved amount and no more than 2048 tokens. With the fallback transport,
+honor the reservation attached to the request when configuring your sampler.
+The provider still has to obey the requested ceiling.
+
+A `token_limit` without the attestation, or any present but unusable token option,
+is a typed tool error raised before the operations run — reverting to unchecked
+dispatch would be the silent downgrade the limit exists to prevent. The policy is
+data rather than a host closure, so it persists with the checkpoint: every later
+frontier is admitted under the same declaration. `resume_plan` refuses token
+options outright instead of being silently widened or downgraded, and a native
+retry — which replays the original arguments because the protocol requires it —
+has those options ignored. Arguments cannot change the policy. A durable
+checkpoint (`OFFLOAD_CHECKPOINT_DIR`) keeps it out of the caller's hands. Without
+one, `request_state` is a portable token held by the caller. Its digest detects
+corruption, not deliberate edits, so set `OFFLOAD_STATE_KEY` (a host secret of
+at least 32 bytes): the server then signs each token with HMAC-SHA256 as
+`offload-signed:1:<tag>:<state>` and refuses any token it did not sign, so the
+caller can no longer rewrite the policy or the budget. Keep the key in a
+gitignored `.env` or the macOS Keychain, and give every server that may resume a
+run the same key. With neither variable set, the token is unsigned as before. A pre-2026-07-28 reply is admitted against the
+projected message while being handed the unchanged v0 string, so opting in
+protects a later transport upgrade.
 
 ## Semantic workers
 
@@ -220,7 +295,10 @@ filters through pinned LOTUS LazyFrame or Palimpzest with Abacus. The host
 supplies an authorized row materialization, an installed worker profile,
 and the inference transport. Each model call is admitted and recorded in the
 parent budget ledger, and retained rows carry their original source lineage.
-Abacus reports measured candidate comparisons and the selected route.
+Abacus reports measured candidate comparisons and the selected route. Pinned
+LOTUS also supports `workers::execute_semantic_map` for one-to-one text
+transformation over a fully covered materialization, retaining one parent per
+mapped row.
 
 Install the worker you want in its own locked Python environment. The
 [worker protocol](spec/SPEC-SEMANTIC-WORKER-v1.md) documents setup, the input
@@ -242,9 +320,14 @@ types, transfer limits, and the host grant boundary.
   application keeps its own client, credentials, and retry policy.
 - **Resolved results reach the model as labeled facts.** A `$from` binding pulls a
   value out of an earlier receipt, exact or model-produced. The prompt keeps your
-  instruction and adds the resolved facts up to an 800-token budget, each labeled
-  with its evidence class; omitted facts keep producer handles and the residual
-  instruction describes what was actually supplied.
+  instruction and adds the resolved facts up to an 800-token estimate over the
+  raw fact lines (chars/4, not the annotated prompt that is actually rendered),
+  each labeled with its evidence class. Omitted derived facts keep producer
+  handles; omitted corpus text keeps a citation that can be reopened under a
+  current grant. The residual instruction describes what was actually supplied.
+  To hold a real limit, pack with `context::StrictPacket`: it measures the rendered request with
+  your tokenizer or carries an explicit conservative bound, and charges your
+  stable prefix, tool overhead and reserved output against it.
 - **Quality policy is explicit.** Set `Operation.quality_policy` to `require` or
   `permit_degraded` (reusing the v1 `QualityPolicy`) to block before dispatch or to
   record an authorized degraded result. Absent keeps the v0 advisory floor. Raw
@@ -268,8 +351,8 @@ types, transfer limits, and the host grant boundary.
 - Predicate filters compare numbers only.
 - `offload-mcp` is a small JSON-RPC loop that implements tools only, not the full
   MCP surface.
-- `CodeExec` has no executor here. A host must supply one, or the step falls back to
-  a model.
+- `CodeExec` requires a host executor. Without an admitted host route, the
+  runtime records `unavailable` instead of substituting a model response.
 - Proof artifacts for Pumpkin receipts use the OS temporary store unless you set
   `COMPUTE_OFFLOAD_PROOF_ARTIFACT_DIR`, so replay depends on that store's retention.
 

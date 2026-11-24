@@ -13,7 +13,7 @@ use tempfile::NamedTempFile;
 
 use crate::contracts::ValidatedPlan;
 use crate::graph::stable_hash;
-use crate::storage::{create_private_directory, sync_directory};
+use crate::storage::{create_private_directory, sync_directory, FileLock};
 
 use super::inference::MAX_CALLS;
 use super::{FilterExecution, FilterRequest, WorkerCall, WorkerError, WorkerProfile};
@@ -134,7 +134,7 @@ impl Binding {
 
 pub(super) struct LockedAttempt {
     path: PathBuf,
-    _lock: File,
+    _lock: FileLock,
 }
 
 impl LockedAttempt {
@@ -149,8 +149,8 @@ impl LockedAttempt {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        match lock.try_lock() {
-            Ok(()) => Ok(Some(Self { path, _lock: lock })),
+        match FileLock::try_exclusive(lock) {
+            Ok(lock) => Ok(Some(Self { path, _lock: lock })),
             Err(TryLockError::WouldBlock) => Err(WorkerError::AttemptBusy),
             Err(TryLockError::Error(error)) => Err(error.into()),
         }

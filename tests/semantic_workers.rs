@@ -12,8 +12,9 @@ use compute_offload::contracts::{
     validate_request, BackendRef, ResultOutcome, ScopeId, ValidatedPlan,
 };
 use compute_offload::workers::{
-    execute_semantic_filter, CompletionRequest, FilterExecution, FilterRequest, WorkerCommand,
-    WorkerError, WorkerInference, WorkerModel, WorkerProfile,
+    execute_semantic_filter, execute_semantic_map, execute_semantic_map_durable, CompletionRequest,
+    FilterExecution, FilterRequest, MapExecution, MapRequest, WorkerCommand, WorkerError,
+    WorkerInference, WorkerModel, WorkerProfile,
 };
 use compute_offload::CostEstimate;
 use serde_json::{json, Value};
@@ -60,6 +61,18 @@ impl WorkerInference for FixtureInference {
             return Err("fixture provider unavailable".into());
         }
         let prompt = &request.messages.last().unwrap().content;
+        if model.alias == "lotus-map-fixture" {
+            let marker = ["alpha-keep", "beta-drop", "gamma-drop", "delta-keep"]
+                .iter()
+                .find(|marker| prompt.contains(**marker))
+                .expect("a fixture row text is always one of the known markers");
+            return Ok(json!({
+                "id": "fixture-completion", "object": "chat.completion", "created": 1,
+                "model": model.alias,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": format!("mapped-{marker}")}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}
+            }));
+        }
         let keep = prompt.contains("alpha-keep") || prompt.contains("delta-keep");
         let answer = if keep ^ (model.alias == "inverted") {
             "True"
@@ -181,6 +194,294 @@ fn assert_success(plan: &ValidatedPlan, run: &FilterExecution) {
         .receipt
         .as_ref()
         .is_some_and(|receipt| receipt.verify_hash())));
+}
+
+fn map_fixture(backend: &str, revision: &str) -> (ValidatedPlan, MapRequest) {
+    map_declaration_with("full", &json!({"mode": "exploratory"}), backend, revision)
+}
+
+fn map_declaration(coverage: &str, quality: &Value) -> (ValidatedPlan, MapRequest) {
+    map_declaration_with(coverage, quality, "fixture", "local")
+}
+
+fn map_declaration_with(
+    coverage: &str,
+    quality: &Value,
+    backend: &str,
+    revision: &str,
+) -> (ValidatedPlan, MapRequest) {
+    let source = json!({"id":"collection","revision":"immutable","extraction":"text-v1","locator":{"kind":"whole"}});
+    let input = json!({"id":"in","scope":"fixture","snapshot":"snapshot-a","adapter":"fixture","schema":"rows"});
+    let output = json!({"id":"out","scope":"fixture","snapshot":"snapshot-b","adapter":"fixture","schema":"rows"});
+    let operator = json!({"namespace":"compute_offload","name":"semantic_map","version":1});
+    let plan = json!({
+        "plan": {
+            "version": "1", "identity": {"run":"run","plan":"plan","revision":1}, "scope":"fixture",
+            "schemas": [
+                {"id":"handle","document":{"type":"object"}},
+                {"id":"rows","document":{"type":"array","items":{
+                    "type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"}},
+                    "required":["id","text"],"additionalProperties":false
+                }}}
+            ],
+            "sources":[source],"relations":[input],
+            "operations":[{
+                "id":"map","operator":operator,"input":input,"input_schema":"handle","output_schema":"rows",
+                "output_relation":output,"output_shape":"rows",
+                "parameters":{"instruction":"Quote the topic of the record."},
+                "dependencies":[],"effect":"scoped_read","capabilities":["inference.chat"],
+                "quality":quality,"coverage":coverage
+            }],
+            "fragments":[{
+                "id":"semantic","backend":{"id":backend,"version":revision},
+                "operations":["map"],"materialized_outputs":["map"]
+            }]
+        },
+        "operators":[{
+            "operator":operator,"parameter_schema":{"type":"object"},"effects":["scoped_read"],
+            "required_capabilities":["inference.chat"]
+        }]
+    });
+    let request = json!({
+        "invocation":"attempt","fragment":"semantic","relation":input,
+        "rows":[
+            {"id":"row-0","text":"alpha-keep","sources":[source]},
+            {"id":"row-1","text":"beta-drop","sources":[source]},
+            {"id":"row-2","text":"gamma-drop","sources":[source]},
+            {"id":"row-3","text":"delta-keep","sources":[source]}
+        ]
+    });
+    (
+        validate_request(serde_json::from_value(plan).unwrap()).unwrap(),
+        serde_json::from_value(request).unwrap(),
+    )
+}
+
+fn map_protocol_fixture(final_frame: &str, alias: &str, operators: &[&str]) -> WorkerCommand {
+    let operators = operators
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        r#"
+        printf '%s\n' '{{"type":"hello","protocol":1,"backend":"fixture","backend_version":"local","adapter_version":"1","library_version":"1.0","min_models":1,"max_models":1,"operators":[{operators}]}}'
+        IFS= read -r command || exit 1
+        printf '%s\n' '{{"type":"infer","id":"call-1","purpose":"semantic_work","request":{{"model":"{alias}","messages":[{{"role":"user","content":"alpha-keep"}}],"max_tokens":64}}}}'
+        IFS= read -r reply || exit 1
+        printf '%s\n' '{final_frame}'
+    "#
+    );
+    WorkerCommand::new("/bin/sh").arg("-c").arg(script)
+}
+
+const MAPPED: &str = r#"{"type":"mapped","invocation":"attempt","mappings":[{"id":"row-0","text":"mapped-alpha-keep"},{"id":"row-1","text":"mapped-beta-drop"},{"id":"row-2","text":"mapped-gamma-drop"},{"id":"row-3","text":"mapped-delta-keep"}],"details":{}}"#;
+
+fn assert_map_success(plan: &ValidatedPlan, request: &MapRequest, run: &MapExecution) {
+    assert!(run.error.is_none(), "{:?}", run.error);
+    plan.validate_result(&run.result).unwrap();
+    assert_eq!(
+        run.result.outcome.value().unwrap(),
+        &json!([
+            {"id":"row-0","text":"mapped-alpha-keep"},
+            {"id":"row-1","text":"mapped-beta-drop"},
+            {"id":"row-2","text":"mapped-gamma-drop"},
+            {"id":"row-3","text":"mapped-delta-keep"}
+        ])
+    );
+    assert_eq!(run.result.coverage.evaluated, request.rows.len() as u64);
+    assert_eq!(run.result.coverage.total, Some(request.rows.len() as u64));
+    let lineage = &run.result.lineage;
+    assert_eq!(lineage.len(), request.rows.len());
+    for (index, record) in lineage.iter().enumerate() {
+        assert_eq!(record.pointer, format!("/{index}"));
+        assert_eq!(record.parents[0].row, request.rows[index].id);
+        assert_eq!(record.sources, request.rows[index].sources);
+    }
+    assert!(run
+        .calls
+        .iter()
+        .all(|call| call.reservation.kind == SpendKind::SemanticWork));
+    assert!(run.calls.iter().all(|call| call
+        .receipt
+        .as_ref()
+        .is_some_and(|receipt| receipt.verify_hash())));
+}
+
+#[test]
+fn maps_every_authorized_row_one_to_one_and_preserves_source_lineage() {
+    let (plan, request) = map_fixture("fixture", "local");
+    let profile = profile(
+        "fixture",
+        "local",
+        map_protocol_fixture(MAPPED, "accurate", &["semantic_map"]),
+        &["accurate"],
+    );
+    let provider = FixtureInference::new(false);
+    let budget = BudgetLedger::new(BudgetLimits::default());
+    let run = execute_semantic_map(&plan, &request, &profile, &budget, &provider).unwrap();
+    assert_map_success(&plan, &request, &run);
+    assert_eq!(run.calls.len(), 1);
+    assert_eq!(
+        budget.state(&run.calls[0].reservation),
+        Some(ReservationState::Reconciled)
+    );
+}
+
+#[test]
+fn refuses_a_map_on_a_filter_only_worker_before_any_expenditure() {
+    let (plan, request) = map_fixture("fixture", "local");
+    let filter_only = profile(
+        "fixture",
+        "local",
+        map_protocol_fixture(MAPPED, "accurate", &["semantic_filter"]),
+        &["accurate"],
+    );
+    let provider = FixtureInference::new(false);
+    let budget = BudgetLedger::new(BudgetLimits::default());
+    let run = execute_semantic_map(&plan, &request, &filter_only, &budget, &provider).unwrap();
+    assert!(
+        matches!(&run.error, Some(WorkerError::OperatorUnsupported(operator)) if operator == "semantic_map"),
+        "{run:?}"
+    );
+    assert!(matches!(run.result.outcome, ResultOutcome::Blocked { .. }));
+    assert!(run.calls.is_empty());
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+
+    // Negotiation is per-operator in both directions: the same manifest cannot
+    // answer a filter fragment it does not advertise.
+    let (filter_plan, filter_request) = fixture("fixture", "local");
+    let map_only = profile(
+        "fixture",
+        "local",
+        map_protocol_fixture(RESULT, "accurate", &["semantic_map"]),
+        &["accurate"],
+    );
+    let run = execute_semantic_filter(&filter_plan, &filter_request, &map_only, &budget, &provider)
+        .unwrap();
+    assert!(
+        matches!(&run.error, Some(WorkerError::OperatorUnsupported(operator)) if operator == "semantic_filter"),
+        "{run:?}"
+    );
+    assert!(matches!(run.result.outcome, ResultOutcome::Blocked { .. }));
+    assert!(run.calls.is_empty());
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn refuses_a_map_that_is_not_declared_as_a_full_one_to_one_pass() {
+    let provider = FixtureInference::new(false);
+    let budget = BudgetLedger::new(BudgetLimits::default());
+    // A map replaces every row, so a narrowed coverage claim would let an
+    // untransformed input pass as output, and the adapter has no calibrated
+    // estimate to satisfy a required quality policy.
+    for (declared, quality) in [
+        ("candidate_subset", json!({"mode": "exploratory"})),
+        ("sampled", json!({"mode": "exploratory"})),
+        (
+            "full",
+            json!({"mode": "require", "metric": "precision", "minimum": 0.9}),
+        ),
+    ] {
+        let (plan, request) = map_declaration(declared, &quality);
+        let profile = profile(
+            "fixture",
+            "local",
+            map_protocol_fixture(MAPPED, "accurate", &["semantic_map"]),
+            &["accurate"],
+        );
+        assert!(
+            matches!(
+                execute_semantic_map(&plan, &request, &profile, &budget, &provider),
+                Err(WorkerError::Unsupported(_))
+            ),
+            "{declared} / {quality}"
+        );
+    }
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn rejects_a_map_that_drops_reorders_or_blanks_a_row() {
+    let (plan, request) = map_fixture("fixture", "local");
+    let provider = FixtureInference::new(false);
+    let budget = BudgetLedger::new(BudgetLimits::default());
+    for frame in [
+        r#"{"type":"mapped","invocation":"attempt","mappings":[{"id":"row-0","text":"a"},{"id":"row-1","text":"b"},{"id":"row-2","text":"c"}],"details":{}}"#,
+        r#"{"type":"mapped","invocation":"attempt","mappings":[{"id":"row-0","text":"a"},{"id":"row-0","text":"b"},{"id":"row-2","text":"c"},{"id":"row-3","text":"d"}],"details":{}}"#,
+        r#"{"type":"mapped","invocation":"attempt","mappings":[{"id":"row-0","text":""},{"id":"row-1","text":"b"},{"id":"row-2","text":"c"},{"id":"row-3","text":"d"}],"details":{}}"#,
+        r#"{"type":"mapped","invocation":"attempt","mappings":[{"id":"row-0","text":" \t "},{"id":"row-1","text":"b"},{"id":"row-2","text":"c"},{"id":"row-3","text":"d"}],"details":{}}"#,
+    ] {
+        let profile = profile(
+            "fixture",
+            "local",
+            map_protocol_fixture(frame, "accurate", &["semantic_map"]),
+            &["accurate"],
+        );
+        let run = execute_semantic_map(&plan, &request, &profile, &budget, &provider).unwrap();
+        assert!(
+            matches!(run.error, Some(WorkerError::InvalidOutput(_))),
+            "{run:?}"
+        );
+        assert!(
+            matches!(run.result.outcome, ResultOutcome::Failed { .. }),
+            "{run:?}"
+        );
+    }
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn rejects_an_oversized_mapped_value() {
+    let (plan, request) = map_fixture("fixture", "local");
+    let oversized = "x".repeat(32_769);
+    let frame = json!({
+        "type": "mapped",
+        "invocation": "attempt",
+        "mappings": [
+            {"id": "row-0", "text": oversized},
+            {"id": "row-1", "text": "b"},
+            {"id": "row-2", "text": "c"},
+            {"id": "row-3", "text": "d"}
+        ],
+        "details": {}
+    })
+    .to_string();
+    let profile = profile(
+        "fixture",
+        "local",
+        map_protocol_fixture(&frame, "accurate", &["semantic_map"]),
+        &["accurate"],
+    );
+    let provider = FixtureInference::new(false);
+    let budget = BudgetLedger::new(BudgetLimits::default());
+    let run = execute_semantic_map(&plan, &request, &profile, &budget, &provider).unwrap();
+    assert!(
+        matches!(&run.error, Some(WorkerError::InvalidOutput(detail)) if detail == "mapped text is empty or oversized"),
+        "{run:?}"
+    );
+}
+
+#[test]
+fn rejects_a_filter_result_frame_from_a_map_worker() {
+    let (plan, request) = map_fixture("fixture", "local");
+    let profile = profile(
+        "fixture",
+        "local",
+        map_protocol_fixture(RESULT, "accurate", &["semantic_map"]),
+        &["accurate"],
+    );
+    let provider = FixtureInference::new(false);
+    let budget = BudgetLedger::new(BudgetLimits::default());
+    let run = execute_semantic_map(&plan, &request, &profile, &budget, &provider).unwrap();
+    assert!(
+        matches!(run.error, Some(WorkerError::InvalidOutput(_))),
+        "{run:?}"
+    );
+    assert!(
+        matches!(run.result.outcome, ResultOutcome::Failed { .. }),
+        "{run:?}"
+    );
 }
 
 #[test]
@@ -436,6 +737,32 @@ fn pinned_lotus_executes_through_the_rust_front_door() {
 }
 
 #[test]
+#[ignore = "requires OFFLOAD_LOTUS_PYTHON in the separately locked environment"]
+fn pinned_lotus_maps_one_to_one_through_the_rust_front_door() {
+    let run = run_installed_map();
+    assert_eq!(run.manifest.as_ref().unwrap().library_version, "1.2.4");
+    assert_eq!(run.calls.len(), 4);
+    assert!(run
+        .calls
+        .iter()
+        .all(|call| call.reservation.kind == SpendKind::SemanticWork));
+    let rows = run.result.outcome.value().unwrap().as_array().unwrap();
+    let texts: Vec<&str> = rows
+        .iter()
+        .map(|row| row["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "mapped-alpha-keep",
+            "mapped-beta-drop",
+            "mapped-gamma-drop",
+            "mapped-delta-keep"
+        ]
+    );
+}
+
+#[test]
 #[ignore = "requires OFFLOAD_PALIMPZEST_PYTHON in the separately locked environment"]
 fn pinned_abacus_samples_competing_implementations_through_the_rust_front_door() {
     let run = run_installed(
@@ -509,6 +836,50 @@ fn run_installed(
     run
 }
 
+fn run_installed_map() -> MapExecution {
+    let interpreter = PathBuf::from(
+        std::env::var_os("OFFLOAD_LOTUS_PYTHON").expect("set the worker's locked Python path"),
+    );
+    let adapter = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("workers")
+        .join("lotus")
+        .join("worker.py");
+    let command = WorkerCommand::new(interpreter)
+        .arg("-I")
+        .arg("-B")
+        .arg(adapter);
+    let aliases = ["lotus-map-fixture"];
+    let profile = profile("lotus", LOTUS, command, &aliases);
+    let (plan, request) = map_fixture("lotus", LOTUS);
+    let provider = FixtureInference::new(false);
+    let budget = BudgetLedger::new(BudgetLimits {
+        max_calls: Some(32),
+        ..Default::default()
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let store = compute_offload::workers::FileWorkerAttemptStore::open(directory.path()).unwrap();
+    let run = execute_semantic_map_durable(
+        &store,
+        "installed-worker",
+        &plan,
+        &request,
+        &profile,
+        &budget,
+        &provider,
+    )
+    .unwrap();
+    assert_map_success(&plan, &request, &run);
+    let saved = store
+        .status("installed-worker", &plan, &request)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved,
+        compute_offload::workers::WorkerAttemptStatus::Completed(Box::new(run.clone())),
+    );
+    run
+}
+
 mod durable_attempts {
     use super::*;
     use compute_offload::workers::{
@@ -567,6 +938,128 @@ mod durable_attempts {
         .unwrap();
         assert_eq!(replayed, committed);
         assert_eq!(replacement_provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_committed_map_and_a_filter_keep_separate_attempt_identities() {
+        let source = json!({"id":"collection","revision":"immutable","extraction":"text-v1","locator":{"kind":"whole"}});
+        let input = json!({"id":"in","scope":"fixture","snapshot":"snapshot-a","adapter":"fixture","schema":"rows"});
+        let filter_operator =
+            json!({"namespace":"compute_offload","name":"semantic_filter","version":1});
+        let map_operator = json!({"namespace":"compute_offload","name":"semantic_map","version":1});
+        let plan = json!({
+            "plan": {
+                "version": "1", "identity": {"run":"run","plan":"plan","revision":1}, "scope":"fixture",
+                "schemas": [
+                    {"id":"handle","document":{"type":"object"}},
+                    {"id":"rows","document":{"type":"array","items":{
+                        "type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"}},
+                        "required":["id","text"],"additionalProperties":false
+                    }}}
+                ],
+                "sources":[source],"relations":[input],
+                "operations":[
+                    {
+                        "id":"filter","operator":filter_operator,"input":input,"input_schema":"handle",
+                        "output_schema":"rows","output_relation":{"id":"out","scope":"fixture","snapshot":"snapshot-b","adapter":"fixture","schema":"rows"},
+                        "output_shape":"rows","parameters":{"predicate":"Filter for records ending in -keep."},
+                        "dependencies":[],"effect":"scoped_read","capabilities":["inference.chat"],
+                        "quality":{"mode":"exploratory"},"coverage":"full"
+                    },
+                    {
+                        "id":"map","operator":map_operator,"input":input,"input_schema":"handle",
+                        "output_schema":"rows","output_relation":{"id":"out-map","scope":"fixture","snapshot":"snapshot-c","adapter":"fixture","schema":"rows"},
+                        "output_shape":"rows","parameters":{"instruction":"Quote the topic of the record."},
+                        "dependencies":[],"effect":"scoped_read","capabilities":["inference.chat"],
+                        "quality":{"mode":"exploratory"},"coverage":"full"
+                    }
+                ],
+                "fragments":[
+                    {"id":"semantic","backend":{"id":"fixture","version":"local"},"operations":["filter"],"materialized_outputs":["filter"]},
+                    {"id":"semantic-map","backend":{"id":"fixture","version":"local"},"operations":["map"],"materialized_outputs":["map"]}
+                ]
+            },
+            "operators":[
+                {"operator":filter_operator,"parameter_schema":{"type":"object"},"effects":["scoped_read"],"required_capabilities":["inference.chat"]},
+                {"operator":map_operator,"parameter_schema":{"type":"object"},"effects":["scoped_read"],"required_capabilities":["inference.chat"]}
+            ]
+        });
+        let plan = validate_request(serde_json::from_value(plan).unwrap()).unwrap();
+        let rows = ["row-0", "row-1", "row-2", "row-3"]
+            .iter()
+            .zip(["alpha-keep", "beta-drop", "gamma-drop", "delta-keep"])
+            .map(|(id, text)| json!({"id": id, "text": text, "sources": [source]}))
+            .collect::<Vec<_>>();
+        let filter: FilterRequest = serde_json::from_value(json!({
+            "invocation": "attempt", "fragment": "semantic", "relation": input, "rows": rows
+        }))
+        .unwrap();
+        let map: MapRequest = serde_json::from_value(json!({
+            "invocation": "attempt", "fragment": "semantic-map", "relation": input, "rows": rows
+        }))
+        .unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = FileWorkerAttemptStore::open(directory.path()).unwrap();
+        let provider = FixtureInference::new(false);
+        let budget = BudgetLedger::new(BudgetLimits::default());
+        let map_profile = profile(
+            "fixture",
+            "local",
+            map_protocol_fixture(MAPPED, "accurate", &["semantic_map"]),
+            &["accurate"],
+        );
+        let committed = execute_semantic_map_durable(
+            &store,
+            SCOPE,
+            &plan,
+            &map,
+            &map_profile,
+            &budget,
+            &provider,
+        )
+        .unwrap();
+        assert_map_success(&plan, &map, &committed);
+
+        // The same invocation under a different fragment is a distinct attempt,
+        // so a committed map can never answer a filter request.
+        assert_eq!(store.status(SCOPE, &plan, &filter).unwrap(), None);
+        let filter_profile = profile(
+            "fixture",
+            "local",
+            protocol_fixture(RESULT, "accurate"),
+            &["accurate"],
+        );
+        let filter_run = execute_semantic_filter_durable(
+            &store,
+            SCOPE,
+            &plan,
+            &filter,
+            &filter_profile,
+            &budget,
+            &provider,
+        )
+        .unwrap();
+        assert_success(&plan, &filter_run);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+
+        // Asking for the wrong operator on a declared fragment is refused
+        // before the attempt is locked, so no binding is written.
+        let misplaced = FileWorkerAttemptStore::open(directory.path().join("misplaced")).unwrap();
+        assert!(matches!(
+            execute_semantic_filter_durable(
+                &misplaced,
+                SCOPE,
+                &plan,
+                &map,
+                &filter_profile,
+                &budget,
+                &provider
+            ),
+            Err(WorkerError::Unsupported(_))
+        ));
+        assert_eq!(misplaced.status(SCOPE, &plan, &map).unwrap(), None);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

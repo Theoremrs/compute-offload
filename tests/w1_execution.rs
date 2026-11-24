@@ -437,6 +437,104 @@ fn t04_cache_hit_keeps_uncertainty_and_key_covers_interpretation_dependencies() 
 }
 
 #[test]
+fn t04_a_binding_template_is_not_a_materialized_cache_identity() {
+    let child = Operation {
+        input_key: json!({"edges": {"$from": "reach", "path": "/closure"}}),
+        ..Operation::new("dependent", OperationKind::DatalogDerivation)
+    };
+    let operations = vec![exact_producer(), child.clone()];
+    let mut cache = InMemoryComputationCache::default();
+    cache.put(
+        &child,
+        0,
+        json!({"derived_count": 999, "closure": []}),
+        json!({"old_parent_output": true}),
+    );
+    let planner = OperationPlanner::new(PlannerConfig::default()).with_cache(cache);
+    let registry = ExecutorRegistry::with_default_cpu_arms();
+    let once = execute_operations_with_planner(operations.clone(), None, &planner, &registry);
+    let ExecutionOutcome::Complete(continuation) = execute_until_synthesis_with(
+        operations,
+        None,
+        PlannerConfig::default(),
+        &registry,
+        &planner,
+    ) else {
+        panic!("exact DAG should complete");
+    };
+    for run in [once, continuation] {
+        let receipt = run
+            .receipts
+            .iter()
+            .find(|receipt| receipt.operation_id == "dependent")
+            .expect("dependent result");
+        assert_eq!(receipt.executor, ExecutorKind::CpuAffordance);
+        assert_eq!(receipt.output["derived_count"], 3);
+    }
+}
+
+#[test]
+fn t04_continuation_rechecks_selected_cache_evidence_without_dispatch() {
+    let root = synthesis("cached", json!({"prompt": "already answered"}));
+    let mut fresh_cache = InMemoryComputationCache::default();
+    fresh_cache.put(&root, 0, json!({"answer": "fresh"}), json!({}));
+    let config = PlannerConfig::default();
+    let planner = OperationPlanner::new(config.clone()).with_cache(fresh_cache);
+    let registry = host_registry();
+    let ExecutionOutcome::Complete(run) = execute_until_synthesis_with(
+        vec![root.clone()],
+        None,
+        config.clone(),
+        &registry,
+        &planner,
+    ) else {
+        panic!("a cache route must not request synthesis");
+    };
+    assert_eq!(run.receipts[0].executor, ExecutorKind::Cache);
+    assert_eq!(run.receipts[0].output["answer"], "fresh");
+
+    let exact = exact_producer();
+    let mut fresh = planner.cache.clone();
+    fresh.put(&exact, 0, json!({"derived_count": 456}), json!({}));
+    let planner = OperationPlanner::new(config.clone()).with_cache(fresh);
+    let ExecutionOutcome::PendingSynthesis(pending) = execute_until_synthesis_with(
+        vec![exact.clone(), synthesis("write", json!({"prompt": "new"}))],
+        None,
+        config.clone(),
+        &registry,
+        &planner,
+    ) else {
+        panic!("expected the unrelated new synthesis request");
+    };
+    let mut stale = InMemoryComputationCache::default();
+    stale.put(&exact, 1, json!({"derived_count": 999}), json!({}));
+    let restarted = OperationPlanner::new(config).with_cache(stale);
+    let ExecutionOutcome::Complete(run) = resume_plan_with(
+        &pending.request_state,
+        vec![SynthesisResult {
+            operation_id: "write".into(),
+            output: json!({"answer": "new"}),
+            cost: CostEstimate::default(),
+            raw_confidence: None,
+            observed_success: None,
+            model_id: None,
+        }],
+        &registry,
+        &restarted,
+    )
+    .unwrap() else {
+        panic!("a stale cache route must be reported without dispatch");
+    };
+    let refusal = run
+        .receipts
+        .iter()
+        .find(|receipt| receipt.operation_id == "reach")
+        .unwrap();
+    assert_eq!(refusal.output["status"], "cache_unavailable");
+    assert!(refusal.output.get("derived_count").is_none());
+}
+
+#[test]
 fn t05_restart_uses_the_injected_custom_executor_not_the_default_registry() {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     struct CustomExecutor;
@@ -738,6 +836,183 @@ fn t10_run_with_budget_refuses_before_dispatch_and_records_reconciled_spend() {
 }
 
 #[test]
+fn t10_report_retains_exposure_for_every_unsettled_spend_axis() {
+    use compute_offload::budget::{BudgetLedger, BudgetLimits, SpendKind};
+    let ledger = BudgetLedger::new(BudgetLimits {
+        pricing_version: Some("2026-07".into()),
+        ..Default::default()
+    });
+    let reservation = ledger
+        .reserve_invocation(
+            "write",
+            "initial",
+            SpendKind::Synthesis,
+            CostEstimate {
+                prompt_tokens: 40.0,
+                completion_tokens: 12.0,
+                gpu_seconds: 0.5,
+                ..Default::default()
+            },
+            Some("cheap-model"),
+        )
+        .unwrap();
+    let estimated = reservation.estimated_dollars.expect("known model price");
+    assert!(estimated > 0.0);
+    let totals = serde_json::to_value(ledger.totals()).unwrap();
+    assert_eq!(totals["reserved_dollars"], estimated);
+    assert_eq!(totals["reserved_completion_tokens"], 12.0);
+    assert_eq!(totals["reserved_gpu_seconds"], 0.5);
+
+    ledger.cancel(&reservation).unwrap();
+    let restored = BudgetLedger::restore(ledger.snapshot()).unwrap();
+    let totals = serde_json::to_value(restored.totals()).unwrap();
+    assert_eq!(totals["reserved_dollars"], 0.0);
+    assert_eq!(totals["cancelled_exposure_dollars"], estimated);
+    assert_eq!(totals["cancelled_exposure_completion_tokens"], 12.0);
+    assert_eq!(totals["cancelled_exposure_gpu_seconds"], 0.5);
+    assert_eq!(totals["observed_completion_tokens"], 0.0);
+}
+
+#[test]
+fn t10_a_dollar_limit_does_not_admit_unpriced_model_work() {
+    use compute_offload::budget::{BudgetLedger, BudgetLimits, SpendKind};
+    for (pricing_version, model_id) in [
+        (None, Some("cheap-model")),
+        (Some("2026-07"), Some("unknown-model")),
+        (Some("2026-07"), None),
+    ] {
+        let ledger = BudgetLedger::new(BudgetLimits {
+            max_dollars: Some(1.0),
+            pricing_version: pricing_version.map(str::to_string),
+            ..Default::default()
+        });
+        let estimated = CostEstimate {
+            prompt_tokens: 1.0,
+            ..CostEstimate::default()
+        };
+        assert!(ledger
+            .reserve_invocation("write", "i", SpendKind::Synthesis, estimated, model_id)
+            .is_err());
+        assert!(ledger.snapshot().reservations.is_empty());
+        let local = ledger
+            .reserve("local", SpendKind::ExactWork, CostEstimate::default())
+            .unwrap();
+        assert_eq!(local.estimated_dollars, Some(0.0));
+    }
+}
+
+#[test]
+fn t10_invalid_limits_are_not_an_unbounded_rust_budget() {
+    use compute_offload::budget::{BudgetError, BudgetLedger, BudgetLimits, SpendKind};
+
+    for limit in [f64::NAN, f64::INFINITY, -1.0] {
+        let ledger = BudgetLedger::new(BudgetLimits {
+            max_prompt_tokens: Some(limit),
+            ..BudgetLimits::default()
+        });
+        assert!(matches!(
+            ledger.reserve("local", SpendKind::ExactWork, CostEstimate::default()),
+            Err(BudgetError::InvalidEstimate { .. })
+        ));
+        assert!(ledger.snapshot().reservations.is_empty());
+    }
+}
+
+#[test]
+fn t10_invalid_receipts_cannot_settle_a_budget_hold() {
+    use compute_offload::budget::{BudgetLedger, BudgetLimits, ReservationState, SpendKind};
+
+    let ledger = BudgetLedger::new(BudgetLimits::default());
+    let held = ledger
+        .reserve("a", SpendKind::ExactWork, CostEstimate::default())
+        .unwrap();
+    let receipt = |id, prompt_tokens| {
+        ExecutionReceipt::finalize_with_model(
+            &Operation::new(id, OperationKind::PredicateFilter),
+            ExecutorKind::CpuAffordance,
+            None,
+            CostEstimate {
+                prompt_tokens,
+                ..CostEstimate::default()
+            },
+            json!({"kept": 1}),
+        )
+    };
+    let valid = receipt("a", 4.0);
+    let mut tampered = valid.clone();
+    tampered.output = Value::Null;
+    for bad in [receipt("other", 4.0), receipt("a", -4.0), tampered] {
+        assert!(ledger.reconcile(&held, &bad).is_err());
+        assert_eq!(ledger.state(&held), Some(ReservationState::InFlight));
+        assert_eq!(ledger.totals().observed_prompt_tokens, 0.0);
+    }
+    let mut forged = held.clone();
+    forged.invocation_id = "other".into();
+    assert!(ledger.reconcile(&forged, &valid).is_err());
+    assert!(ledger.cancel(&forged).is_err());
+    ledger.cancel(&held).unwrap();
+    ledger.reconcile(&held, &valid).unwrap();
+    assert_eq!(ledger.totals().observed_prompt_tokens, 4.0);
+}
+
+#[test]
+fn t10_an_invalid_executor_receipt_keeps_exposure_in_both_runtimes() {
+    use compute_offload::budget::{BudgetLedger, BudgetLimits, ReservationState};
+
+    struct BrokenMeter;
+    impl OperationExecutor for BrokenMeter {
+        fn supports(&self, kind: &OperationKind) -> bool {
+            *kind == OperationKind::DatalogDerivation
+        }
+        fn execute(&self, op: &Operation, _: &ExecutionContext) -> ExecutionReceipt {
+            ExecutionReceipt::finalize_with_model(
+                op,
+                ExecutorKind::CpuAffordance,
+                None,
+                CostEstimate {
+                    cpu_ms: -1.0,
+                    ..CostEstimate::default()
+                },
+                json!({"kept": 1}),
+            )
+        }
+    }
+    let mut registry = ExecutorRegistry::new();
+    registry.register(Box::new(BrokenMeter));
+    let limits = BudgetLimits {
+        max_calls: Some(1),
+        ..BudgetLimits::default()
+    };
+    let config = PlannerConfig {
+        budget: Some(limits.clone()),
+        ..PlannerConfig::default()
+    };
+    let planner = OperationPlanner::new(config.clone());
+    let budget = BudgetLedger::new(limits);
+    let operations = vec![exact_producer()];
+    let sync = execute_operations_with_services(
+        operations.clone(),
+        None,
+        &planner,
+        &registry,
+        Some(&budget),
+    );
+    let ExecutionOutcome::Complete(resumable) =
+        execute_until_synthesis_with(operations, None, config, &registry, &planner)
+    else {
+        panic!("one failing exact operation completes with an unresolved receipt");
+    };
+    for run in [sync, resumable] {
+        let receipt = &run.receipts[0];
+        assert!(receipt.output.get("error").is_some(), "{receipt:?}");
+        assert_eq!(receipt.evidence, [EvidenceClass::Unresolved]);
+        let reservation = &run.budget.unwrap().reservations[0];
+        assert_eq!(reservation.state, ReservationState::CancelledUnresolved);
+        assert!(reservation.receipt_hash.is_none());
+    }
+}
+
+#[test]
 fn t03_exploratory_default_keeps_v0_advisory_floor_behavior() {
     let mut op = synthesis("soft", json!({"prompt": "answer"}));
     op.quality_floor = 0.99;
@@ -871,7 +1146,13 @@ fn t10_budget_axes_and_errors_are_typed() {
         Err(BudgetError::InvalidEstimate { .. })
     ));
     let held = ledger
-        .reserve("a", SpendKind::Judge, CostEstimate::default())
+        .reserve_invocation(
+            "a",
+            "a-1",
+            SpendKind::Judge,
+            CostEstimate::default(),
+            Some("cheap-model"),
+        )
         .unwrap();
     let receipt = ExecutionReceipt::finalize_with_model(
         &synthesis("a", Value::Null),
@@ -1282,9 +1563,11 @@ fn t10_pending_synthesis_budget_refusal_cancels_sibling_reservations() {
     let totals = budget.totals();
     assert_eq!(totals.in_flight, 0);
     assert_eq!(
-        totals.unresolved_in_flight, 1,
-        "the sibling reservation stays visible as cancelled exposure"
+        totals.unresolved_in_flight, 0,
+        "no sibling request was sent, so no provider result can be uncertain"
     );
+    assert_eq!(totals.calls, 0);
+    assert!(!failure.run.resolved_inputs.contains_key("a"));
     assert_eq!(
         failure.run.plan.steps.len(),
         2,
@@ -1740,7 +2023,14 @@ fn budget_boundaries_are_inclusive_and_reservation_identity_is_unique() {
         .unwrap();
     concurrent.cancel(&z).unwrap();
     assert_eq!(concurrent.totals().cancelled_exposure_prompt_tokens, 3.0);
-    concurrent.reconcile(&z, &receipt).unwrap();
+    let z_receipt = ExecutionReceipt::finalize_with_model(
+        &Operation::new("z", OperationKind::PredicateFilter),
+        ExecutorKind::CpuAffordance,
+        None,
+        receipt.cost,
+        json!({}),
+    );
+    concurrent.reconcile(&z, &z_receipt).unwrap();
     let totals = concurrent.totals();
     assert_eq!(totals.cancelled_exposure_prompt_tokens, 0.0);
     assert_eq!(totals.reconciled_events, 2);

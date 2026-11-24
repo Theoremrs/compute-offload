@@ -4,5 +4,6 @@
 /bench/out
 /bench/results/demo.json
 **/*.rs.bk
+**/__pycache__/
 .DS_Store
 /bench/results/mock.json

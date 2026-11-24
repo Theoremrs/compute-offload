@@ -1,0 +1,70 @@
+version = 1
+revision = 5
+requires-python = "==3.11.*"
+resolution-markers = [
+    "platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+]
+supported-markers = [
+    "platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+]
+
+[[package]]
+name = "compute-offload-problog-worker"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "cython" },
+    { name = "problog", extra = ["sdd"] },
+    { name = "pysdd" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "cython", specifier = "==3.3.1" },
+    { name = "problog", extras = ["sdd"], specifier = "==2.3.0" },
+    { name = "pysdd", specifier = "==1.0.7" },
+]
+
+[[package]]
+name = "cython"
+version = "3.3.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/99/ca/18e324972e5cac914816fdd7bb03e19a455b90039c277a538f7781b50c85/cython-3.3.1.tar.gz", hash = "sha256:e0e45989e821bef6aa9ae15c7d583ab5e055f7406c4b3624e49e06d24e90375a", size = 3743354, upload-time = "2026-11-01T20:12:04.773Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/14/e1/bad59c9ce7931f5c2b7cd9d5228d16926373267bb841aa8a4b29a1ab3c3a/cython-3.3.1-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:0ce9efd76bfbf7b67be0da80d450231e1c1bdd5e755d7a8dc10ffc2669fc5edf", size = 3135399, upload-time = "2026-11-01T20:12:28.657Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/78/1e8562e6dc57f6b9398bc754dcaf574f71762a5a637bb6525ae06cdc7f91/cython-3.3.1-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:26a28e0ca5dffe9c7d69d1e3a0f78cb74f41b2b6b40771f620262a5d04862a00", size = 3483723, upload-time = "2026-11-01T20:12:33.044Z" },
+    { url = "https://files.pythonhosted.org/packages/8d/dc/ca2ea10c22499e00d366a9252177ec9039b8d786c85fd28260d41ec2dda5/cython-3.3.1-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:5febfc8c52aced0cf9360e6f2304428a5fa0e66fd9aa7338d5c41f0ce26dd104", size = 3267528, upload-time = "2026-11-01T20:13:18.074Z" },
+    { url = "https://files.pythonhosted.org/packages/9d/55/088578d75bc8dbcbc535af04b1d596ff227ca756dd74f9d3c1c526f955d0/cython-3.3.1-py3-none-any.whl", hash = "sha256:61abc7feedd20dac6c4ff7ab3a30e17136a067b242ab9253e2b4a6d9a72c2b61", size = 1352000, upload-time = "2026-11-01T20:12:01.888Z" },
+]
+
+[[package]]
+name = "problog"
+version = "2.3.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/47/d0/31e7f1b96376ef4878c2a61c74c8e8bff5d345b9ad94abeecd8c7b5974a4/problog-2.3.0.tar.gz", hash = "sha256:700052f035e3aaab00937d54e804de2281f1a9437ff7aef35f1d1d0ad313c884", size = 356609, upload-time = "2026-09-09T19:53:20.348Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b1/9f/393f633095bf347dd64cce004bf4ad320c9fbfb5efa67a7bb825ba456816/problog-2.3.0-py3-none-macosx_11_0_universal2.whl", hash = "sha256:366516e6cf563ebcd172d8d1f0ce7b7bad1bec6037d317e8260b5e2690672d0b", size = 670598, upload-time = "2026-09-09T19:53:12.669Z" },
+    { url = "https://files.pythonhosted.org/packages/c1/f7/32fcd5d01c119a7a370abc8d370b29fb3c24e57e32bf2af7f1c0e3740fad/problog-2.3.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:8d18beae480bce9f54037dfa9cf8c058da874524c118d8ffae96fd210b68e71e", size = 1014711, upload-time = "2026-09-09T19:53:15.102Z" },
+    { url = "https://files.pythonhosted.org/packages/5e/e8/48ece8a267ae6bb2fede56d1fcb140a449f7c99e17e0265c9acd039390e6/problog-2.3.0-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:848e3cff8c9b5b413fc1bd9e5fcd059226ad515dfe197b8b65bd599d8b533fd1", size = 1102916, upload-time = "2026-09-09T19:53:17.779Z" },
+]
+
+[package.optional-dependencies]
+sdd = [
+    { name = "pysdd" },
+]
+
+[[package]]
+name = "pysdd"
+version = "1.0.7"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cython" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/11/f8/e4ca7edceb5d04cf3f60c049696bdd65acafa1335c108f09efbd6f1c3de6/pysdd-1.0.7.tar.gz", hash = "sha256:539483880198215e906466db0393ebddcf348805739ccc254d248f2d1baef76b", size = 135712, upload-time = "2026-11-12T21:24:59.538Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f1/c3/fb147157304466a87e2726b82654cb152d92f43601e965f939659ef3bb29/pysdd-1.0.7-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:2ef1f06799932d140308b4d96b1b7be2451ed0b5244f4f7644795c0018e2d084", size = 432238, upload-time = "2026-11-12T21:23:28.272Z" },
+    { url = "https://files.pythonhosted.org/packages/2d/09/e897f5e9f1229db1ed9f26597ae0e6432d0172d990361ef0b60cccc632c4/pysdd-1.0.7-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:493be8ae2e396c8fc97e65fb98da823f94250b237212479411d4fa2eeceba051", size = 545251, upload-time = "2026-11-12T21:23:31.008Z" },
+    { url = "https://files.pythonhosted.org/packages/06/ee/af4ab7fda2ef070331f69b934d8c4f870e4b174d33a11afad80a895b1f14/pysdd-1.0.7-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:ed6c7102e15efba1da39ee61bf68142a7f9521ceb8dd6dabbea9963a4696e9f1", size = 548572, upload-time = "2026-11-12T21:23:33.625Z" },
+]

@@ -29,6 +29,10 @@ pub struct QueryMetrics {
     pub dollars_gpu: f64,
     pub dollars_tokens: f64,
     pub symbolic_correct: bool,
+    /// Host-observed end-to-end elapsed time for this config's own path, with
+    /// the shared oracle excluded. Runs predating that seam reported the sum of
+    /// their components' durations instead; a results file's `wall_clock_basis`
+    /// says which basis applies, and its absence means the older one.
     pub wall_clock_ms: f64,
     pub tokens_estimated: bool,
 }
@@ -47,6 +51,8 @@ pub struct SeedAggregate {
     pub dollars_gpu: f64,
     pub dollars_tokens: f64,
     pub symbolic_correct_rate: f64,
+    /// Summed `QueryMetrics::wall_clock_ms` over a bucket's queries; see the
+    /// basis note there.
     pub wall_clock_ms: f64,
 }
 
@@ -167,12 +173,22 @@ pub struct BenchResults {
     pub seeds: Vec<u64>,
     pub small_n_watermark: bool,
     pub cold_start_ms: f64,
+    /// How this run timed the wall-clock column. Additive: artifacts written
+    /// before the host-observed seam have no field, and their wall ms is the sum
+    /// of component durations. Rendering stays byte-identical for those files.
+    pub wall_clock_basis: String,
     pub buckets: Vec<BucketResult>,
 }
 
 fn f(value: &Value, key: &str) -> f64 {
     value[key].as_f64().unwrap_or(0.0)
 }
+
+/// How a run written by this harness times its wall-clock column. Recorded in
+/// every new results file so a reader can tell it apart from the older
+/// sum-of-components basis, which left no field at all.
+pub const WALL_CLOCK_BASIS: &str =
+    "host-observed end-to-end elapsed per config, shared oracle evaluation excluded";
 
 /// Render the README benchmark table from a results JSON. Byte-stable for a
 /// given results file so the README is generated, not hand-written.
@@ -206,6 +222,11 @@ pub fn render_table(results: &Value) -> String {
     ));
     if results["small_n_watermark"].as_bool().unwrap_or(false) {
         out.push_str("WATERMARK: small-n run (fewer than 5 seeds); not publishable.\n");
+    }
+    // Disclosed only when the run recorded it, so historic tables render exactly
+    // as before: their basis is the older sum-of-components one.
+    if let Some(basis) = results["wall_clock_basis"].as_str() {
+        out.push_str(&format!("Wall clock basis: {basis}.\n"));
     }
     out.push('\n');
 

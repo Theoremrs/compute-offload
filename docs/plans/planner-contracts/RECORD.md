@@ -131,6 +131,10 @@ Machine-readable local evidence is in [evidence.json](evidence.json). Publicatio
 uses a fast-forward push after checking remote ancestry. Remote CI is recorded
 by the repository's GitHub Actions workflow for the pushed revision.
 
+The ledger check also resolves recorded repository paths, Markdown headings,
+and Rust function or module names. This catches stale references; it does not
+certify that a referenced test ran or that its evidence meets a release gate.
+
 ## Explicit remaining boundaries
 
 No LOTUS/Palimpzest worker, Aries solver migration, live resource admission,

@@ -69,13 +69,29 @@ Kinds:
   horizon, and optional shared resource capacities. For pack use
   {"template":"pack","budget":u64,"items":[{"id":"...","cost":u64,
   "value_scaled":u64,"pinned":bool,"excludes":["..."]}]}.
+- equality_rewrite: simplify x + 0 over pure signed-integer expressions. Use
+  input_key with profile "i64_add_zero_v1", expression ({"integer":"7"} for a
+  decimal literal or {"add":[left,right]} for addition), and max_iterations
+  from 1 to 16. This proposes an equivalent expression; it does not evaluate
+  sums or rewrite query plans.
+- unary_synthesis: synthesize one closed term from a declared finite grammar
+  that equals a reference function at every integer of a closed interval. Use
+  input_key with profile "cvc5_unary_integer_v1", specification
+  {"scale":"<decimal>","offset":"<decimal>"}, canonical decimal string bounds
+  lower and upper with lower <= upper, grammar as a subset of
+  ["input","negate","increment","decrement","zero","one"], an optional
+  search_timeout_ms in 1..=30000, and an optional expected_backend_identity
+  pin. The host attests the cvc5 executable, its deployment digest and the
+  interpretation digest outside the operation; an operation can never name a
+  binary, arguments, or either revision. Without that attestation the receipt
+  status is unavailable, and no model or cached value answers it.
 - graph_page_rank, graph_community, graph_shortest_path: exact graph algorithms.
 - verification_check: verify claims against a graph of facts.
 - code_synthesis_surrogate: reuse of a cached code-synthesis result.
 - code_exec: host-sandboxed code execution.
 - neural_synthesis: work that genuinely needs a language model. Set quality_floor
   to the minimum acceptable quality in [0,1]. Give operations that can batch the
-  same fusion_key.
+  same fusion_key as a proposal; this does not combine model invocations.
 
 Rules:
 - Every operation_id must be unique and non-empty.

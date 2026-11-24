@@ -8,7 +8,14 @@
 //!
 //! Every query is measured once per seed; a published cell is the mean over the
 //! seed list and a footnote carries the standard deviation. Dollars are priced
-//! two ways from `rates.toml` (GPU-second and token lanes). The `curves` command
+//! two ways from `rates.toml` (GPU-second and token lanes). Wall clock is
+//! host-observed end-to-end elapsed time for each config's own path: Config A
+//! times its model call, Config B times its bound plan including the one
+//! synthesis call and the resume follow-through. The independent oracle is
+//! shared reference work, so it is computed before either clock starts and
+//! charges neither config. Runs recorded before this seam timed wall clock as
+//! a sum of component durations; a results file's `wall_clock_basis` says which
+//! applies, and its absence means the older basis. The `curves` command
 //! sweeps bucket 1 over hop depth, node count, and branching, emitting
 //! `out/curves.csv` and one accuracy-vs-depth PNG per (n, b).
 //!
@@ -23,19 +30,23 @@ mod report;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use compute_offload::executors::execute_operations;
-use compute_offload::resumable::{execute_until_synthesis, ExecutionOutcome};
-use compute_offload::{Operation, OperationKind, PlannerConfig};
+use compute_offload::executors::{execute_operations, ExecutionRun};
+use compute_offload::resumable::{
+    execute_until_synthesis, resume_plan, ExecutionOutcome, SynthesisResult,
+};
+use compute_offload::{CostEstimate, Operation, OperationKind, PlannerConfig};
 
 use provider::{
-    dollars, AnthropicProvider, MockProvider, OpenAiProvider, Provider, Rate, RatesTable,
+    dollars, AnthropicProvider, MockProvider, OpenAiProvider, Provider, ProviderResponse, Rate,
+    RatesTable,
 };
 use report::{
     config_stats, render_curve_png, render_table, write_curves_csv, BenchResults, BucketResult,
-    CurveRow, QueryMetrics, SeedAggregate,
+    CurveRow, QueryMetrics, SeedAggregate, WALL_CLOCK_BASIS,
 };
 
 const QUERIES_PER_BUCKET: usize = 20;
@@ -208,11 +219,13 @@ fn bound_synthesis_op(id: &str, producer_id: &str, instruction: &str) -> Operati
     }
 }
 
-fn closure_from_receipts(
-    run: &compute_offload::executors::ExecutionRun,
-) -> BTreeSet<(String, String)> {
+/// The closure one completed run actually derived, read from its own Datalog
+/// receipt. Correctness and CPU coverage are taken from the run the measurement
+/// path finished, never from a second evaluation of the same work.
+fn closure_from_receipts(run: &ExecutionRun) -> BTreeSet<(String, String)> {
     run.receipts
-        .first()
+        .iter()
+        .find(|receipt| receipt.kind == OperationKind::DatalogDerivation)
         .and_then(|r| r.output["closure"].as_array())
         .map(|pairs| {
             pairs
@@ -229,6 +242,99 @@ fn closure_from_receipts(
         .unwrap_or_default()
 }
 
+/// Host-observed elapsed milliseconds for one measurement window.
+fn elapsed_ms(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Fold one provider response into the config's measured model cost. Wall clock
+/// is deliberately absent: it is timed by the caller around the whole config
+/// path rather than accumulated from per-call components.
+fn charge(response: &ProviderResponse, rate: &Rate, into: &mut QueryMetrics) {
+    let d = dollars(rate, response);
+    into.prompt_tokens += response.prompt_tokens;
+    into.completion_tokens += response.completion_tokens;
+    into.cached_prompt_tokens += response.cached_prompt_tokens;
+    into.gpu_seconds += response.gpu_seconds;
+    into.dollars_gpu += d.gpu;
+    into.dollars_tokens += d.tokens;
+    into.tokens_estimated |= response.tokens_estimated;
+}
+
+/// The Config B exact path: plan and run the query's bound operations once, then
+/// answer a synthesis frontier with exactly one provider call and follow through
+/// with `resume_plan`, so the run handed back is the completed one whose
+/// receipts carry the measurement. A plan with no model operation finishes in
+/// the same call and returns no synthesis response.
+fn run_bound_plan(
+    query: &QuerySpec,
+    provider: &dyn Provider,
+    seed: u64,
+) -> (ExecutionRun, Option<ProviderResponse>) {
+    let producer_id = format!("{}-symbolic", query.id);
+    let mut operations = vec![datalog_op(&producer_id, &query.edges)];
+    if !query.synthesis_prompt.is_empty() {
+        operations.push(bound_synthesis_op(
+            &format!("{}-synthesis", query.id),
+            &producer_id,
+            &query.synthesis_prompt,
+        ));
+    }
+    let pending = match execute_until_synthesis(operations, None, PlannerConfig::default()) {
+        ExecutionOutcome::Complete(run) => return (run, None),
+        ExecutionOutcome::PendingSynthesis(pending) => pending,
+        ExecutionOutcome::Failed(failure) => {
+            panic!("bound Config B plan failed: {:?}", failure.error)
+        }
+        ExecutionOutcome::Blocked(failure) => {
+            panic!("bound Config B plan blocked: {:?}", failure.error)
+        }
+    };
+    let [request] = pending.requests.as_slice() else {
+        panic!(
+            "the bound mixed plan has exactly one synthesis request, got {}",
+            pending.requests.len()
+        )
+    };
+    let response = provider.complete(&request.prompt, false, true, "", seed);
+    let reply = SynthesisResult {
+        operation_id: request.operation_id.clone(),
+        // This seam's provider reports usage, not the completion text, and
+        // synthesis output is ungraded by design here, so the reply carries the
+        // measured telemetry of the call the host actually made and claims no
+        // output content or quality score.
+        output: json!({ "captured": "usage_only" }),
+        cost: CostEstimate {
+            prompt_tokens: response.prompt_tokens,
+            completion_tokens: response.completion_tokens,
+            gpu_seconds: response.gpu_seconds,
+            // The model leg is a remote service: it claims no host CPU, and the
+            // exact leg's receipt keeps this run's CPU unobserved.
+            cpu_ms: 0.0,
+            latency_ms: response.wall_clock_ms,
+            quality: 0.0,
+        },
+        raw_confidence: None,
+        observed_success: None,
+        model_id: Some(provider.served_label()),
+    };
+    let run = match resume_plan(&pending.request_state, vec![reply]) {
+        Ok(ExecutionOutcome::Complete(run)) => run,
+        Ok(ExecutionOutcome::PendingSynthesis(further)) => panic!(
+            "one synthesis reply must complete the bound mixed plan, but {} request(s) stayed pending",
+            further.requests.len()
+        ),
+        Ok(ExecutionOutcome::Failed(failure)) => {
+            panic!("resumed Config B plan failed: {:?}", failure.error)
+        }
+        Ok(ExecutionOutcome::Blocked(failure)) => {
+            panic!("resumed Config B plan blocked: {:?}", failure.error)
+        }
+        Err(error) => panic!("resuming the bound Config B plan was refused: {error}"),
+    };
+    (run, Some(response))
+}
+
 fn run_query(
     query: &QuerySpec,
     provider: &dyn Provider,
@@ -236,13 +342,13 @@ fn run_query(
     seed: u64,
 ) -> (QueryMetrics, QueryMetrics) {
     let has_symbolic = !query.edges.is_empty();
-    let known = if has_symbolic {
-        pairs_to_lines(&naive_closure(&query.edges))
-    } else {
-        String::new()
-    };
+    // The oracle is shared reference work for both configs, so it is evaluated
+    // outside both timing windows and excluded from every wall-clock figure.
+    let oracle = has_symbolic.then(|| naive_closure(&query.edges));
+    let known = oracle.as_ref().map_or_else(String::new, pairs_to_lines);
 
     // Configuration A: the model does everything.
+    let started = Instant::now();
     let ra = provider.complete(
         &query.full_prompt,
         has_symbolic,
@@ -250,32 +356,24 @@ fn run_query(
         &known,
         seed,
     );
-    let da = dollars(rate, &ra);
-    let config_a = QueryMetrics {
-        prompt_tokens: ra.prompt_tokens,
-        completion_tokens: ra.completion_tokens,
-        cached_prompt_tokens: ra.cached_prompt_tokens,
-        gpu_seconds: ra.gpu_seconds,
-        cpu_seconds: 0.0,
-        cpu_seconds_observed: false,
-        dollars_gpu: da.gpu,
-        dollars_tokens: da.tokens,
-        symbolic_correct: ra.symbolic_correct,
-        wall_clock_ms: ra.wall_clock_ms,
-        tokens_estimated: ra.tokens_estimated,
-    };
+    // Config A's path is the one model call, so its window closes there.
+    let a_wall_clock_ms = elapsed_ms(started);
+    let mut config_a = QueryMetrics::default();
+    charge(&ra, rate, &mut config_a);
+    config_a.symbolic_correct = ra.symbolic_correct;
+    config_a.wall_clock_ms = a_wall_clock_ms;
 
-    // Configuration B: CPU executors for the symbolic part, model for synthesis.
+    // Configuration B: CPU executors for the symbolic part, model for synthesis,
+    // one bound plan run once and followed through to completion. The window
+    // covers preparation, execution, the synthesis call, the resume, and the
+    // check against the oracle: a faster executor cannot hide cost paid elsewhere.
+    let started = Instant::now();
     let mut config_b = QueryMetrics {
         symbolic_correct: true,
         ..QueryMetrics::default()
     };
     if has_symbolic {
-        let run = execute_operations(
-            vec![datalog_op(&query.id, &query.edges)],
-            None,
-            PlannerConfig::default(),
-        );
+        let (run, synthesis) = run_bound_plan(query, provider, seed);
         config_b.cpu_seconds_observed = !run.receipts.is_empty()
             && run
                 .receipts
@@ -287,47 +385,20 @@ fn run_query(
             .filter(|r| r.cpu_time_observation.is_observed())
             .map(|r| r.cost.cpu_ms / 1000.0)
             .sum();
-        config_b.wall_clock_ms += run.receipts.iter().map(|r| r.cost.latency_ms).sum::<f64>();
-        config_b.symbolic_correct = closure_from_receipts(&run) == naive_closure(&query.edges);
+        config_b.symbolic_correct = closure_from_receipts(&run)
+            == *oracle
+                .as_ref()
+                .expect("a symbolic query carries its oracle");
+        if let Some(response) = synthesis.as_ref() {
+            charge(response, rate, &mut config_b);
+        }
+    } else if !query.synthesis_prompt.is_empty() {
+        // The control bucket has no exact work to bind, so both configs send the
+        // same prompt to the model.
+        let response = provider.complete(&query.synthesis_prompt, false, true, "", seed);
+        charge(&response, rate, &mut config_b);
     }
-    if !query.synthesis_prompt.is_empty() {
-        let prompt = if has_symbolic {
-            let producer_id = format!("{}-symbolic", query.id);
-            let outcome = execute_until_synthesis(
-                vec![
-                    datalog_op(&producer_id, &query.edges),
-                    bound_synthesis_op(
-                        &format!("{}-synthesis", query.id),
-                        &producer_id,
-                        &query.synthesis_prompt,
-                    ),
-                ],
-                None,
-                PlannerConfig::default(),
-            );
-            let ExecutionOutcome::PendingSynthesis(pending) = outcome else {
-                panic!("bucket 3 binding pipeline must stop at synthesis")
-            };
-            pending
-                .requests
-                .first()
-                .expect("one synthesis request")
-                .prompt
-                .clone()
-        } else {
-            query.synthesis_prompt.clone()
-        };
-        let rb = provider.complete(&prompt, false, true, "", seed);
-        let db = dollars(rate, &rb);
-        config_b.prompt_tokens += rb.prompt_tokens;
-        config_b.completion_tokens += rb.completion_tokens;
-        config_b.cached_prompt_tokens += rb.cached_prompt_tokens;
-        config_b.gpu_seconds += rb.gpu_seconds;
-        config_b.dollars_gpu += db.gpu;
-        config_b.dollars_tokens += db.tokens;
-        config_b.wall_clock_ms += rb.wall_clock_ms;
-        config_b.tokens_estimated |= rb.tokens_estimated;
-    }
+    config_b.wall_clock_ms = elapsed_ms(started);
 
     (config_a, config_b)
 }
@@ -388,6 +459,7 @@ fn run_benchmark(
         seeds: seeds.to_vec(),
         small_n_watermark,
         cold_start_ms: provider.cold_start_ms(),
+        wall_clock_basis: WALL_CLOCK_BASIS.to_string(),
         buckets,
     }
 }
@@ -564,7 +636,11 @@ fn build_provider(name: &str) -> Box<dyn Provider> {
                 grader: grade_pairs,
             })
         }
-        _ => Box::new(MockProvider),
+        "mock" => Box::new(MockProvider),
+        _ => {
+            eprintln!("unsupported provider {name:?}; choose mock, runpod, openai, or anthropic");
+            std::process::exit(2);
+        }
     }
 }
 
@@ -612,14 +688,18 @@ fn main() {
             .unwrap_or_else(|| default.to_string())
     };
     let has = |name: &str| -> bool { args.iter().any(|a| a == name) };
+    let provider_name = || match args.iter().position(|arg| arg == "--provider") {
+        Some(index) => args.get(index + 1).map_or("", String::as_str),
+        None => "mock",
+    };
 
     match command {
         "run" => {
-            let provider_name = flag("--provider", "mock");
+            let provider_name = provider_name();
+            let provider = build_provider(provider_name);
             let date = flag("--date", "mock");
             let seeds = parse_u64_list(&flag("--seeds", ""), &DEFAULT_SEEDS);
-            let watermark = small_n_gate(&provider_name, &seeds, has("--allow-small-n"));
-            let provider = build_provider(&provider_name);
+            let watermark = small_n_gate(provider_name, &seeds, has("--allow-small-n"));
             let results = run_benchmark(
                 provider.as_ref(),
                 &seeds,
@@ -636,13 +716,13 @@ fn main() {
             println!("\n{}", render_table(&value));
         }
         "curves" => {
-            let provider_name = flag("--provider", "mock");
+            let provider_name = provider_name();
+            let provider = build_provider(provider_name);
             let seeds = parse_u64_list(&flag("--seeds", ""), &DEFAULT_SEEDS);
             let ks = parse_usize_list(&flag("--ks", ""), &[2, 3, 4, 6, 8]);
             let ns = parse_usize_list(&flag("--ns", ""), &[50, 200, 1000]);
             let bs = parse_usize_list(&flag("--bs", ""), &[2, 4]);
-            let _ = small_n_gate(&provider_name, &seeds, has("--allow-small-n"));
-            let provider = build_provider(&provider_name);
+            let _ = small_n_gate(provider_name, &seeds, has("--allow-small-n"));
             let out_dir = manifest_dir().join("out");
             let rows = run_curves(provider.as_ref(), &ks, &ns, &bs, &seeds, &out_dir);
             let csv = out_dir.join("curves.csv");
@@ -707,7 +787,167 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
+    use compute_offload::ExecutorKind;
+
     use super::*;
+
+    /// A provider that records the prompts it is handed and delegates every cost
+    /// figure to the deterministic mock. Call counts and input paths are exact
+    /// facts a test can pin; timing is not, so nothing here compares durations.
+    #[derive(Default)]
+    struct RecordingProvider {
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl RecordingProvider {
+        fn prompts(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl Provider for RecordingProvider {
+        fn name(&self) -> &str {
+            "recording"
+        }
+        fn served_label(&self) -> String {
+            MockProvider.served_label()
+        }
+        fn pricing_model(&self) -> String {
+            MockProvider.pricing_model()
+        }
+        fn cold_start_ms(&self) -> f64 {
+            MockProvider.cold_start_ms()
+        }
+        fn complete(
+            &self,
+            prompt: &str,
+            symbolic: bool,
+            symbolic_truth: bool,
+            known: &str,
+            seed: u64,
+        ) -> ProviderResponse {
+            self.calls.borrow_mut().push(prompt.to_string());
+            MockProvider.complete(prompt, symbolic, symbolic_truth, known, seed)
+        }
+    }
+
+    fn mixed_query() -> QuerySpec {
+        generate_queries()
+            .into_iter()
+            .find(|query| query.bucket == 3)
+            .expect("the grid includes mixed queries")
+    }
+
+    #[test]
+    fn the_mixed_bound_plan_evaluates_once_and_calls_the_provider_once() {
+        let query = mixed_query();
+        let provider = RecordingProvider::default();
+        let (run, synthesis) = run_bound_plan(&query, &provider, 0);
+
+        // One model call answers the frontier; there is no second call.
+        let prompts = provider.prompts();
+        assert_eq!(prompts.len(), 1, "mixed path made calls: {prompts:?}");
+        assert!(synthesis.is_some(), "a mixed query needs the model leg");
+
+        // The bound plan ran once and followed through: one exact receipt plus
+        // the synthesis receipt the resume recorded, all sealed.
+        let arms: Vec<(&str, &OperationKind)> = run
+            .receipts
+            .iter()
+            .map(|receipt| (receipt.operation_id.as_str(), &receipt.kind))
+            .collect();
+        assert_eq!(run.receipts.len(), 2, "completed run arms: {arms:?}");
+        assert_eq!(
+            run.receipts
+                .iter()
+                .filter(|receipt| receipt.kind == OperationKind::DatalogDerivation)
+                .count(),
+            1,
+            "the Datalog leg must not be evaluated twice"
+        );
+        assert!(run.receipts.iter().any(|receipt| matches!(
+            receipt.executor,
+            ExecutorKind::CheapModel | ExecutorKind::ExpensiveModel
+        )));
+        assert!(run.receipts.iter().all(|receipt| receipt.verify_hash()));
+
+        // The exact leg still received the query's own edge list.
+        let expected_input = json!({
+            "edges": query.edges.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>()
+        });
+        assert_eq!(
+            run.resolved_inputs[&format!("{}-symbolic", query.id)],
+            expected_input
+        );
+
+        // Correctness is read from the completed run's receipts.
+        assert_eq!(
+            closure_from_receipts(&run),
+            naive_closure(&query.edges),
+            "the completed run's own receipt must hold the exact closure"
+        );
+
+        // The model saw the plan's bound prompt: the instruction pushed down
+        // with the derived exact facts, never the raw edge list Config A sends.
+        let prompt = &prompts[0];
+        assert_ne!(
+            prompt, &query.synthesis_prompt,
+            "the frontier prompt is bound"
+        );
+        assert!(
+            prompt.contains(&query.synthesis_prompt),
+            "the instruction survives binding: {prompt}"
+        );
+        assert!(
+            !prompt.contains(&format!("{:?}", query.edges)),
+            "the raw edge list must not be resent to the model: {prompt}"
+        );
+    }
+
+    #[test]
+    fn a_mixed_query_costs_one_provider_call_per_config() {
+        let query = mixed_query();
+        let provider = RecordingProvider::default();
+        let rate = RatesTable::load().rate(&provider.pricing_model()).clone();
+
+        let (config_a, config_b) = run_query(&query, &provider, &rate, 0);
+
+        let prompts = provider.prompts();
+        assert_eq!(prompts.len(), 2, "both configs together: {prompts:?}");
+        assert_eq!(prompts[0], query.full_prompt, "A keeps the whole query");
+        assert_ne!(prompts[1], query.full_prompt, "B sends the bound plan");
+
+        // The mixed run's quality and CPU claims come from the completed run, so
+        // an unobserved exact leg stays unobserved rather than reporting zero.
+        assert!(config_b.symbolic_correct);
+        assert!(!config_b.cpu_seconds_observed);
+        assert_eq!(config_b.cpu_seconds, 0.0);
+        // One call per config: each holds exactly one leg's worth of mock
+        // completion, so neither config ran the model twice.
+        assert_eq!(config_a.completion_tokens, 80.0);
+        assert_eq!(config_b.completion_tokens, 80.0);
+    }
+
+    #[test]
+    fn wall_clock_basis_is_disclosed_additively_and_legacy_files_render_unchanged() {
+        let results = run_benchmark(&MockProvider, &[0], "test", "inv", "sha", false);
+        assert_eq!(results.wall_clock_basis, WALL_CLOCK_BASIS);
+        let rendered = render_table(&serde_json::to_value(&results).unwrap());
+        assert!(
+            rendered.contains("Wall clock basis: host-observed"),
+            "{rendered}"
+        );
+
+        // A run recorded before the seam carries no field and no note, so its
+        // published table still renders byte-for-byte as it did.
+        let legacy = render_table(&json!({
+            "served_model": "qwen2.5:0.5b",
+            "buckets": [{"bucket": 1, "config_a": {"mean": {}}, "config_b": {"mean": {}}}]
+        }));
+        assert!(!legacy.contains("Wall clock basis"), "{legacy}");
+    }
 
     #[test]
     fn mock_run_flips_bucket3_and_keeps_bucket2_control_flat() {
@@ -745,6 +985,14 @@ mod tests {
         );
         assert_eq!(results.buckets[2].config_b.mean.symbolic_correct_rate, 1.0);
         assert!(results.buckets[2].total_dollars_saved > 0.0);
+        // The exact leg ships without CPU-time observation, so the run must not
+        // claim a CPU total for the mixed path either.
+        assert!(!results.buckets[2].config_b.mean.cpu_seconds_observed);
+        assert_eq!(results.buckets[2].config_b.mean.cpu_seconds, 0.0);
+        // Both configs' wall ms is host-observed elapsed for the config's own
+        // path, so the mixed run no longer sums the mock's programmed per-call
+        // latency into it.
+        assert!(results.buckets[2].config_b.mean.wall_clock_ms > 0.0);
         // Deterministic mock over 5 seeds: zero variance.
         assert_eq!(results.buckets[0].config_a.sd.gpu_seconds, 0.0);
     }

@@ -1,5 +1,19 @@
 {
   "architecture_version": "2.1",
+  "evidence_classes": {
+    "source_inspection": "static",
+    "static_inspection": "static",
+    "static_ledger_audit": "static",
+    "static_and_fixture_contract": "fixture",
+    "fixture_contract": "fixture",
+    "integration_test": "fixture",
+    "local_runtime_tests": "fixture",
+    "filesystem_integration": "filesystem_restart",
+    "filesystem_restart_integration": "filesystem_restart",
+    "real_native_backend_integration": "installed_backend",
+    "local_real_backend_with_controlled_inference": "installed_backend",
+    "installed_workers_controlled_inference": "installed_backend"
+  },
   "requirements": {
     "CO-OWN-01": {
       "title": "Standalone ownership",
@@ -8,11 +22,17 @@
       "owner": "core maintainer",
       "work_package": "W1",
       "dependencies": [],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "an independent host executes a representative mixed workload using the same public package and protocol that Theorem consumes, with no imports from Theorem application internals.",
+      "status": "partial",
+      "implementation": ["src/lib.rs", "bins/offload-mcp.rs"],
+      "acceptance_tests": [
+        "examples/mixed_workload.rs",
+        "examples/domain_packs/run_domain_packs.py"
+      ],
+      "evidence": [
+        {"class": "fixture_contract", "path": "examples/domain_packs/NOTES.md"},
+        {"class": "local_runtime_tests", "path": "docs/plans/w1-execution/RECORD.md"}
+      ],
+      "remaining": "A standalone Rust mixed-workload example and an independent stdio fixture host exercise the public package and protocol without Theorem imports. Actual consumption of the same pinned package and protocol by Theorem is still open.",
       "next_gate": "W1 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T01",
@@ -142,6 +162,8 @@
       "acceptance_tests": [
         "tests/durable_runtime.rs::durable_runtime_reopens_real_corpus_and_preserves_progress_when_a_process_dies",
         "tests/file_corpus.rs::filtered_metadata_and_chunked_reads_preserve_exact_revisions",
+        "tests/file_corpus.rs::literal_search_returns_revision_bound_matches_with_only_range_coverage",
+        "tests/co_context.rs::a_source_fact_is_omitted_with_its_citation_and_reopens_the_same_bytes",
         "tests/relational_corpus.rs"
       ],
       "evidence": [
@@ -154,7 +176,7 @@
           "path": "docs/plans/relational-corpus/RECORD.md"
         }
       ],
-      "remaining": "The relational profile queries a bounded single-file Arrow materialization. Lazy table scans, application corpus integration, and workload-scale qualification remain open.",
+      "remaining": "The filesystem adapter supports paginated metadata, bounded range and batch reads, grant-scoped citation reopening, exact literal search across selected ranges, and explicit whole-source materialization. The optional relational profile queries one bounded Arrow file. Indexed or ranked retrieval, lazy table scans, application corpus integration and workload-scale qualification remain open.",
       "next_gate": "W2 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T06"
@@ -217,7 +239,8 @@
         "src/corpus/files.rs"
       ],
       "acceptance_tests": [
-        "tests/file_corpus.rs::filtered_metadata_and_chunked_reads_preserve_exact_revisions"
+        "tests/file_corpus.rs::filtered_metadata_and_chunked_reads_preserve_exact_revisions",
+        "tests/file_corpus.rs::literal_search_returns_revision_bound_matches_with_only_range_coverage"
       ],
       "evidence": [
         {
@@ -225,7 +248,7 @@
           "path": "docs/plans/offload-v2-runtime/RECORD.md"
         }
       ],
-      "remaining": "The filesystem adapter stores raw, text, table and graph-projection representations together and resolves graph provenance in the snapshot. The relational profile queries one bounded Arrow source. Workload-scale table and graph integration and end-to-end corpus coverage remain open.",
+      "remaining": "The filesystem adapter stores raw, text, table and graph-projection representations together, checks graph lineage, and finds original text absent from the projection without claiming coverage beyond the selected ranges. The relational profile queries one bounded Arrow source. Workload-scale table and graph integration and end-to-end corpus coverage remain open.",
       "next_gate": "W2 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T06"
@@ -552,12 +575,19 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a discovered contradiction can trigger a new source query without rebuilding completed work; stale plan revisions cannot overwrite newer decisions.",
-      "next_gate": "W2 acceptance in docs/architecture.md",
+      "status": "partial",
+      "implementation": ["src/resumable/adaptive.rs", "src/resumable/checkpoint.rs"],
+      "acceptance_tests": [
+        "tests/adaptive_fragments.rs::an_append_dispatches_nothing_and_replays_no_finished_effect",
+        "tests/adaptive_fragments.rs::a_stale_or_duplicate_revision_handle_cannot_append_or_dispatch",
+        "tests/adaptive_fragments.rs::an_append_cannot_reroute_the_pending_request_with_a_changed_cache"
+      ],
+      "evidence": [{
+        "class": "filesystem_restart_integration",
+        "path": "docs/plans/offload-v2-runtime/RECORD.md#host-authorized-append"
+      }],
+      "remaining": "The host may append bounded admitted operations to a current durable synthesis frontier without replaying existing effects. Superseding unstarted work, new worker/source grants, and downstream case qualification remain open.",
+      "next_gate": "Qualify grant-aware supersession and contradiction-driven source queries without repeating external actions.",
       "acceptance_cases": [
         "T12",
         "T15"
@@ -573,11 +603,14 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "recursion depth, call count, output size, wall time and concurrent work are bounded across the entire tree; spawning children cannot reset limits.",
+      "status": "partial",
+      "implementation": ["src/budget_tree.rs", "src/budget.rs"],
+      "acceptance_tests": ["tests/delegated_budget.rs"],
+      "evidence": [{
+        "class": "local_runtime_tests",
+        "path": "docs/plans/offload-v2-runtime/RECORD.md#in-process-delegated-budget"
+      }],
+      "remaining": "A single Rust delegation tree narrows declared capabilities and admission bounds over shared spend. Executing and restoring child inquiries through the public runtime, host authorization, and backend cancellation or hard wall-time limits remain open.",
       "next_gate": "W2 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T10",
@@ -594,11 +627,19 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "it can run independent preprocessing while waiting for inference, without claiming that every CPU task must precede every model call or delaying a critical model request behind irrelevant work.",
+      "status": "partial",
+      "implementation": ["src/resumable/checkpoint.rs", "src/resumable/overlap.rs"],
+      "acceptance_tests": [
+        "tests/co_run_overlap.rs::an_overlap_leaves_the_issued_pending_request_set_untouched",
+        "tests/co_run_overlap.rs::an_overlap_dispatches_only_ready_pure_built_in_work",
+        "tests/co_run_overlap.rs::an_overlap_accounts_against_the_run_budget",
+        "tests/co_run_overlap.rs::a_restarted_process_overlaps_nothing_it_already_committed"
+      ],
+      "evidence": [{
+        "class": "filesystem_restart_integration",
+        "path": "docs/plans/offload-v2-runtime/RECORD.md#overlap-at-a-durable-synthesis-frontier"
+      }],
+      "remaining": "Rust hosts can explicitly advance a bounded initially ready subset of shipped pure CPU operations while a durable synthesis batch is outstanding. Automatic scheduling, priorities, live resource deadlines and MCP admission remain open.",
       "next_gate": "W2 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T15"
@@ -619,12 +660,15 @@
         "src/workers/attempt.rs",
         "src/resumable/checkpoint.rs",
         "src/resumable.rs",
-        "bins/offload-mcp.rs"
+        "bins/offload-mcp.rs",
+        "src/recovery.rs",
+        "src/budget.rs"
       ],
       "acceptance_tests": [
         "tests/semantic_workers.rs::durable_attempts::recovers_completed_and_uncertain_calls_after_coordinator_exit",
         "tests/durable_runtime.rs::durable_runtime_reopens_real_corpus_and_preserves_progress_when_a_process_dies",
-        "tests/mcp_stdio.rs::durable_mcp_frontier_reopens_and_rejects_wrong_scope_invalid_replies_and_replays"
+        "tests/mcp_stdio.rs::durable_mcp_frontier_reopens_and_rejects_wrong_scope_invalid_replies_and_replays",
+        "tests/accounting_recovery.rs"
       ],
       "evidence": [
         {
@@ -634,9 +678,13 @@
         {
           "class": "filesystem_restart_integration",
           "path": "docs/plans/offload-v2-runtime/RECORD.md"
+        },
+        {
+          "class": "filesystem_restart_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#recovering-the-enclosing-budget"
         }
       ],
-      "remaining": "Synthesis progress and semantic filter reservations survive coordinator loss without automatic redispatch. External cancellation and late provider settlement remain open.",
+      "remaining": "Synthesis progress and semantic attempt reservations survive coordinator loss without automatic redispatch. Hosts can reconstruct recorded spend and uncertainty. Runtime-wide cancellation and provider settlements not recorded in the attempt journal remain open.",
       "next_gate": "W2 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T05",
@@ -655,11 +703,21 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "code cannot escape its source, network, tool or resource scope; a missing CodeExec executor is reported explicitly. The current standalone core does not ship a general CodeExec engine. [S01]",
+      "status": "partial",
+      "implementation": [
+        "src/executors/mod.rs"
+      ],
+      "acceptance_tests": [
+        "src/executors/mod.rs::code_exec_without_a_host_executor_returns_typed_unavailable",
+        "tests/durable_runtime.rs"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#missing-code-executor"
+        }
+      ],
+      "remaining": "Missing host code execution is reported explicitly through both runtime paths. A qualified generic execution profile and end-to-end capability/resource enforcement remain open.",
       "next_gate": "W2 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T15",
@@ -682,7 +740,8 @@
         "workers/lotus/worker.py"
       ],
       "acceptance_tests": [
-        "tests/semantic_workers.rs::pinned_lotus_executes_through_the_rust_front_door"
+        "tests/semantic_workers.rs::pinned_lotus_executes_through_the_rust_front_door",
+        "tests/semantic_workers.rs::pinned_lotus_maps_one_to_one_through_the_rust_front_door"
       ],
       "evidence": [
         {
@@ -690,7 +749,7 @@
           "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
         }
       ],
-      "remaining": "The pinned LazyFrame executes the bounded text filter through Rust and retains row lineage and broker receipts. Cascade calibration, additional operators and live-provider workloads remain open.",
+      "remaining": "The pinned LazyFrame executes bounded text filtering and one-to-one text mapping through Rust with row lineage and broker receipts. Cascade calibration, additional operators and live-provider workloads remain open.",
       "next_gate": "W4 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T07"
@@ -887,6 +946,8 @@
       ],
       "acceptance_tests": [
         "tests/semantic_workers.rs::pinned_lotus_executes_through_the_rust_front_door",
+        "tests/semantic_workers.rs::pinned_lotus_maps_one_to_one_through_the_rust_front_door",
+        "tests/semantic_workers.rs::rejects_a_map_that_drops_reorders_or_blanks_a_row",
         "tests/semantic_workers.rs::pinned_abacus_samples_competing_implementations_through_the_rust_front_door",
         "tests/semantic_workers.rs::commits_canonical_rows_in_input_order_and_charges_only_brokered_calls"
       ],
@@ -896,7 +957,7 @@
           "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
         }
       ],
-      "remaining": "The text filter preserves the order and source lineage of admitted input rows and rejects duplicate or fabricated IDs. Joins, aggregates, rank and one-to-many operator conformance remain open.",
+      "remaining": "Filtering and bounded LOTUS text mapping preserve input order and source lineage and reject mismatched row IDs. Joins, aggregates, rank and one-to-many operator conformance remain open.",
       "next_gate": "W4 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T07",
@@ -1173,15 +1234,20 @@
       ],
       "acceptance_tests": [
         "tests/w1_execution.rs::t10_budget_reserves_before_dispatch_and_reconciles_once",
-        "tests/w1_execution.rs::t10_run_with_budget_refuses_before_dispatch_and_records_reconciled_spend"
+        "tests/w1_execution.rs::t10_run_with_budget_refuses_before_dispatch_and_records_reconciled_spend",
+        "tests/w1_execution.rs::t10_pending_synthesis_budget_refusal_cancels_sibling_reservations"
       ],
       "evidence": [
         {
           "class": "local_runtime_tests",
           "path": "docs/plans/w1-execution/RECORD.md"
+        },
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w5-measured-planning/RECORD.md#undispatched-holds"
         }
       ],
-      "remaining": "Reservations precede dispatch and enforce concurrency; cancellation exposes unresolved exposure. Live provider leases and optimizer-call accounting remain host/W2 work.",
+      "remaining": "Reservations precede dispatch and enforce concurrency. A refused synthesis frontier releases holds that never left the coordinator; cancellation of possibly dispatched work preserves unresolved exposure. Live provider leases and full optimizer-call accounting remain host/W2 work.",
       "next_gate": "W1 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T10"
@@ -1197,11 +1263,24 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "an unrelated branch cannot supply another operator's row estimate; a new plan revision explains its changed choices and preserves completed work.",
+      "status": "partial",
+      "implementation": [
+        "src/lib.rs",
+        "src/replan.rs",
+        "src/resumable.rs"
+      ],
+      "acceptance_tests": [
+        "src/lib.rs::unrelated_filter_never_reduces_model_admission_cost",
+        "src/replan.rs::an_unrelated_observation_cannot_change_a_model_route",
+        "tests/measured_planning.rs::replan_uses_measured_bound_rows_without_replaying_the_filter"
+      ],
+      "evidence": [
+        {
+          "class": "integration_test",
+          "path": "docs/plans/w5-measured-planning/RECORD.md"
+        }
+      ],
+      "remaining": "A bound filter's observed kept-row count revises ready synthesis before budget reservation and preserves finished receipts. Other operator observations, authorization of active-plan revisions and live scheduler leases remain open.",
       "next_gate": "W5 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T12"
@@ -1217,11 +1296,22 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "receipts show which logical operations shared an invocation and how usage was attributed; an estimated discount is labeled as a proposal until executed.",
+      "status": "partial",
+      "implementation": [
+        "src/lib.rs",
+        "src/decompose.rs"
+      ],
+      "acceptance_tests": [
+        "src/lib.rs::a_fusion_proposal_does_not_discount_independent_invocations",
+        "tests/measured_planning.rs::a_fusion_hint_cannot_reserve_two_calls_at_a_discount"
+      ],
+      "evidence": [
+        {
+          "class": "integration_test",
+          "path": "docs/plans/w5-measured-planning/RECORD.md"
+        }
+      ],
+      "remaining": "Planner fusion is a proposal only; separate calls are reserved at full planned cost. Live combined invocations, output correlation and usage attribution remain open.",
       "next_gate": "W5 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T13"
@@ -1237,11 +1327,21 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "changed prompts, models or domains invalidate or flag calibration; held-out pipeline evaluation detects errors that independent per-operator scores miss.",
+      "status": "partial",
+      "implementation": ["src/feedback.rs", "src/lib.rs", "bench/offline/score.py"],
+      "acceptance_tests": [
+        "src/feedback.rs::isotonic_refit_pools_tied_scores_before_enforcing_monotonicity",
+        "src/feedback.rs::calibration_ignores_nonfinite_samples_and_never_promotes_nonfinite_scores",
+        "bench/offline/test_score.py"
+      ],
+      "evidence": [{
+        "class": "fixture_contract",
+        "path": "docs/plans/w6-workload-evaluation/RECORD.md"
+      }, {
+        "class": "local_runtime_tests",
+        "path": "docs/plans/w7-episodes/RECORD.md"
+      }],
+      "remaining": "Advisory calibration math and offline scoring have fixture evidence. Runtime calibration keyed to prompt, model and domain, paid calibration, and the independently labelled live pipeline comparison remain open.",
       "next_gate": "W4 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T07",
@@ -1268,7 +1368,9 @@
         "tests/planner_contracts.rs",
         "tests/w1_execution.rs::t02_resolved_context_keeps_semantic_values_and_typed_omission_handles",
         "tests/mcp_stdio.rs::real_binary_mixed_parents_quality_block_and_evidence_labels_match_library",
-        "tests/schema_conformance.rs::w1_additive_receipt_and_operation_fields_conform_and_legacy_stays_valid"
+        "tests/schema_conformance.rs::w1_additive_receipt_and_operation_fields_conform_and_legacy_stays_valid",
+        "src/executors/mod.rs::verification_never_passes_without_an_admitted_obligation",
+        "src/lib.rs::verification_binds_the_declared_obligation_and_live_edge"
       ],
       "evidence": [
         {
@@ -1442,7 +1544,7 @@
           "path": "docs/plans/w1-execution/RECORD.md"
         }
       ],
-      "remaining": "Actual tokenizer counting (CTX-02) and bundle constraints (CTX-03) remain W5; the packet uses the documented chars/4 estimate.",
+      "remaining": "Legacy packing still estimates raw lines at chars/4. W5 tracks the opt-in strict counting and evidence-bundle boundaries under CO-CTX-02 and CO-CTX-03.",
       "next_gate": "W1 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T02"
@@ -1458,11 +1560,23 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "exact target-tokenizer counting or a documented conservative bound verifies the limit before dispatch. If neither is available, fit remains unverified and cannot satisfy a strict limit; mandatory material that cannot fit yields an explicit unmet constraint.",
+      "status": "partial",
+      "implementation": ["src/context.rs", "src/executors/mod.rs", "src/resumable.rs", "bins/offload-mcp.rs"],
+      "acceptance_tests": [
+        "tests/co_context.rs::strict_pack_measures_the_full_rendered_request_with_the_host_tokenizer",
+        "tests/co_context.rs::mandatory_material_that_cannot_fit_yields_needs_more_budget",
+        "tests/co_context.rs::an_unattested_bound_counts_but_never_verifies",
+        "tests/co_context.rs::an_unrepresentable_total_never_reads_as_fitting",
+        "tests/co_context.rs::strict_refusal_stops_before_the_host_call_and_the_budget_hold",
+        "tests/co_context.rs::a_restart_reinjects_the_counter_and_admits_the_same_bytes",
+        "tests/mcp_stdio.rs::prompt_admission::native_sampling_sends_exactly_the_admitted_message",
+        "tests/mcp_stdio.rs::prompt_admission::a_pre_mrtr_reply_is_admitted_on_the_projection_but_sent_the_v0_string"
+      ],
+      "evidence": [{
+        "class": "local_runtime_tests",
+        "path": "docs/plans/w5-measured-planning/RECORD.md#strict-context-fit"
+      }],
+      "remaining": "Opt-in strict synthesis admission covers Rust and MCP, including the native schema instruction and output allowance. The provider must honor the requested output maximum and the host must attest provider-specific framing. Other inference families and live-provider qualification remain open.",
       "next_gate": "W5 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T14"
@@ -1478,11 +1592,18 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "budget pressure cannot leave an unsupported selected claim or silently discard its disconfirming evidence.",
+      "status": "partial",
+      "implementation": ["src/context.rs"],
+      "acceptance_tests": [
+        "tests/co_context.rs::an_atomic_bundle_never_strands_a_claim_of_its_qualification",
+        "tests/co_context.rs::declared_evidence_forms_one_transitive_atomic_group",
+        "tests/co_context.rs::declared_disconfirmation_stays_with_the_claim"
+      ],
+      "evidence": [{
+        "class": "local_runtime_tests",
+        "path": "docs/plans/w5-measured-planning/RECORD.md#strict-context-fit"
+      }],
+      "remaining": "The packer resolves explicit support, qualification and disconfirmation links to atomic transitive groups, including mandatory claims. Inferring relations from operation or source evidence and using them in synthesis dispatch remain open.",
       "next_gate": "W5 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T14"
@@ -1498,11 +1619,15 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "scores and constraints are inspectable, and comparisons against simple retrieval and truncation show where the richer policy helps or hurts.",
+      "status": "partial",
+      "implementation": ["src/context.rs", "src/context/ranking.rs"],
+      "acceptance_tests": [
+        "tests/context_ranking.rs::the_comparison_shows_where_the_policy_helps_and_where_it_costs",
+        "tests/context_ranking.rs::a_score_never_separates_a_claim_from_its_declared_evidence",
+        "tests/context_ranking.rs::mandatory_material_outranks_every_score_and_still_decides_its_own_outcome"
+      ],
+      "evidence": [{"class": "fixture_contract", "path": "docs/plans/w5-measured-planning/RECORD.md#declared-context-ranking"}],
+      "remaining": "Rust hosts can inspect and rank optional evidence groups by declared preferences, with a bounded comparison against order-only truncation. Recency, diversity, retrieval comparisons, and workload quality remain open.",
       "next_gate": "W5 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T14"
@@ -1518,11 +1643,18 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "the agent can reopen excluded evidence; a compact summary is never the only durable copy of its supporting sources.",
+      "status": "partial",
+      "implementation": ["src/context.rs", "src/corpus.rs"],
+      "acceptance_tests": [
+        "tests/co_context.rs::a_source_fact_is_omitted_with_its_citation_and_reopens_the_same_bytes",
+        "tests/co_context.rs::a_forged_citation_cannot_put_unauthorized_text_in_the_context",
+        "tests/co_context.rs::the_omission_notice_claims_a_handle_only_where_one_exists"
+      ],
+      "evidence": [{
+        "class": "filesystem_integration",
+        "path": "docs/plans/w5-measured-planning/RECORD.md#recoverable-source-omissions"
+      }],
+      "remaining": "Rust packets preserve scoped source citations and producer pointers, with persisted corpus reopening tested. Exposing recovery in host and MCP workflows remains open.",
       "next_gate": "W5 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T14"
@@ -1559,12 +1691,25 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "changes to a model, prompt, schema, extraction, source or scope cannot silently reuse an incompatible result; identity is not limited to operation kind and raw input key.",
-      "next_gate": "W2 acceptance in docs/architecture.md",
+      "status": "partial",
+      "implementation": [
+        "src/lib.rs",
+        "src/executors/mod.rs",
+        "src/resumable.rs"
+      ],
+      "acceptance_tests": [
+        "tests/w1_execution.rs::t04_cache_hit_keeps_uncertainty_and_key_covers_interpretation_dependencies",
+        "tests/w1_execution.rs::t04_a_binding_template_is_not_a_materialized_cache_identity",
+        "tests/w1_execution.rs::t04_continuation_rechecks_selected_cache_evidence_without_dispatch"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w1-execution/RECORD.md"
+        }
+      ],
+      "remaining": "In-memory runtime replay checks declared interpretation and a fresh root input. Dependent operations are not replayed by template; their resolved inputs and producing evidence are not yet a runtime replay key.",
+      "next_gate": "Bind materialized inputs and producing evidence in reusable artifacts for dependent operations.",
       "acceptance_cases": [
         "T04"
       ]
@@ -1611,11 +1756,17 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "an updated document or corrected entity link invalidates affected artifacts while preserving unrelated reusable work and historical run references.",
+      "status": "partial",
+      "implementation": ["src/cache/dependency.rs", "src/cache/store.rs"],
+      "acceptance_tests": [
+        "tests/w2_dependency_cache.rs::retracting_a_source_invalidates_only_the_artifacts_that_recorded_it",
+        "tests/w2_dependency_cache.rs::immutable_metadata_survives_settlement_and_refuses_copied_or_edited_records"
+      ],
+      "evidence": [{
+        "class": "filesystem_restart_integration",
+        "path": "docs/plans/w2-dependency-cache/RECORD.md"
+      }],
+      "remaining": "Exact-version scoped retractions persist across restart, contention and late publication while retaining history. Corpus-driven selection, cross-scope maintenance and atomic multi-run updates are still open.",
       "next_gate": "W2 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T04",
@@ -1632,11 +1783,17 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "replay returns recorded outputs; a fresh stochastic inference is recorded as a new execution. An update rule is used only where its semantics are defined and validated.",
+      "status": "partial",
+      "implementation": ["src/cache/store.rs"],
+      "acceptance_tests": [
+        "tests/w2_dependency_cache.rs::replay_recording_and_settlement_remain_distinct_operations",
+        "tests/w2_dependency_cache.rs::distinct_invocations_keep_repeated_work_distinct_and_retries_converge"
+      ],
+      "evidence": [{
+        "class": "filesystem_restart_integration",
+        "path": "docs/plans/w2-dependency-cache/RECORD.md"
+      }],
+      "remaining": "Durable replay and recording fresh execution are separate. The artifact API does not claim an incremental update rule; qualified derived-view maintenance remains a separate path.",
       "next_gate": "W2 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T04",
@@ -1653,12 +1810,24 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "training or evaluation data retains model/backend versions, source scope, observed outcomes and whether actions came from a prior or learned policy.",
-      "next_gate": "W7 acceptance in docs/architecture.md",
+      "status": "partial",
+      "implementation": [
+        "src/episodes.rs"
+      ],
+      "acceptance_tests": [
+        "tests/w7_learning_episodes.rs::an_observation_binds_to_one_exact_receipt_and_a_mis_keyed_one_is_refused",
+        "tests/w7_learning_episodes.rs::attempt_ordinals_survive_a_refused_record_and_do_not_splice_a_predecessor",
+        "tests/w7_learning_episodes.rs::a_refused_record_sharing_an_accepted_digest_is_ambiguous_too",
+        "tests/w7_learning_episodes.rs::observed_success_never_promotes_the_learned_route"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w7-episodes/RECORD.md"
+        }
+      ],
+      "remaining": "The Rust exporter reports prior or learned route, supplied outcomes, and scoped runtime records. Host-authenticated lineage, calibrator identity and durable external evaluation/promotion workflows are still open.",
+      "next_gate": "Qualify durable records and downstream consumers with authentic external outcomes.",
       "acceptance_cases": [
         "T19"
       ]
@@ -1673,11 +1842,16 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a score cannot authorize a new tool, increase a budget, override a required quality gate or promote durable capability by itself.",
+      "status": "partial",
+      "implementation": ["src/lib.rs", "src/executors/mod.rs", "src/executors/learned.rs"],
+      "acceptance_tests": [
+        "tests/learned_executor.rs::learned_routes_hold_the_host_budget_before_the_function_runs",
+        "tests/learned_executor.rs::a_learned_handoff_cannot_reach_the_live_head_beyond_the_host_allowance",
+        "tests/learned_executor.rs::required_quality_policy_is_not_satisfiable_by_learned_confidence",
+        "tests/learned_executor.rs::learned_registration_cannot_route_to_a_head_the_host_did_not_register"
+      ],
+      "evidence": [{"class": "fixture_contract", "path": "docs/plans/w7-episodes/RECORD.md#learned-routing-admission"}],
+      "remaining": "The in-process learned route and its handoff remain subject to host registration, budget holds and required quality policy. Promotion and cross-process learned heads still need qualified host admission.",
       "next_gate": "W7 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T19"
@@ -1713,11 +1887,14 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "two hosts can submit the same typed problem without embedding a backend SDK object; library-specific code remains behind the adapter.",
+      "status": "partial",
+      "implementation": ["src/contracts/model.rs", "src/executors/sygus.rs", "bins/offload-mcp.rs"],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs::independent_host_registers_an_operator_and_reopens_a_neutral_plan",
+        "tests/w9_unary_synthesis.rs::mcp_execute_plan_runs_the_same_profiles_as_the_library_route"
+      ],
+      "evidence": [{"class": "real_native_backend_integration", "path": "docs/plans/w9-synthesis/RECORD.md"}],
+      "remaining": "A registered standalone host can reopen a neutral plan and the unary cvc5 problem runs through both Rust and MCP without a backend SDK object in the request. Independent deployment and wider problem/profile parity remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T21",
@@ -1734,11 +1911,17 @@
         "CO-CAP-01",
         "CO-DATA-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "the model can inspect how a source statement became a constraint; revising that mapping creates a new problem revision rather than silently changing a running solve.",
+      "status": "partial",
+      "implementation": ["src/record.rs"],
+      "acceptance_tests": [
+        "tests/record.rs::a_revised_declaration_or_statement_changes_the_interpretation_revision",
+        "tests/record.rs::a_conflicting_observation_is_reported_against_the_conjunct_it_breaks"
+      ],
+      "evidence": [{
+        "class": "real_native_backend_integration",
+        "path": "docs/plans/offload-v2-runtime/RECORD.md#typed-cue-record-preparation"
+      }],
+      "remaining": "The typed record profile binds declarations and source-labelled observations to an emitted, revisioned interpretation. General objective and unit contracts, corpus-resolved locators, and planner integration remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T22",
@@ -1755,11 +1938,17 @@
       "dependencies": [
         "CO-CAP-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "incomplete CUE data, absent fields and competing entity interpretations remain actionable states; normalization cannot invent a fact to make a problem executable.",
+      "status": "partial",
+      "implementation": ["src/record.rs"],
+      "acceptance_tests": [
+        "tests/record.rs::stated_alternatives_are_never_collapsed_even_when_the_engine_prints_one",
+        "tests/record.rs::a_singleton_domain_does_not_supply_a_missing_observation"
+      ],
+      "evidence": [{
+        "class": "real_native_backend_integration",
+        "path": "docs/plans/offload-v2-runtime/RECORD.md#typed-cue-record-preparation"
+      }],
+      "remaining": "The bounded CUE record profile distinguishes stated, missing, defaulted, conflicting, absent and uncertain values. General preparation, entity alternatives and runtime integration remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T22",
@@ -1776,11 +1965,14 @@
         "CO-CAP-01",
         "CO-OWN-03"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "an absent solver or unsupported theory is detected before dispatch; requesting a mathematical capability does not require users to know the adapter language.",
+      "status": "partial",
+      "implementation": ["src/capabilities.rs"],
+      "acceptance_tests": ["tests/capabilities.rs"],
+      "evidence": [{
+        "class": "local_runtime_tests",
+        "path": "docs/plans/offload-v2-runtime/RECORD.md#mathematical-capability-report"
+      }],
+      "remaining": "The Rust report separates built-in profiles, missing features and observed registrations, with published CP and temporal limits. Versioned deployment negotiation and backend/theory qualification before dispatch remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T21",
@@ -1798,12 +1990,24 @@
         "CO-CAP-02",
         "CO-POLY-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "incompatible units and unsupported coercions are rejected; changing representation changes the problem identity.",
-      "next_gate": "W12 acceptance in docs/architecture.md",
+      "status": "partial",
+      "implementation": [
+        "src/numeric.rs"
+      ],
+      "acceptance_tests": [
+        "tests/numerical_profile.rs::incompatible_units_are_refused_before_any_value_is_reported",
+        "tests/numerical_profile.rs::rounding_rules_hold_as_properties_over_the_admitted_domain",
+        "tests/numerical_profile.rs::problem_identity_tracks_the_declared_semantics",
+        "tests/numerical_profile.rs::declared_limits_are_refused_at_the_boundary"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/w12-numeric/RECORD.md"
+        }
+      ],
+      "remaining": "The standalone exact unit profile preserves declared rational and bounded decimal semantics. Symbolic, floating, interval, and common runtime profiles remain open.",
+      "next_gate": "Wire exact unit calculation into the common capability registry and qualify additional representations separately.",
       "acceptance_cases": [
         "T22",
         "T29"
@@ -1839,11 +2043,18 @@
         "CO-NUM-01",
         "CO-POLY-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a round trip contains the original interval; an enclosure crossing zero cannot establish strict positivity.",
+      "status": "partial",
+      "implementation": ["src/enclosure.rs", "src/numeric.rs"],
+      "acceptance_tests": [
+        "tests/enclosure_profile.rs::a_round_trip_contains_the_original_enclosure",
+        "tests/enclosure_profile.rs::an_enclosure_touching_or_crossing_zero_cannot_establish_strict_positivity",
+        "tests/enclosure_profile.rs::transforms_enclose_every_point_two_enclosures_can_combine"
+      ],
+      "evidence": [{
+        "class": "local_runtime_tests",
+        "path": "docs/plans/w12-numeric/RECORD.md#exact-rational-enclosures"
+      }],
+      "remaining": "The bounded Rust rational enclosure meets containment round-trip, zero-boundary and checked arithmetic cases. Planner and protocol integration and other enclosure backends are unqualified.",
       "next_gate": "W12 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T29"
@@ -1859,11 +2070,15 @@
         "CO-NUM-01",
         "CO-VER-01"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a partial symbolic solution is not labeled complete, and ordinary numerical tolerances are not promoted to a global mathematical error bound.",
+      "status": "partial",
+      "implementation": ["src/enclosure.rs"],
+      "acceptance_tests": [
+        "tests/enclosure_profile.rs::chained_transforms_preserve_containment_without_claiming_tightness",
+        "tests/enclosure_profile.rs::an_enclosure_touching_or_crossing_zero_cannot_establish_strict_positivity",
+        "tests/enclosure_profile.rs::intermediates_outside_the_declared_domain_are_refused_not_approximated"
+      ],
+      "evidence": [{"class": "fixture_contract", "path": "docs/plans/w12-numeric/RECORD.md#exact-rational-enclosures"}],
+      "remaining": "Exact rational enclosures track containment and refuse unsupported arithmetic rather than guessing. Partial general symbolic solutions, floating tolerances and certified numerical engines remain open.",
       "next_gate": "W12 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T29"
@@ -1879,11 +2094,15 @@
         "CO-CAP-02",
         "CO-DATA-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "repeated claims from one source cannot become independent evidence without an explicit model assumption.",
+      "status": "partial",
+      "implementation": ["src/conjunction.rs", "workers/problog/worker.py"],
+      "acceptance_tests": [
+        "tests/problog_conjunction.rs::one_shared_latent_keeps_one_source_at_one_confidence",
+        "tests/problog_conjunction.rs::explicit_independence_multiplies_and_repetition_adds_nothing",
+        "tests/problog_conjunction.rs::independence_across_sources_is_declared_not_inferred"
+      ],
+      "evidence": [{"class": "real_native_backend_integration", "path": "docs/plans/w12-statistics/RECORD.md#installed-backend-evidence"}],
+      "remaining": "The initial positive conjunction profile retains assumptions, model identity and source revision and distinguishes explicit independence from a shared latent. Correlated sources, conditional and causal queries and deployment qualification remain open.",
       "next_gate": "W12 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T30",
@@ -1900,11 +2119,15 @@
         "CO-STAT-01",
         "CO-EVID-01"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "interval type and conditioning assumptions remain visible; an arbitrary confidence score cannot enter a probability model as calibrated evidence.",
+      "status": "partial",
+      "implementation": ["src/conjunction.rs", "workers/problog/worker.py"],
+      "acceptance_tests": [
+        "tests/problog_conjunction.rs::the_report_is_one_scoped_record",
+        "tests/problog_conjunction.rs::a_prior_the_backend_cannot_read_is_indeterminate_never_zero",
+        "tests/problog_conjunction.rs::a_positive_conjunction_that_underflows_is_not_a_negative_result"
+      ],
+      "evidence": [{"class": "real_native_backend_integration", "path": "docs/plans/w12-statistics/RECORD.md#installed-backend-evidence"}],
+      "remaining": "The profile reports uncalibrated priors and floating arithmetic, and refuses a changed prior or underflow instead of asserting a negative. It does not estimate conditioned probabilities, calibrated statistical uncertainty, intervals or Monte Carlo error.",
       "next_gate": "W12 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T30",
@@ -1962,11 +2185,24 @@
         "CO-POLY-01",
         "CO-IR-05"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "an unsupported operation or effect is refused; a stochastic semantic call cannot be reordered solely by an arithmetic rewrite.",
+      "status": "partial",
+      "implementation": [
+        "src/executors/equality.rs",
+        "spec/decompose-contract.md#equality-rewrite",
+        "src/query_rewrite.rs"
+      ],
+      "acceptance_tests": [
+        "tests/equality_rewrite.rs::invalid_or_stale_requests_never_produce_a_candidate",
+        "tests/equality_rewrite.rs::only_the_admitted_rule_changes_the_candidate",
+        "tests/query_rewrite.rs::live_scorer_dependences_are_declared_and_never_reordered"
+      ],
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/w9-equality/RECORD.md"
+        }
+      ],
+      "remaining": "The expression and opt-in native query profiles refuse unsupported constructs. Neutral query lowering and parity for wider effect and row semantics remain unqualified.",
       "next_gate": "W9 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T23"
@@ -1982,11 +2218,27 @@
         "CO-EQ-01",
         "CO-EVID-05"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "replay uses the declared version; missing explanation support is explicit; the receipt distinguishes a rule-based check from a separately checked proof certificate.",
+      "status": "partial",
+      "implementation": [
+        "src/executors/equality.rs",
+        "spec/decompose-contract.md#equality-rewrite",
+        "src/query_rewrite.rs"
+      ],
+      "acceptance_tests": [
+        "tests/equality_rewrite.rs::real_engine_extracts_and_checks_the_upstream_add_zero_rewrite",
+        "tests/query_rewrite.rs::checked_replay_uses_the_declared_library_version"
+      ],
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/w9-equality/RECORD.md"
+        },
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/w9-equality/query-rewrite/RECORD.md"
+        }
+      ],
+      "remaining": "The native query profile returns a same-library checked derivation, not an independent certificate. The expression profile lacks derivation traces, and query evidence is not yet a sealed runtime receipt.",
       "next_gate": "W9 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T23"
@@ -2002,11 +2254,23 @@
         "CO-EQ-01",
         "CO-POLY-05"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a bounded best candidate is not reported as a fixed point or globally optimal plan when the search was truncated.",
+      "status": "partial",
+      "implementation": [
+        "src/executors/equality.rs",
+        "src/query_rewrite.rs"
+      ],
+      "acceptance_tests": [
+        "tests/equality_rewrite.rs::bounded_search_distinguishes_iteration_limit_from_fixed_point",
+        "tests/equality_rewrite.rs::rejects_oversized_expressions_and_does_not_substitute_for_missing_executor",
+        "tests/query_rewrite.rs::bounded_search_reports_truncation_instead_of_a_fixed_point"
+      ],
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/w9-equality/RECORD.md"
+        }
+      ],
+      "remaining": "The query runner reports its native node, iteration and time stop reasons. Hard runtime isolation and a memory limit are not qualified; neither profile claims global optimality.",
       "next_gate": "W9 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T23"
@@ -2022,11 +2286,26 @@
         "CO-EQ-01",
         "CO-DATA-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "Qualify direct standalone equality adapters and Theorem parity fixtures. The standalone Datalog dependency does not expose a general equality operation.",
+      "status": "partial",
+      "implementation": [
+        "Cargo.toml",
+        "src/executors/equality.rs",
+        "src/executors/mod.rs",
+        "src/query_rewrite.rs"
+      ],
+      "acceptance_tests": [
+        "tests/equality_rewrite.rs::real_engine_extracts_and_checks_the_upstream_add_zero_rewrite",
+        "tests/equality_rewrite.rs::invalid_or_stale_requests_never_produce_a_candidate",
+        "tests/mcp_stdio.rs::equality_rewrite_executes_the_same_profile_through_stdio_and_the_library",
+        "tests/query_rewrite.rs::cost_content_that_drifts_during_the_search_without_a_new_revision_refuses"
+      ],
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/w9-equality/RECORD.md"
+        }
+      ],
+      "remaining": "The expression adapter runs through Rust and MCP, and the typed Rust query profile binds live graph/registry and cost identity. Query MCP/runtime routing, neutral lowering, durable identity and Theorem adoption remain open.",
       "next_gate": "W9 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T23"
@@ -2042,12 +2321,23 @@
         "CO-CAP-02",
         "CO-POLY-01"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "deleting a failing condition cannot turn an unsuccessful candidate into success for the original task.",
-      "next_gate": "W9 acceptance in docs/architecture.md",
+      "status": "partial",
+      "implementation": [
+        "src/executors/sygus.rs",
+        "spec/schemas/unary_synthesis_request.json"
+      ],
+      "acceptance_tests": [
+        "src/executors/sygus/tests.rs::real_cvc5_search_is_scoped_and_reuse_requires_current_identity",
+        "tests/w9_unary_synthesis.rs::real_cvc5_solution_is_proved_validated_and_scoped_on_the_public_route"
+      ],
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/w9-synthesis/RECORD.md"
+        }
+      ],
+      "remaining": "The common Rust registry and MCP lower and validate one fixed specification. Repair pipeline integration and additional problem languages are open.",
+      "next_gate": "Preserve the typed obligation across the repair coordinator.",
       "acceptance_cases": [
         "T24"
       ]
@@ -2062,12 +2352,22 @@
         "CO-SYN-01",
         "CO-VER-01"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a function satisfying examples but violating the universal contract is refused; the validator identity and scope are recorded.",
-      "next_gate": "W9 acceptance in docs/architecture.md",
+      "status": "partial",
+      "implementation": [
+        "src/executors/sygus.rs"
+      ],
+      "acceptance_tests": [
+        "src/executors/sygus/tests.rs::grammar_and_universal_validation_are_separate",
+        "src/executors/sygus/tests.rs::real_cvc5_search_is_scoped_and_reuse_requires_current_identity"
+      ],
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/w9-synthesis/RECORD.md"
+        }
+      ],
+      "remaining": "Separate grammar and exact universal validation are qualified only for the unary affine interval profile. General verifier integration is open.",
+      "next_gate": "Carry the exact scope and candidate validation into common result envelopes.",
       "acceptance_cases": [
         "T24"
       ]
@@ -2082,12 +2382,24 @@
         "CO-SYN-01",
         "CO-EVID-01"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a resource limit cannot become a claim that no admissible function exists.",
-      "next_gate": "W9 acceptance in docs/architecture.md",
+      "status": "partial",
+      "implementation": [
+        "src/executors/sygus.rs",
+        "src/workers/process.rs"
+      ],
+      "acceptance_tests": [
+        "src/executors/sygus/tests.rs::real_cvc5_search_is_scoped_and_reuse_requires_current_identity",
+        "src/executors/sygus/tests.rs::transport_timeout_unknown_and_exit_are_distinct",
+        "tests/w9_unary_synthesis.rs::mcp_execute_plan_runs_the_same_profiles_as_the_library_route"
+      ],
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/w9-synthesis/RECORD.md"
+        }
+      ],
+      "remaining": "Real cvc5 solution and scoped infeasibility are recorded as typed runtime receipts through Rust and MCP. Unknown and timeout branches use process fixtures; real resource exhaustion and more solver versions are unqualified.",
+      "next_gate": "Qualify solver resource outcomes on the admitted deployment.",
       "acceptance_cases": [
         "T24"
       ]
@@ -2103,12 +2415,21 @@
         "CO-POLY-05",
         "CO-POLY-06"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "synthesis cannot grant a function new imports, network access or authority; the saved artifact declares its applicability conditions.",
-      "next_gate": "W9 acceptance in docs/architecture.md",
+      "status": "partial",
+      "implementation": [
+        "src/executors/sygus.rs"
+      ],
+      "acceptance_tests": [
+        "src/executors/sygus/tests.rs::real_cvc5_search_is_scoped_and_reuse_requires_current_identity"
+      ],
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/w9-synthesis/RECORD.md"
+        }
+      ],
+      "remaining": "A host can register the synthesis executor and explicitly revalidate a saved bounded pure-data term. Common durable artifact registration and hard process memory limits remain open.",
+      "next_gate": "Connect revalidated artifacts to the common registry and resource enforcement.",
       "acceptance_cases": [
         "T24"
       ]
@@ -2123,12 +2444,23 @@
         "CO-SYN-02",
         "CO-CACHE-03"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a later task reuses a function only when its contract matches; changing an entity mapping or unit cannot reuse an old validation result.",
-      "next_gate": "W9 acceptance in docs/architecture.md",
+      "status": "partial",
+      "implementation": [
+        "src/executors/sygus.rs"
+      ],
+      "acceptance_tests": [
+        "src/executors/sygus/tests.rs::real_cvc5_search_is_scoped_and_reuse_requires_current_identity",
+        "src/executors/sygus/tests.rs::a_saved_solution_reloads_by_revalidation_alone_and_never_searches",
+        "src/executors/sygus/tests.rs::every_changed_pin_refuses_a_saved_solution_without_searching"
+      ],
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/w9-synthesis/RECORD.md"
+        }
+      ],
+      "remaining": "Rust hosts can revalidate saved reports against the live problem, deployment and source interpretation without rerunning search. Automatic invalidation and selection through the runtime cache remain open.",
+      "next_gate": "Connect validated artifact reuse to durable dependency invalidation.",
       "acceptance_cases": [
         "T24"
       ]
@@ -2143,11 +2475,15 @@
         "CO-DATA-02",
         "CO-POLY-03"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "insert/delete/correction fixtures compare the full output and relevant assurance, not just counts.",
+      "status": "partial",
+      "implementation": ["src/incremental.rs", "src/executors/datalog.rs"],
+      "acceptance_tests": [
+        "tests/incremental_view.rs::every_revision_of_the_scripted_history_agrees_with_fresh_evaluation",
+        "tests/incremental_view.rs::every_base_subset_of_a_small_graph_maintains_the_fresh_result",
+        "tests/incremental_view.rs::the_view_agrees_with_the_shipped_datalog_reachability_operation"
+      ],
+      "evidence": [{"class": "local_runtime_tests", "path": "docs/plans/w10-incremental/RECORD.md"}],
+      "remaining": "The bounded positive reachability view agrees with fresh Datalog in the differential fixtures. Corpus revisions, durable views and other rule packs remain open.",
       "next_gate": "W10 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T25"
@@ -2163,11 +2499,14 @@
         "CO-INC-01",
         "CO-CACHE-03"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "deleting one of two independent supporting paths retains the conclusion; deleting the final path retracts it and invalidates dependent context.",
+      "status": "partial",
+      "implementation": ["src/incremental.rs"],
+      "acceptance_tests": [
+        "tests/incremental_view.rs::deleting_one_of_two_independent_paths_retains_the_conclusion_and_deleting_the_last_retracts_it",
+        "tests/incremental_view.rs::positive_cycles_cannot_justify_each_other_after_the_only_path_in_is_removed"
+      ],
+      "evidence": [{"class": "local_runtime_tests", "path": "docs/plans/w10-incremental/RECORD.md"}],
+      "remaining": "Positive reachability preserves independent supports and invalidates registered context handles on retraction. Durable cache and consumer integration remain open.",
       "next_gate": "W10 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T25"
@@ -2183,11 +2522,15 @@
         "CO-DATA-02",
         "CO-RUN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "duplicate and out-of-order changes follow a documented policy and converge to the same supported snapshot.",
+      "status": "partial",
+      "implementation": ["src/incremental.rs"],
+      "acceptance_tests": [
+        "tests/incremental_view.rs::duplicate_and_out_of_order_deliveries_converge_on_the_supported_snapshot",
+        "tests/incremental_view.rs::one_update_identity_cannot_occupy_two_pending_slots",
+        "tests/incremental_view.rs::the_accepted_update_cap_refuses_admissions_and_keeps_every_identity"
+      ],
+      "evidence": [{"class": "local_runtime_tests", "path": "docs/plans/w10-incremental/RECORD.md"}],
+      "remaining": "In-process delivery is ordered and bounded and retains replay identities. Restoring view state, identities and source order after restart remains open.",
       "next_gate": "W10 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T25"
@@ -2203,11 +2546,14 @@
         "CO-INC-03",
         "CO-EVID-03"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a pending frontier cannot be reported as current; a consumer requiring a later revision waits or receives an explicit incomplete outcome.",
+      "status": "partial",
+      "implementation": ["src/incremental.rs"],
+      "acceptance_tests": [
+        "tests/incremental_view.rs::a_pending_frontier_is_reported_as_pending_and_never_as_current",
+        "tests/incremental_view.rs::a_revision_beyond_the_bounded_shape_is_refused_and_never_reported_complete"
+      ],
+      "evidence": [{"class": "local_runtime_tests", "path": "docs/plans/w10-incremental/RECORD.md"}],
+      "remaining": "The view identifies its completed frontier and reports pending or superseded revisions without substituting live state. Portable source identity and downstream consumers remain open.",
       "next_gate": "W10 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T25"
@@ -2223,11 +2569,15 @@
         "CO-INC-03",
         "CO-DATA-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "an old answer remains inspectable after live state is compacted, without pretending the current view is the historical one.",
+      "status": "partial",
+      "implementation": ["src/cache/store.rs", "src/corpus.rs"],
+      "acceptance_tests": [
+        "tests/historical_evidence.rs::an_old_answer_and_its_original_source_bytes_recover_in_a_separate_process",
+        "tests/historical_evidence.rs::a_superseded_answer_keeps_its_evidence_while_its_successor_is_live",
+        "tests/historical_evidence.rs::a_dependency_identity_no_snapshot_held_resolves_no_bytes"
+      ],
+      "evidence": [{"class": "filesystem_restart_integration", "path": "docs/plans/w10-incremental/RECORD.md#historical-replay-after-live-replacement"}],
+      "remaining": "A restarted host can replay a replaced receipt and reopen the matching original bytes under a retained snapshot grant. Cache compaction, eviction and automatically resolving the receipt's evidence obligations remain open.",
       "next_gate": "W10 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T26"
@@ -2243,11 +2593,14 @@
         "CO-INC-01",
         "CO-EVID-03"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "incomplete lower strata cannot support negation; unsupported semantic updates trigger invalidation/recomputation rather than a fabricated incremental answer.",
+      "status": "partial",
+      "implementation": ["src/incremental.rs"],
+      "acceptance_tests": [
+        "tests/incremental_view.rs::only_the_pinned_positive_reachability_program_is_admitted",
+        "tests/incremental_view.rs::a_semantic_update_arriving_out_of_order_is_declined_before_queueing"
+      ],
+      "evidence": [{"class": "local_runtime_tests", "path": "docs/plans/w10-incremental/RECORD.md"}],
+      "remaining": "The positive view refuses other semantics and reports affected artifacts instead of incrementally answering learned updates. Stratified negation, aggregates and host recomputation remain open.",
       "next_gate": "W10 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T25"
@@ -2263,11 +2616,14 @@
         "CO-CAP-02",
         "CO-POLY-01"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a completed solve returning UNSAT is not a transport failure; a timeout, unsupported claim and false predicate cannot collapse into one Boolean.",
+      "status": "partial",
+      "implementation": ["src/verification.rs"],
+      "acceptance_tests": [
+        "src/verification.rs::only_unsat_holds_and_only_a_checked_sat_violates",
+        "src/verification.rs::a_live_engine_serves_only_the_backend_it_holds"
+      ],
+      "evidence": [{"class": "local_runtime_tests", "path": "docs/plans/w11-verification/RECORD.md"}],
+      "remaining": "The typed Boolean Rust profile separates attempts, verdict, evidence and coverage. Common verification admission and result projection across runtime, MCP and additional checker profiles remain open.",
       "next_gate": "W11 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T27",
@@ -2285,11 +2641,15 @@
         "CO-VER-01",
         "CO-EVID-01"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a repair loop can locate a violated obligation without relying on the model to invent why the checker failed.",
+      "status": "partial",
+      "implementation": ["src/verification.rs"],
+      "acceptance_tests": [
+        "src/verification.rs::a_live_solver_entails_a_condition_and_reports_the_support_it_used",
+        "src/verification.rs::a_live_solver_violates_a_bare_condition_with_its_own_model",
+        "src/verification.rs::a_sat_assignment_must_respect_candidate_pins"
+      ],
+      "evidence": [{"class": "local_runtime_tests", "path": "docs/plans/w11-verification/RECORD.md"}],
+      "remaining": "The Boolean profile reports supported assumptions, checked counterexamples and unresolved scope. Grounding richer diagnostics and feeding them into an application repair loop remain open.",
       "next_gate": "W11 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T27",
@@ -2306,11 +2666,15 @@
         "CO-VER-01",
         "CO-CAP-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "weakening an assertion, changing a theorem or dropping evidence cannot silently satisfy the previous task.",
+      "status": "partial",
+      "implementation": ["src/verification.rs"],
+      "acceptance_tests": [
+        "src/verification.rs::a_candidate_keeps_the_formula_and_inputs_identical",
+        "src/verification.rs::a_candidate_built_on_another_condition_is_declined",
+        "src/verification.rs::a_live_candidate_recheck_is_reported_beside_the_primary_verdict"
+      ],
+      "evidence": [{"class": "local_runtime_tests", "path": "docs/plans/w11-verification/RECORD.md"}],
+      "remaining": "One host-proposed Boolean assignment is checked beside the primary verdict without changing its acceptance formula or recorded inputs. General candidate repair and explicit interpretation revisions remain open.",
       "next_gate": "W11 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T22",
@@ -2330,11 +2694,14 @@
         "CO-VER-03",
         "CO-RUN-04"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "child calls cannot reset limits; exhausted search returns the best admissible result or a scoped unresolved outcome.",
+      "status": "partial",
+      "implementation": ["src/verification.rs"],
+      "acceptance_tests": [
+        "src/verification.rs::a_shared_ledger_cannot_be_reset_by_a_delegated_call",
+        "src/verification.rs::candidate_dialogues_share_one_budget_with_the_primary"
+      ],
+      "evidence": [{"class": "local_runtime_tests", "path": "docs/plans/w11-verification/RECORD.md"}],
+      "remaining": "Boolean dialogue attempts share a ledger and stop admitting work when it is exhausted. Generation, parent-run accounting, repeated failure detection and in-flight cancellation remain open.",
       "next_gate": "W11 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T27",
@@ -2351,11 +2718,14 @@
         "CO-VER-01",
         "CO-EVID-01"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a generated explanation cannot create a certificate, erase uncertainty or stand in for missing evidence; compact packets retain recovery handles.",
+      "status": "partial",
+      "implementation": ["src/verification.rs"],
+      "acceptance_tests": [
+        "src/verification.rs::an_attempt_and_its_verdict_name_the_same_checked_artifact",
+        "src/verification.rs::a_reply_that_misidentifies_the_problem_establishes_nothing"
+      ],
+      "evidence": [{"class": "local_runtime_tests", "path": "docs/plans/w11-verification/RECORD.md"}],
+      "remaining": "The Boolean profile attributes evidence to the submitted problem and executor receipt without issuing certificates. Persisted verification artifacts and explanation/recovery workflows remain open.",
       "next_gate": "W11 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T27",
@@ -2400,7 +2770,8 @@
         "spec/SPEC-SEMANTIC-WORKER-v1.md"
       ],
       "acceptance_tests": [
-        "tests/semantic_workers.rs::qualifies_the_manifest_and_prices_host_mapped_tokens"
+        "tests/semantic_workers.rs::qualifies_the_manifest_and_prices_host_mapped_tokens",
+        "tests/semantic_workers.rs::refuses_a_map_on_a_filter_only_worker_before_any_expenditure"
       ],
       "evidence": [
         {
@@ -2408,7 +2779,7 @@
           "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
         }
       ],
-      "remaining": "The filter profile negotiates the protocol, installed backend revision, supported operator and allowed model count before inference. Wider engine contracts, types and platform qualification remain open.",
+      "remaining": "Semantic workers negotiate protocol, installed backend revision, requested filter or map operator and model count before inference. Wider engine contracts, types and platform qualification remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T21",
@@ -2425,11 +2796,14 @@
         "CO-CAP-01",
         "CO-IR-01"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "conformance covers integers beyond JavaScript's exact-number range, decimal scale, non-finite values, null/missing/false/zero, empty sequences, Unicode, time zones, ordering and ties.",
+      "status": "partial",
+      "implementation": ["src/numeric.rs", "src/contracts/result.rs"],
+      "acceptance_tests": [
+        "tests/polyglot_values.rs::a_python_host_checks_exact_values_and_authors_a_neutral_result",
+        "tests/polyglot_value_host.py"
+      ],
+      "evidence": [{"class": "fixture_contract", "path": "docs/plans/w12-numeric/RECORD.md#cross-language-value-fixture"}],
+      "remaining": "A separate Python host checks exact numeric text and fixed-scale reports, then authors neutral results that preserve null, omission, false, zero, empty collections and Unicode. Temporal values, non-finite representations, ordering/ties and engine-wide conformance remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T21",
@@ -2446,11 +2820,15 @@
         "CO-DATA-04",
         "CO-RUN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a restart never depends on an unversioned live object or arbitrary object deserialization.",
+      "status": "partial",
+      "implementation": ["src/resumable.rs", "src/resumable/checkpoint.rs", "src/corpus.rs"],
+      "acceptance_tests": [
+        "src/resumable.rs::unsupported_resume_state_version_is_rejected_after_integrity_check",
+        "tests/durable_runtime.rs::durable_runtime_reopens_real_corpus_and_preserves_progress_when_a_process_dies",
+        "tests/co_context.rs::a_restart_reinjects_the_counter_and_admits_the_same_bytes"
+      ],
+      "evidence": [{"class": "filesystem_restart_integration", "path": "docs/plans/offload-v2-runtime/RECORD.md"}],
+      "remaining": "Versioned synthesis checkpoints and scoped source handles reopen without serializing live host services; unknown state versions are refused. Portable checkpoints across additional executors, profile artifacts and deployed hosts remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T31"
@@ -2471,12 +2849,15 @@
       "implementation": [
         "src/workers/attempt.rs",
         "src/workers.rs",
-        "src/workers/inference.rs"
+        "src/workers/inference.rs",
+        "src/recovery.rs",
+        "src/budget.rs"
       ],
       "acceptance_tests": [
         "tests/semantic_workers.rs::durable_attempts::recovers_completed_and_uncertain_calls_after_coordinator_exit",
         "tests/semantic_workers.rs::rejects_stale_output_unknown_rows_and_repeated_broker_call_ids",
-        "tests/semantic_workers.rs::retains_an_uncertain_provider_charge_without_creating_a_negative_result"
+        "tests/semantic_workers.rs::retains_an_uncertain_provider_charge_without_creating_a_negative_result",
+        "tests/accounting_recovery.rs"
       ],
       "evidence": [
         {
@@ -2486,9 +2867,13 @@
         {
           "class": "local_runtime_tests",
           "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        },
+        {
+          "class": "filesystem_restart_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#recovering-the-enclosing-budget"
         }
       ],
-      "remaining": "Per-attempt commitments and paid or uncertain calls survive process loss. Active-plan revision fencing and shared ledger reconstruction or late settlement across separate attempts remain open.",
+      "remaining": "Scoped journal recovery can rebuild the enclosing budget idempotently for paid and uncertain calls. General active-plan result fencing and provider-side settlement not recorded in the journal remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T31"
@@ -2569,11 +2954,15 @@
         "CO-PLAN-02",
         "CO-POLY-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a faster kernel cannot conceal higher end-to-end latency, unobserved CPU use or duplicated inference.",
+      "status": "partial",
+      "implementation": ["bench/src/main.rs", "bench/src/report.rs"],
+      "acceptance_tests": [
+        "bench/src/main.rs::the_mixed_bound_plan_evaluates_once_and_calls_the_provider_once",
+        "bench/src/main.rs::a_mixed_query_costs_one_provider_call_per_config",
+        "bench/src/main.rs::wall_clock_basis_is_disclosed_additively_and_legacy_files_render_unchanged"
+      ],
+      "evidence": [{"class": "fixture_contract", "path": "docs/plans/w5-measured-planning/RECORD.md#mixed-benchmark-timing"}],
+      "remaining": "The mixed benchmark measures each observed host path once, including binding and resume, and does not claim unmeasured CPU. It records provider usage only for ungraded synthesis; measured workload outcomes, startup and transfer breakdowns, and production-provider comparisons remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T33"
@@ -2650,11 +3039,16 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
+      "status": "partial",
+      "implementation": ["docs/plans/w6-theorem-cutover/INVENTORY.md"],
       "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "every difference is ported, intentionally versioned or retained as an explicit compatibility obligation; Aries is not lost and standalone does not import Theorem-only dependencies.",
+      "evidence": [
+        {
+          "class": "static_inspection",
+          "path": "docs/plans/w6-theorem-cutover/INVENTORY.md"
+        }
+      ],
+      "remaining": "The scoped inventory maps active scheduling, context packing and restart paths. Complete the bidirectional catalog and qualify the host's feature, incumbent, recovery, rollout and retirement decisions against a pinned standalone release.",
       "next_gate": "W6 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T18"
@@ -2710,11 +3104,14 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a Mott-oriented workload and a second non-funding context or research workload run through the same unmodified core and public protocol.",
+      "status": "partial",
+      "implementation": ["examples/domain_packs/"],
+      "acceptance_tests": ["examples/domain_packs/run_domain_packs.py"],
+      "evidence": [{
+        "class": "fixture_contract",
+        "path": "examples/domain_packs/NOTES.md"
+      }],
+      "remaining": "Synthetic funding and session-context packs run through one unmodified MCP binary. The evaluated Mott-oriented and non-funding workloads remain open.",
       "next_gate": "W6 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T17"
@@ -2730,11 +3127,14 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "contract conformance and accounting hold outside Theorem; measured quality claims remain scoped to the evaluated providers and workloads.",
+      "status": "partial",
+      "implementation": ["src/lib.rs", "bins/offload-mcp.rs"],
+      "acceptance_tests": [
+        "tests/planner_contracts.rs::independent_host_registers_an_operator_and_reopens_a_neutral_plan",
+        "examples/domain_packs/run_domain_packs.py"
+      ],
+      "evidence": [{"class": "fixture_contract", "path": "examples/domain_packs/NOTES.md"}],
+      "remaining": "Standalone hosts exercise public registration, wire round trips and MCP accounting with fixtures. Independent deployment and provider-specific workload qualification remain open; fixture quality is not a measured provider claim.",
       "next_gate": "W6 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T01"
@@ -2824,11 +3224,14 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "held-out results report sample size, uncertainty, model/corpus versions and failures; candidate recall is measured separately from final supported-answer quality.",
+      "status": "partial",
+      "implementation": ["bench/offline/score.py"],
+      "acceptance_tests": ["bench/offline/test_score.py"],
+      "evidence": [{
+        "class": "fixture_contract",
+        "path": "docs/plans/w6-workload-evaluation/RECORD.md"
+      }],
+      "remaining": "The offline scorer checks declared split identity, coverage and separate candidate versus supported-answer metrics. Acceptance still requires independently sealed labels, a live run, and workload-owner review.",
       "next_gate": "W6 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T17",
@@ -2845,11 +3248,20 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "absent backends, worker crashes, cancellation and malformed results produce declared outcomes through the public entry point.",
+      "status": "partial",
+      "implementation": [".github/workflows/ci.yml", ".github/workflows/semantic-workers.yml", "spec/SPEC-SEMANTIC-WORKER-v1.md"],
+      "acceptance_tests": [
+        "tests/aries_schedule.rs::standalone_front_doors_preserve_temporal_status_and_evidence",
+        "tests/accounting_recovery.rs::crash_after_dispatch_recovers_settled_and_uncertain_accounts_once",
+        "tests/semantic_workers.rs::pinned_lotus_executes_through_the_rust_front_door",
+        "tests/semantic_workers.rs::pinned_lotus_maps_one_to_one_through_the_rust_front_door",
+        "tests/semantic_workers.rs::pinned_abacus_samples_competing_implementations_through_the_rust_front_door"
+      ],
+      "evidence": [
+        {"class": "filesystem_restart_integration", "path": "docs/plans/offload-v2-runtime/RECORD.md#durable-semantic-attempts"},
+        {"class": "local_real_backend_with_controlled_inference", "path": "docs/plans/offload-v2-runtime/RECORD.md#follow-up-one-to-one-lotus-text-mapping"}
+      ],
+      "remaining": "Linux CI defines feature, native solver and opt-in installed-worker jobs. Locked LOTUS filter/map, Abacus filter and worker crash recovery have local evidence. A release-qualified platform matrix, combined cancellation, downstream limits and Theorem deployment remain open.",
       "next_gate": "W6 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T20"
@@ -2865,11 +3277,14 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "each release reports fulfilled, remaining and intentionally changed requirements; tests and documentation cannot imply broader capability than the evidence supports.",
+      "status": "partial",
+      "implementation": ["scripts/release_scope.py"],
+      "acceptance_tests": ["scripts/test_release_scope.py"],
+      "evidence": [{
+        "class": "fixture_contract",
+        "path": "docs/plans/w6-release-scope/RECORD.md"
+      }],
+      "remaining": "The reporter inventories scope and detects unexplained changes against an explicit baseline. Selecting a release baseline and attaching the report to a published release remain release-owner responsibilities.",
       "next_gate": "W6 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T20"
@@ -3420,14 +3835,19 @@
       "title": "Equivalent expression and query rewriting",
       "implementation_options": "Existing rustyred-egraph and rustyred-query-saturate",
       "disposition": "selected",
-      "boundary": "Selected integration work; different IRs and assurance boundaries, Section 13.",
+      "boundary": "A bounded add-zero expression profile runs through Rust and MCP. Query rewriting remains a separate integration with a different IR and assurance boundary.",
       "owner": "rewrite/solver maintainers",
       "work_package": "W9",
       "acceptance_cases": [
         "T23"
       ],
-      "next_gate": "Qualify both existing rewrite APIs through the public entry point with their separately declared semantics and assurance.",
-      "evidence": []
+      "next_gate": "Qualify Rusty Red query lowering, snapshot identity and checked replay; establish resource caps before admitting richer profiles.",
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/w9-equality/RECORD.md"
+        }
+      ]
     },
     "incremental_views": {
       "title": "Incremental derived views",
@@ -3441,7 +3861,10 @@
         "T26"
       ],
       "next_gate": "Compare Differential Dataflow with extending existing maintenance and adopt one qualified backend. Retain DBSP/Feldera as an alternative.",
-      "evidence": []
+      "evidence": [{
+        "class": "local_runtime_tests",
+        "path": "docs/plans/w10-incremental/RECORD.md"
+      }]
     },
     "function_synthesis": {
       "title": "Small function/predicate synthesis",
@@ -3453,8 +3876,13 @@
       "acceptance_cases": [
         "T24"
       ],
-      "next_gate": "Qualify cvc5 with immutable specification identity, separate grammar checks and semantic validation.",
-      "evidence": []
+      "next_gate": "Qualify durable artifact admission and reuse for the unary integer profile exposed by Rust and MCP.",
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/w9-synthesis/RECORD.md"
+        }
+      ]
     },
     "structured_problem_validation": {
       "title": "Incomplete structured problem validation",
@@ -3466,8 +3894,11 @@
       "acceptance_cases": [
         "T22"
       ],
-      "next_gate": "Qualify CUE against incomplete, conflicting and concrete values with traceable defaults.",
-      "evidence": []
+      "next_gate": "Qualify additional CUE problem shapes and host integration beyond bounded record preparation.",
+      "evidence": [{
+        "class": "real_native_backend_integration",
+        "path": "docs/plans/offload-v2-runtime/RECORD.md#typed-cue-record-preparation"
+      }]
     },
     "predicates_and_json": {
       "title": "Portable predicates and JSON transformation",
@@ -3526,8 +3957,11 @@
         "T22",
         "T29"
       ],
-      "next_gate": "Qualify SymPy and a dimension-aware calculation adapter with explicit units, domains and unresolved conditions.",
-      "evidence": []
+      "next_gate": "Qualify symbolic formulas and unresolved conditions beyond the initial exact rational unit-calculation profile.",
+      "evidence": [{
+        "class": "fixture_contract",
+        "path": "docs/plans/w12-numeric/RECORD.md"
+      }]
     },
     "validated_numerics": {
       "title": "Validated numerical computation",
@@ -3566,8 +4000,11 @@
       "acceptance_cases": [
         "T30"
       ],
-      "next_gate": "Evaluate dependency-aware inference over uncertain logical facts and use a backend whose semantics meet the workload.",
-      "evidence": []
+      "next_gate": "Qualify conditional and correlated-source workloads beyond the initial ProbLog conjunction profile.",
+      "evidence": [{
+        "class": "real_native_backend_integration",
+        "path": "docs/plans/w12-statistics/RECORD.md"
+      }]
     },
     "statistical_inference_and_prediction": {
       "title": "Statistical inference and prediction",

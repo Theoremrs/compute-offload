@@ -7,6 +7,7 @@ from threading import Lock
 
 _PROTOCOL = 1
 _FRAME_BYTES = 1024 * 1024
+_MAP_OPERATOR = "semantic_map"
 
 
 def _send(stream, frame):
@@ -73,9 +74,16 @@ def _deny_network(event, _args):
         raise RuntimeError("worker network access must use the host inference broker")
 
 
-def serve(*, backend, revision, library_version, model_limits, execute):
-    """Serve one canonical semantic filter and correlate all model callbacks."""
+def serve(*, backend, revision, library_version, model_limits, execute, operators=("semantic_filter",)):
+    """Serve one bounded semantic invocation and correlate all model callbacks.
+
+    ``operators`` is the backend's honest advertisement of the fragments it can
+    execute. The host matches its requested operator against this set before
+    dispatch, so an unlisted operator is refused as a typed, pre-expenditure
+    rejection rather than a protocol mismatch.
+    """
     protocol_stream = sys.stdout
+    operators = list(operators)
     sys.addaudithook(_deny_network)
     with redirect_stdout(sys.stderr):
         _send(
@@ -87,7 +95,7 @@ def serve(*, backend, revision, library_version, model_limits, execute):
                 "backend_version": revision,
                 "adapter_version": "1",
                 "library_version": library_version(),
-                "operators": ["semantic_filter"],
+                "operators": operators,
                 "min_models": model_limits[0],
                 "max_models": model_limits[1],
             },
@@ -99,21 +107,22 @@ def serve(*, backend, revision, library_version, model_limits, execute):
             if (
                 run.get("type") != "run"
                 or run.get("protocol") != _PROTOCOL
-                or run.get("operator") != "semantic_filter"
+                or run.get("operator") not in operators
             ):
                 raise ValueError("unsupported worker request")
-            kept_ids, details = execute(run, infer)
+            payload, details = execute(run, infer)
             if infer.failed:
                 raise RuntimeError("inference failed during engine execution")
-            _send(
-                protocol_stream,
-                {
-                    "type": "result",
-                    "invocation": invocation,
-                    "kept_ids": kept_ids,
-                    "details": details,
-                },
-            )
+            # A filter selects rows, so it reports kept IDs and the host copies
+            # values from its own materialization. A map produces new text, so
+            # the worker must report the value itself. The frame shape follows
+            # the operator, which the host already matched before dispatch.
+            if run["operator"] == _MAP_OPERATOR:
+                frame = {"type": "mapped", "invocation": invocation, "mappings": payload}
+            else:
+                frame = {"type": "result", "invocation": invocation, "kept_ids": payload}
+            frame["details"] = details
+            _send(protocol_stream, frame)
         except Exception as error:
             _send(
                 protocol_stream,

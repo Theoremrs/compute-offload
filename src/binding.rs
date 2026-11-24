@@ -75,6 +75,27 @@ pub fn collect_binding_targets(input_key: &Value) -> BTreeSet<String> {
     targets
 }
 
+/// Rename binding producers in place, for a plan owner that canonicalizes
+/// operation ids after the input was written. Ids absent from `mapping` and
+/// objects that are not bindings are left unchanged.
+pub fn remap_binding_targets(value: &mut Value, mapping: &BTreeMap<String, String>) {
+    if let Some((operation_id, _)) = binding_parts(value) {
+        if let Some(canonical) = mapping.get(operation_id) {
+            value["$from"] = Value::String(canonical.clone());
+        }
+        return;
+    }
+    match value {
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| remap_binding_targets(value, mapping)),
+        Value::Object(values) => values
+            .values_mut()
+            .for_each(|value| remap_binding_targets(value, mapping)),
+        _ => {}
+    }
+}
+
 /// Resolve all binding objects in `input_key` against accumulated receipts.
 pub fn resolve_bindings(
     input_key: &Value,
@@ -131,16 +152,40 @@ fn resolve_one(
 
 /// A receipt is a failed producer when it carries a typed error, an executor
 /// error payload, or a pre-dispatch refusal, regardless of numeric quality.
-fn producer_failed(receipt: &ExecutionReceipt) -> bool {
+pub(crate) fn producer_failed(receipt: &ExecutionReceipt) -> bool {
     receipt.error.is_some()
         || receipt.output.get("error").is_some()
         || receipt.output.get("blocked").is_some()
         || receipt.output.get("budget_refused").is_some()
+        || receipt.output.get("prompt_refused").is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remapping_renames_every_nested_producer_and_leaves_the_rest() {
+        let mapping = BTreeMap::from([("draft".to_string(), "op-7".to_string())]);
+        let mut input = json!({
+            "a": {"$from": "draft", "path": "/x"},
+            "list": [{"$from": "draft"}, {"$from": "other"}, 3],
+            "plain": {"from": "draft"},
+        });
+        remap_binding_targets(&mut input, &mapping);
+        assert_eq!(
+            input,
+            json!({
+                "a": {"$from": "op-7", "path": "/x"},
+                "list": [{"$from": "op-7"}, {"$from": "other"}, 3],
+                "plain": {"from": "draft"},
+            })
+        );
+        assert_eq!(
+            collect_binding_targets(&input),
+            BTreeSet::from(["op-7".to_string(), "other".to_string()])
+        );
+    }
     use crate::{CostEstimate, ExecutorKind, Operation, OperationKind};
     use proptest::prelude::*;
     use serde_json::json;

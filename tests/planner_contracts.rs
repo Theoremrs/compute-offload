@@ -352,6 +352,24 @@ fn architecture_ledger_preserves_every_canonical_requirement() {
     assert!(architecture
         .lines()
         .any(|line| line.starts_with(&format!("Version {version} "))));
+    let classes = ledger["evidence_classes"].as_object().unwrap();
+    assert!(!classes.is_empty(), "declare the evidence class vocabulary");
+    for (label, family) in classes {
+        assert!(!label.trim().is_empty(), "evidence class label is empty");
+        assert!(
+            matches!(
+                family.as_str(),
+                Some(
+                    "static"
+                        | "fixture"
+                        | "filesystem_restart"
+                        | "installed_backend"
+                        | "evaluated_workload"
+                )
+            ),
+            "unknown family {family} for evidence class {label}"
+        );
+    }
 
     let requirements = ledger["requirements"].as_object().unwrap();
     let mut ids = std::collections::BTreeSet::new();
@@ -390,9 +408,9 @@ fn check_ledger_requirement(id: &str, entry: &Value, ledger: &Value) {
             "{id} {dependency}"
         );
     }
-    assert!(entry["implementation"].is_array());
-    assert!(entry["acceptance_tests"].is_array());
-    assert!(entry["evidence"].is_array());
+    check_ledger_references(id, "implementation", &entry["implementation"]);
+    check_ledger_references(id, "acceptance_tests", &entry["acceptance_tests"]);
+    check_ledger_evidence(id, &entry["evidence"], &ledger["evidence_classes"]);
     if entry["status"] != "implemented" {
         assert!(!entry["remaining"].as_str().unwrap().is_empty(), "{id}");
     }
@@ -445,6 +463,7 @@ fn check_ledger_catalog(architecture: &str, ledger: &Value) {
             ledger["work_packages"][package].is_object(),
             "{id} {package}"
         );
+        check_ledger_evidence(id, &profile["evidence"], &ledger["evidence_classes"]);
         check_ledger_case_links(id, profile, ledger);
     }
     let extensions = ledger["retained_extensions"].as_object().unwrap();
@@ -459,6 +478,7 @@ fn check_ledger_catalog(architecture: &str, ledger: &Value) {
         let extension = &extensions[id];
         assert_eq!(extension["boundary"], boundary, "{id}");
         assert_eq!(extension["disposition"], "retained", "{id}");
+        check_ledger_evidence(id, &extension["evidence"], &ledger["evidence_classes"]);
         check_ledger_case_links(id, extension, ledger);
     }
 }
@@ -481,6 +501,175 @@ fn check_ledger_work_packages(architecture: &str, ledger: &Value) {
             assert!(packages.contains_key(dependency), "{id} {dependency}");
         }
     }
+}
+
+/// Every recorded reference must resolve: a deferred entry with an empty
+/// array passes, but a non-empty one cannot name a location that drifted away
+/// (CO-VAL-01). References are repo-relative paths, optionally carrying a
+/// Rust item path (`path.rs::mod::test_name`) or a Markdown anchor
+/// (`file.md#heading`); an entry with neither resolves as soon as the file or
+/// directory exists, so non-Rust references (Python scripts, spec documents,
+/// schema JSON, directories) need no special handling.
+fn check_ledger_references(id: &str, field: &str, value: &Value) {
+    let items = value
+        .as_array()
+        .unwrap_or_else(|| panic!("{id} {field} must be an array of references"));
+    for item in items {
+        let reference = item
+            .as_str()
+            .unwrap_or_else(|| panic!("{id} {field} reference {item} must be a string"));
+        check_ledger_reference(id, field, reference).unwrap_or_else(|error| panic!("{error}"));
+    }
+}
+
+fn check_ledger_evidence(id: &str, value: &Value, classes: &Value) {
+    let items = value
+        .as_array()
+        .unwrap_or_else(|| panic!("{id} evidence must be an array of links"));
+    for item in items {
+        let link = item
+            .as_object()
+            .unwrap_or_else(|| panic!("{id} evidence entry {item} must record class and path"));
+        let class = link["class"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{id} evidence entry {item} has no class"));
+        assert!(
+            classes.get(class).is_some(),
+            "{id} evidence entry {item} names undeclared class {class}"
+        );
+        let path = link["path"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{id} evidence entry {item} has no path"));
+        check_ledger_reference(id, "evidence.path", path).unwrap_or_else(|error| panic!("{error}"));
+    }
+}
+
+fn check_ledger_reference(id: &str, field: &str, reference: &str) -> Result<(), String> {
+    match ledger_reference_error(reference) {
+        Some(problem) => Err(format!("{id} {field} reference {reference}: {problem}")),
+        None => Ok(()),
+    }
+}
+
+/// `None` when the reference resolves against the repository working tree;
+/// `Some(problem)` describing exactly what failed to resolve.
+fn ledger_reference_error(reference: &str) -> Option<String> {
+    let (location, rust_path) = match reference.split_once("::") {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (reference, None),
+    };
+    let (path, anchor) = match location.split_once('#') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (location, None),
+    };
+    let relative = std::path::Path::new(path);
+    if path.is_empty()
+        || anchor == Some("")
+        || !relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return Some(format!(
+            "{location} is not a repo-relative file path with an optional #heading"
+        ));
+    }
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+    if !file.exists() {
+        return Some(format!("{path} does not exist in the repository"));
+    }
+    if rust_path.is_none() && anchor.is_none() {
+        return None;
+    }
+    let source = match std::fs::read_to_string(&file) {
+        Ok(source) => source,
+        Err(_) => {
+            return Some(format!(
+                "{path} is not a readable file, so its target cannot resolve"
+            ))
+        }
+    };
+    if let Some(anchor) = anchor {
+        if !markdown_heading_slugs(&source).any(|slug| slug == anchor) {
+            return Some(format!("anchor #{anchor} matches no heading in {path}"));
+        }
+    }
+    if let Some(rust_path) = rust_path {
+        let segments: Vec<&str> = rust_path.split("::").collect();
+        if segments.iter().any(|segment| segment.is_empty()) {
+            return Some(format!(
+                "{rust_path} is not a ::-separated item path inside {path}"
+            ));
+        }
+        let parsed = match syn::parse_file(&source) {
+            Ok(parsed) => parsed,
+            Err(error) => return Some(format!("{path} is not parseable Rust: {error}")),
+        };
+        let declared = match segments.as_slice() {
+            [name] => count_named_items(&parsed.items, name) == 1,
+            _ => declares_item(&parsed.items, &segments),
+        };
+        if !declared {
+            return Some(format!("{rust_path} is not a fn or mod declared in {path}"));
+        }
+    }
+    None
+}
+
+/// GitHub-compatible slugs for the ATX headings of a Markdown document,
+/// built without a regex dependency: lowercase, drop punctuation and
+/// symbols, map every whitespace run character to a hyphen.
+fn markdown_heading_slugs(markdown: &str) -> impl Iterator<Item = String> + '_ {
+    markdown.lines().filter_map(|line| {
+        let rest = line.trim_start().strip_prefix('#')?;
+        let text = rest.trim_start_matches('#');
+        let text = text.strip_prefix(char::is_whitespace)?;
+        Some(
+            text.trim()
+                .chars()
+                .flat_map(char::to_lowercase)
+                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || c.is_whitespace())
+                .map(|c| if c.is_whitespace() { '-' } else { c })
+                .collect(),
+        )
+    })
+}
+
+/// Follow inline modules in the referenced file; a different file needs its
+/// own reference. This checks declarations, not their feature-dependent execution.
+fn declares_item(items: &[syn::Item], segments: &[&str]) -> bool {
+    let Some((name, rest)) = segments.split_first() else {
+        return false;
+    };
+    items.iter().any(|item| match item {
+        syn::Item::Fn(function) => rest.is_empty() && function.sig.ident == *name,
+        syn::Item::Mod(module) if module.ident == *name => {
+            rest.is_empty()
+                || module
+                    .content
+                    .as_ref()
+                    .is_some_and(|(_, items)| declares_item(items, rest))
+        }
+        _ => false,
+    })
+}
+
+/// An unqualified reference can name a test inside an inline module, but must
+/// uniquely identify it within the file. Qualified paths match exact modules.
+fn count_named_items(items: &[syn::Item], name: &str) -> usize {
+    items
+        .iter()
+        .map(|item| match item {
+            syn::Item::Fn(function) => usize::from(function.sig.ident == name),
+            syn::Item::Mod(module) => {
+                usize::from(module.ident == name)
+                    + module
+                        .content
+                        .as_ref()
+                        .map_or(0, |(_, items)| count_named_items(items, name))
+            }
+            _ => 0,
+        })
+        .sum()
 }
 
 fn check_ledger_case_links(id: &str, entry: &Value, ledger: &Value) {
@@ -513,6 +702,114 @@ fn architecture_table_rows<'a>(
         .take_while(|line| line.starts_with("| "))
         .skip(2)
         .map(|line| line.strip_prefix("| ").unwrap().strip_suffix(" |").unwrap())
+}
+
+#[test]
+#[should_panic(expected = "names undeclared class turnkey_release")]
+fn the_ledger_audit_rejects_an_undeclared_evidence_class() {
+    check_ledger_evidence(
+        "CO-VAL-02",
+        &json!([{"class": "turnkey_release", "path": "Cargo.toml"}]),
+        &json!({"fixture_contract": "fixture"}),
+    );
+}
+
+#[test]
+fn ledger_references_resolve_every_supported_format() {
+    let valid = [
+        // Bare repo-relative paths, Rust and non-Rust, files and directories.
+        "Cargo.toml",
+        "src/contracts/",
+        "docs/requirements.json",
+        "scripts/test_release_scope.py",
+        "workers/lotus/test_worker.py",
+        "bench/offline/score.py",
+        "spec/decompose-contract.md",
+        "examples/domain_packs/",
+        // Markdown path#heading, including numbered section headings.
+        "spec/decompose-contract.md#equality-rewrite",
+        "docs/architecture.md#2-verified-implementation-baseline",
+        "docs/plans/w12-numeric/RECORD.md#exact-rational-enclosures",
+        // Rust path::test_name, including a module-qualified integration test
+        // and an in-file test module of a library source.
+        "tests/planner_contracts.rs::architecture_ledger_preserves_every_canonical_requirement",
+        "tests/semantic_workers.rs::durable_attempts::recovers_completed_and_uncertain_calls_after_coordinator_exit",
+        "src/executors/sygus/tests.rs::grammar_and_universal_validation_are_separate",
+        // An anchor inside a file also named after the section it documents.
+        "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers",
+    ];
+    for reference in valid {
+        assert_eq!(ledger_reference_error(reference), None, "{reference}");
+    }
+}
+
+#[test]
+fn a_bad_ledger_reference_names_its_requirement_field_and_target() {
+    for (field, reference, reason) in [
+        ("implementation", "src/no_longer_here.rs", "does not exist"),
+        (
+            "acceptance_tests",
+            "tests/absent.rs::a_test",
+            "does not exist",
+        ),
+        (
+            "evidence.path",
+            "docs/architecture.md#no-such-heading",
+            "matches no heading",
+        ),
+    ] {
+        let error = check_ledger_reference("CO-FAKE-01", field, reference).unwrap_err();
+        assert!(error.starts_with(&format!("CO-FAKE-01 {field} reference {reference}: ")));
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn a_ledger_reference_whose_target_does_not_exist_is_reported() {
+    for (reference, problem) in [
+        (
+            "tests/planner_contracts.rs::no_such_test_names_this_behaviour",
+            "is not a fn or mod",
+        ),
+        (
+            "tests/semantic_workers.rs::no_such_module::a_test",
+            "is not a fn or mod",
+        ),
+        // The file exists and so does the fn, but not as a nested item of the
+        // named module of that file.
+        (
+            "tests/planner_contracts.rs::architecture_table_rows::unexpected",
+            "architecture_table_rows",
+        ),
+        ("src/contracts::anything", "not a readable file"),
+        ("", "repo-relative file path"),
+        ("docs/architecture.md#", "repo-relative file path"),
+        ("../README.md", "repo-relative file path"),
+        ("tests/planner_contracts.rs::architecture_ledger_preserves_every_canonical_requirement::", "::-separated item path"),
+    ] {
+        let error = ledger_reference_error(reference)
+            .unwrap_or_else(|| panic!("{reference} should not resolve"));
+        assert!(error.contains(problem), "{reference}: {error}");
+    }
+    let parsed = syn::parse_file(
+        r#"
+        mod other { fn exists() {} }
+        mod requested {
+            // fn missing() {}
+            const TEXT: &str = "fn not_an_item() {}";
+            mod nested { fn exists() {} }
+        }
+        "#,
+    )
+    .unwrap();
+    assert!(declares_item(
+        &parsed.items,
+        &["requested", "nested", "exists"]
+    ));
+    assert!(!declares_item(&parsed.items, &["requested", "exists"]));
+    assert!(!declares_item(&parsed.items, &["requested", "missing"]));
+    assert!(!declares_item(&parsed.items, &["requested", "not_an_item"]));
+    assert_eq!(count_named_items(&parsed.items, "exists"), 2);
 }
 
 #[test]

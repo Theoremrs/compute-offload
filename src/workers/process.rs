@@ -8,16 +8,15 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::child::{self, Managed, SuperviseError};
 use crate::contracts::MAX_CONTROL_BYTES;
-
-const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// An executable and arguments selected by the host. Keep credentials in the
 /// host's inference service. Workers receive only the protocol data.
@@ -42,13 +41,69 @@ impl WorkerCommand {
         self
     }
 
-    pub(super) fn identity(&self) -> String {
+    pub(crate) fn identity(&self) -> String {
         let arguments: Vec<_> = self
             .args
             .iter()
             .map(|argument| argument.as_encoded_bytes())
             .collect();
         crate::graph::stable_hash((self.program.as_os_str().as_encoded_bytes(), arguments))
+    }
+
+    /// Exchange one fixed script for bounded, newline-delimited text. Require
+    /// stdout EOF and a clean exit before interpreting any backend result.
+    pub(crate) fn run_text(&self, script: &str, timeout: Duration) -> WorkerResult<String> {
+        let mut process = self.start(timeout)?;
+        let sent = if script.is_empty() {
+            Ok(())
+        } else {
+            process.send_encoded(script.as_bytes().to_vec())
+        };
+        if matches!(sent, Err(TransportError::Timeout)) {
+            return Err(TransportError::Timeout);
+        }
+        drop(process.writer.take());
+        let mut bytes = Vec::new();
+        while let Some(line) = await_event(&process.reader, process.deadline)?? {
+            if bytes.len() + line.len() + 1 > MAX_CONTROL_BYTES {
+                return Err(TransportError::FrameTooLarge);
+            }
+            bytes.extend_from_slice(&line);
+            bytes.push(b'\n');
+        }
+        // A solver that exits before reading stdin can close the pipe while
+        // we are writing. Prefer its explicit failure status to the write error.
+        process.wait_for_clean_exit()?;
+        sent?;
+        String::from_utf8(bytes)
+            .map_err(|_| TransportError::InvalidFrame("non-UTF-8 output".into()))
+    }
+
+    /// Exchange exactly one JSON frame each way: send an already-encoded
+    /// request, read one reply, then require stdout EOF and a clean exit before
+    /// the reply is returned. A second frame is `UnexpectedOutput`, none is
+    /// `UnexpectedEof`. The caller encodes first with [`encode`], so a request
+    /// that cannot be framed is refused before any process starts.
+    pub(crate) fn exchange<Reply: DeserializeOwned>(
+        &self,
+        frame: Vec<u8>,
+        timeout: Duration,
+    ) -> WorkerResult<Reply> {
+        let mut process = self.start(timeout)?;
+        let sent = process.send_encoded(frame);
+        if matches!(sent, Err(TransportError::Timeout)) {
+            return Err(TransportError::Timeout);
+        }
+        let reply = process.receive();
+        // A worker that exits before reading closes the pipe under the write.
+        // Prefer its explicit failure status to the write error, as run_text does.
+        if let Err(exit @ TransportError::Exit(_)) = reply {
+            return Err(exit);
+        }
+        sent?;
+        let reply = reply?;
+        process.finish()?;
+        Ok(reply)
     }
 
     pub(super) fn start(&self, timeout: Duration) -> Result<WorkerProcess, TransportError> {
@@ -59,7 +114,7 @@ impl WorkerCommand {
             .checked_add(timeout)
             .ok_or(TransportError::InvalidCommand)?;
         remaining(deadline)?;
-        let mut child = WorkerChild(
+        let mut child = Managed::new(
             Command::new(&self.program)
                 .args(&self.args)
                 .env_clear()
@@ -70,8 +125,8 @@ impl WorkerCommand {
                 .map_err(|error| TransportError::Spawn(error.to_string()))?,
         );
         remaining(deadline)?;
-        let stdin = child.0.stdin.take().expect("worker stdin is piped");
-        let stdout = child.0.stdout.take().expect("worker stdout is piped");
+        let stdin = child.stdin().expect("worker stdin is piped");
+        let stdout = child.stdout().expect("worker stdout is piped");
         Ok(WorkerProcess {
             child,
             writer: Some(spawn_writer(stdin)?),
@@ -122,7 +177,7 @@ impl std::error::Error for TransportError {}
 type WorkerResult<T> = Result<T, TransportError>;
 
 pub(super) struct WorkerProcess {
-    child: WorkerChild,
+    child: Managed,
     writer: Option<Sender<WriteRequest>>,
     reader: Receiver<WorkerResult<Option<Vec<u8>>>>,
     deadline: Instant,
@@ -174,7 +229,7 @@ impl WorkerProcess {
     }
 
     fn wait_for_clean_exit(&mut self) -> WorkerResult<()> {
-        let status = wait_for_exit(&mut self.child.0, self.deadline)?;
+        let status = self.child.wait_until(self.deadline).map_err(supervision)?;
         if status.success() {
             Ok(())
         } else {
@@ -184,10 +239,17 @@ impl WorkerProcess {
 }
 
 fn remaining(deadline: Instant) -> WorkerResult<Duration> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|duration| !duration.is_zero())
-        .ok_or(TransportError::Timeout)
+    child::remaining(deadline).map_err(supervision)
+}
+
+/// Map the shared supervision outcome onto the worker protocol's error space.
+/// A deadline stays a deadline, so an overdue worker is never reported as an I/O
+/// failure or a clean exit.
+fn supervision(error: SuperviseError) -> TransportError {
+    match error {
+        SuperviseError::Deadline => TransportError::Timeout,
+        SuperviseError::Io { source, stage } => transport_io(stage, source),
+    }
 }
 
 fn await_event<T>(events: &Receiver<T>, deadline: Instant) -> WorkerResult<T> {
@@ -199,34 +261,6 @@ fn await_event<T>(events: &Receiver<T>, deadline: Instant) -> WorkerResult<T> {
         })?;
     remaining(deadline)?;
     Ok(event)
-}
-
-struct WorkerChild(Child);
-
-impl Drop for WorkerChild {
-    fn drop(&mut self) {
-        if matches!(self.0.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        if self.0.kill().is_ok() {
-            let _ = self.0.wait();
-        } else {
-            let _ = self.0.try_wait();
-        }
-    }
-}
-
-fn wait_for_exit(child: &mut Child, deadline: Instant) -> WorkerResult<ExitStatus> {
-    loop {
-        let remaining = remaining(deadline)?;
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|error| transport_io("wait", error))?
-        {
-            return Ok(status);
-        }
-        thread::sleep(POLL_INTERVAL.min(remaining));
-    }
 }
 
 fn transport_io(stage: &'static str, error: io::Error) -> TransportError {
@@ -298,7 +332,7 @@ fn read_frame(reader: &mut impl BufRead) -> WorkerResult<Option<Vec<u8>>> {
     }
 }
 
-pub(super) fn encode(frame: &impl Serialize) -> WorkerResult<Vec<u8>> {
+pub(crate) fn encode(frame: &impl Serialize) -> WorkerResult<Vec<u8>> {
     let mut output = FrameBuffer::default();
     serde_json::to_writer(&mut output, frame).map_err(|_| {
         if output.overflow {

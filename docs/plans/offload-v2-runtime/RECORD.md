@@ -9,7 +9,7 @@ requirements plus the new runtime and adapter work.
 
 | Slice | Implementation and boundary |
 | --- | --- |
-| Filesystem corpus | [FileCorpus](../../../src/corpus.rs) publishes immutable source and snapshot metadata over content-addressed chunks. Host-issued grants bind reads to the run and snapshot. Metadata pages, byte ranges, whole-source reads and batches have explicit limits. Graph projections retain pointers to source revisions. Historical source revisions remain addressable. |
+| Filesystem corpus | [FileCorpus](../../../src/corpus.rs) publishes immutable source and snapshot metadata over content-addressed chunks. Host-issued grants bind reads to the run and snapshot. Metadata pages, byte ranges, whole-source reads and batches have explicit limits. Exact literal search can recover source text absent from a graph, cites matching byte ranges, and makes no claim outside the requested ranges. Graph projections retain pointers to source revisions. Historical source revisions remain addressable. |
 | Durable synthesis continuation | [FileCheckpointStore](../../../src/resumable/checkpoint.rs) stores versioned run frontiers. An exclusive file lock serializes cross-process advances. Accepted replies and accounting are committed before downstream dispatch. Checkpoint status recovers the latest frontier, final outcome or preserved progress after interruption. Old revisions cannot advance a run again. Synthesis operations may declare an offline Draft 2020-12 schema for reply validation. |
 | Public MCP recovery | [offload-mcp](../../../bins/offload-mcp.rs) uses durable handles when launched with `OFFLOAD_CHECKPOINT_DIR`. Both explicit resume and native sampling retry use the same store. The original `session_id` scopes recovery in the trusted stdio process. Rust hosts supply authenticated scope separately. |
 | Standalone Aries | The optional `aries` feature routes the temporal constraint template to pinned native Aries (`fd5d0d41f66f12060156edcbb224b6c9f4d37176`). The adapter validates assignments independently, reports solver status separately from validation and proof, and exposes typed unavailable when disabled. Theorem consumption remains a downstream gate. |
@@ -112,6 +112,30 @@ provider remain open. The filtered row materialization is supplied by the host.
 Downstream MCP execution, late provider settlement and host-level budget
 restoration remain open.
 
+### Follow-up: one-to-one LOTUS text mapping
+
+The same Rust worker coordinator now admits a bounded `semantic_map` through
+the pinned LOTUS LazyFrame. The public test
+`pinned_lotus_maps_one_to_one_through_the_rust_front_door` uses the locked
+Python 3.12 Linux environment and controlled host inference; it checks four
+brokered calls, mapped row values, lineage, coverage, and durable commitment.
+Protocol fixtures verify no paid dispatch for unsupported operators, and
+refusal for invalid scope, partial coverage, or incorrect result shape. This
+is text mapping only: no one-to-many, aggregation, joins, or calibrated
+quality is implied. Palimpzest remains a filter-only profile.
+
+The integration run passed 18 Rust worker tests and all seven Python LOTUS
+tests. The installed LOTUS map test also passed separately. The real
+Palimpzest worker was not rerun for this change.
+
+The installed LOTUS filter and map tests and the Palimpzest Abacus filter
+test also passed on Linux with the independently locked CPython 3.12
+interpreters and controlled inference. See the
+[installed-worker commands](../../../spec/SPEC-SEMANTIC-WORKER-v1.md#installed-profiles).
+The [manual CI workflow](../../../.github/workflows/semantic-workers.yml)
+defines the same cases separately by worker. This evidence does not qualify
+a live model provider or inference on a real workload.
+
 ## Durable semantic attempts
 
 The public Rust filter API offers a filesystem-backed execution path keyed
@@ -125,13 +149,62 @@ interrupted attempt without repeating provider work.
 committed replay, scoped lookup, changed input, simultaneous requests and
 a coordinator subprocess exiting during its second provider callback. The
 first receipt and the second unresolved reservation survive the exit.
-Attempt-local recovery covers part of W2, W4 and W8. Active-plan revision
-enforcement, cross-attempt budget restoration and provider-side settlement
-remain host integration gates.
+
+### Recovering the enclosing budget
+
+`recovery::reconcile_durable_attempt` reads one scoped journal into the host's
+shared ledger without dispatching. A sealed receipt correlated to the nested
+invocation, operation and model records a settlement once; missing or invalid
+telemetry preserves estimated exposure. The restart test crashes inside the
+second provider callback, restores the enclosing ledger, and proves that
+repeated adoption keeps one settlement and one unresolved charge without
+making either call again. The host must supply trusted records and the original
+pricing basis. Active-plan revision fencing, cancellation across the runtime,
+and discovering provider settlements not present in the journal remain open.
+
+### Host-authorized append
+
+Rust hosts can append a bounded fragment to a current durable synthesis
+checkpoint. The operation DAG is revalidated with the new fragment. Existing
+planned steps, requests, receipts and budget stay attached to the frontier;
+append does not dispatch and old revision handles cannot commit replies. The
+caller uses the newly returned handle to supply the outstanding replies before
+the new fragment runs. Tests exercise changed planner services, stale
+revisions, dependency validation and the absence of duplicate effects. This
+does not grant new worker or source capabilities or replace existing work.
+
+### Overlap at a durable synthesis frontier
+
+While waiting for synthesis replies, a Rust host can call
+`FileCheckpointStore::advance_ready_cpu` to execute a bounded subset of the
+initially ready work. This uses only shipped deterministic in-process arms and
+the run's existing reservations and receipts. Newly ready or appended work,
+live cache and model routes, solvers and host executors stay on the reply path.
+The checkpoint commits progress under the same pending revision, so the
+original handle still accepts the outstanding replies.
+
+`co_run_overlap` exercises readiness and route exclusions, budget admission,
+restart and the original reply identity. A crash before commit may replay
+pure CPU work whose cost was not recorded; a committed receipt is not
+replayed. This API does not implement automatic priority scheduling, resource
+deadlines or an MCP advance tool.
+
+### In-process delegated budget
+
+`DelegationTree` is a host-facing admission primitive. Children narrow their
+ancestry's capabilities and bounds, and all share the same `BudgetLedger`.
+Cancelled calls free a concurrency slot but keep unresolved exposure and
+reserved output. A late receipt settles that attempt once; explicit write-off
+is the host's decision. Oversized receipts report that boundary rather than
+hiding recorded spend. `tests/delegated_budget.rs` covers competing children,
+narrowing, deadline inheritance, receipt mismatch, and late settlement.
+The tree does not persist scope authority or stop already dispatched work;
+the host owns delivery, cancellation and resource leases.
 
 The supplied v2.1 architecture also identifies W9 as an explicit upstream
-integration of Theorem and RustyRedDB equality behavior. W9 still needs
-public adapter and parity evidence for the standalone runtime.
+integration of Theorem and RustyRedDB equality behavior. The later
+[W9 delivery record](../w9-equality/RECORD.md) documents the first expression
+profile and the remaining acceptance gates.
 
 ## PR #2 continuation on Linux
 
@@ -166,14 +239,59 @@ public adapter and parity evidence for the standalone runtime.
 ## Remaining acceptance boundaries
 
 - Durable storage covers recorded synthesis frontiers and committed progress.
-  Provider cancellation, reconciliation for calls dispatched after the last
-  commit, shared recursive budgets, durable cache invalidation, and adaptive
-  replanning remain open. The corpus adapter is filesystem-backed. Rusty Red
-  query integration and live-provider worker qualification remain open.
-  A synthesis result exceeding the checkpoint record limit still needs
-  an artifact-backed recovery path.
+  The filesystem corpus adapter, durable dependency cache, worker exposure
+  recovery and scoped frontier append are covered by separate slices in the
+  ledger. They do not establish combined recovery of arbitrary effects,
+  provider cancellation or general adaptive replanning. The delegated budget
+  contract is not enforced by every host. A synthesis result exceeding the
+  checkpoint record limit still needs an artifact-backed recovery path.
+- RustyRedDB query rewriting is opt-in and guarded by declared semantics.
+  Theorem adoption and live-provider worker qualification remain open.
 - Native Aries is qualified locally. Theorem's live scheduling entry points,
   host leases, rollout and retirement of the embedded adapter are pending.
   The Git-only dependency also remains a crates.io release gate.
 - The remaining v2 work packages and their acceptance gates are retained in
   the ledger.
+
+## Lock lifetime follow-up on Linux
+
+Parallel process tests exposed a transient `AttemptBusy` after the caller had
+already released the attempt. Closing the coordinator's descriptor alone
+allowed a concurrent fork to keep the open file description, and its lock,
+alive until exec. The worker attempt and checkpoint stores now share an
+exclusive guard that explicitly unlocks at the end of its scope. A deterministic
+test duplicates the locked descriptor and reproduces the failure without
+depending on process scheduling. After the fix the new regression and the
+exact-only `semantic_workers`, `durable_runtime`, and `mcp_stdio` suites passed
+(22 passed, 2 installed-worker tests ignored).
+
+## Missing code executor
+
+A regression reproduced a `CodeExec` step completing without a receipt when
+the registry had no host executor. Both runtime paths now emit a typed
+`unavailable` receipt, not a model response. A host-registered executor
+still runs through the existing seam. This is absence reporting, not a
+sandbox qualification or a general execution profile.
+
+## Mathematical capability report
+
+`capabilities::report` distinguishes built-in CP, temporal and equality
+profiles from missing compile-time features, and reports whether an SMT or
+unary synthesis registration was observed. It reads available limits from
+their owner and does not start a backend. A registration is neither proof
+that an executable works nor a claim about supported theories.
+
+## Typed CUE record preparation
+
+`record::prepare` accepts a host-defined record shape and source-labelled
+observations. Two distinct record vocabularies exercise the same typed API
+against CUE 0.17.1. The emitted conjuncts map back to the source statements,
+and their identity changes when the declaration or an observation changes.
+Missing, stated, defaulted, conflicting, and explicitly open values remain
+distinct. A singleton domain or a CUE narrowing is not an observation.
+
+This is a Rust host profile for one record of bounded scalar fields. It does
+not run caller-supplied CUE, check factual truth, encode optimization objectives,
+or provide an MCP operation. The host chooses a trusted executable. The
+evaluation subprocess and output collection have a wall deadline and bounded
+pipe reads, not OS sandbox or hard memory isolation.

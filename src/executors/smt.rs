@@ -5,6 +5,14 @@
 //! User scripts are parsed before execution: only the declaration/definition,
 //! logic, and assertion commands needed by the executor are retained. Solver
 //! options and query commands are always supplied by this module.
+//!
+//! Only a reply the backend actually made becomes an outcome.
+//! [`SmtStatus::Invalid`] is therefore the backend's own rejection of the problem
+//! or of a follow-up, and it always carries the probed version of the solver that
+//! made the reply. A dialogue that closes stdout before the reply it owes -- the
+//! check-sat answer, the model, or the unsat core -- attributes nothing to any
+//! version and is reported as an [`SmtError`] naming what was observed, so a
+//! caller can separate a solver that refused from one that never answered.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -106,6 +114,8 @@ pub enum SmtStatus {
     Unknown,
     Timeout,
     Cancelled,
+    /// The backend answered and rejected the problem or a follow-up reply. A
+    /// reply that never arrived is an [`SmtError`], never this variant.
     Invalid,
 }
 
@@ -116,6 +126,8 @@ pub struct SmtOutcome {
     pub model: Option<Value>,
     pub core: Vec<String>,
     pub backend: String,
+    /// Version of the backend whose own reply this outcome reports, taken from the
+    /// probe. Empty only for a cancelled dialogue, which made no reply.
     pub backend_version: String,
     #[serde(skip)]
     pub cancellation_reason: Option<String>,
@@ -243,7 +255,11 @@ impl fmt::Display for SmtError {
             ),
             Self::Protocol { message } => write!(formatter, "invalid SMT response: {message}"),
             Self::SolverExit { code, stderr } => {
-                write!(formatter, "SMT backend exited with {code:?}: {stderr}")
+                write!(formatter, "SMT backend exited with {code:?}")?;
+                if !stderr.is_empty() {
+                    write!(formatter, ": {stderr}")?;
+                }
+                Ok(())
             }
             Self::Cancelled { reason } => write!(formatter, "SMT execution cancelled: {reason}"),
         }
@@ -569,7 +585,17 @@ pub fn run_dialogue_controlled(
                 }
                 Ok(response) => result.model = Some(parse_model(&response)?),
                 Err(ReadResponseError::Timeout) => result.status = SmtStatus::Timeout,
-                Err(ReadResponseError::Eof) => result.status = SmtStatus::Invalid,
+                // The solver answered `sat`, then closed stdout, so the model never
+                // arrived. That absence is nobody's rejection, and the child is
+                // killed here, so its exit code would report our termination rather
+                // than a fault of the backend's. Name the reply that went missing.
+                Err(ReadResponseError::Eof) => {
+                    terminate_child(&mut child);
+                    let _ = stderr_reader.join();
+                    return Err(SmtError::Protocol {
+                        message: "solver closed stdout before the model reply".to_string(),
+                    });
+                }
                 Err(ReadResponseError::Io(message)) => {
                     terminate_child(&mut child);
                     let _ = stderr_reader.join();
@@ -590,7 +616,15 @@ pub fn run_dialogue_controlled(
                 }
                 Ok(response) => result.core = parse_core(&response, script.assertion_ids())?,
                 Err(ReadResponseError::Timeout) => result.status = SmtStatus::Timeout,
-                Err(ReadResponseError::Eof) => result.status = SmtStatus::Invalid,
+                // As for the model: a core that never arrived is not a rejection,
+                // and the support it would have named stays unattributed.
+                Err(ReadResponseError::Eof) => {
+                    terminate_child(&mut child);
+                    let _ = stderr_reader.join();
+                    return Err(SmtError::Protocol {
+                        message: "solver closed stdout before the unsat core reply".to_string(),
+                    });
+                }
                 Err(ReadResponseError::Io(message)) => {
                     terminate_child(&mut child);
                     let _ = stderr_reader.join();
@@ -612,6 +646,9 @@ pub fn run_dialogue_controlled(
                 Ok(reason) if is_timeout_reason(&reason) => result.status = SmtStatus::Timeout,
                 Ok(_) => {}
                 Err(ReadResponseError::Timeout) => result.status = SmtStatus::Timeout,
+                // The backend already answered `unknown`, which is what this
+                // verdict attributes to. A missing explanation enriches nothing, so
+                // the reply stands rather than becoming a fault.
                 Err(ReadResponseError::Eof) => {}
                 Err(ReadResponseError::Io(message)) => {
                     terminate_child(&mut child);
@@ -678,6 +715,9 @@ pub fn run_dialogue_controlled(
         WaitResult::TimedOut => unreachable!("timeout returned before joining stderr"),
         WaitResult::Cancelled(_) => unreachable!("cancellation returned before joining stderr"),
         WaitResult::Exited(status) if status.success() => Ok(result),
+        // A solver that rejected the problem may also exit nonzero. Its reply is
+        // still its own, so the outcome stays an attributed `invalid` rather than
+        // becoming an exit fault.
         WaitResult::Exited(_status) if result.status == SmtStatus::Invalid => Ok(result),
         WaitResult::Exited(status) => Err(SmtError::SolverExit {
             code: status.code(),
@@ -1127,14 +1167,15 @@ fn finish_early_exit(
         }
     };
     let stderr = join_byte_reader(stderr_reader, "stderr")?;
-    if status.success() || !stderr.is_empty() {
-        Ok(outcome(SmtStatus::Invalid, backend, backend_version))
-    } else {
-        Err(SmtError::SolverExit {
-            code: status.code(),
-            stderr: String::new(),
-        })
-    }
+    // No check-sat reply ever reached us, so the dialogue attributes nothing to
+    // the probed version: whether the process exited cleanly or crashed, its exit
+    // is the observed cause of the missing answer and the only grounded
+    // explanation available. Report it as a fault rather than an `invalid` reply
+    // a caller would have to read as the solver refusing the problem.
+    Err(SmtError::SolverExit {
+        code: status.code(),
+        stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
+    })
 }
 
 struct SolverChild {
@@ -1666,8 +1707,82 @@ mod tests {
         let prepared = prepare_script("(assert true)").unwrap();
         let result = run_dialogue(&fake.config(250, 1), &prepared).unwrap();
         assert_eq!(result.status, SmtStatus::Invalid);
+        // A rejection attributes to the solver that made it, so a caller can tell
+        // this apart from a dialogue that never answered.
+        assert_eq!(result.backend_version, "Z3 version 4.13.3");
         assert!(result.model.is_none());
         assert!(result.core.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_check_sat_answer_is_a_fault_not_an_invalid_reply() {
+        let prepared = prepare_script("(assert true)").unwrap();
+
+        // Exits cleanly without ever answering, so its status says nothing about
+        // the problem and must not be read as a rejection of it.
+        let silent = FakeSolver::new("Z3 version 4.13.3", "", "", Some("no_answer"));
+        let error = run_dialogue(&silent.config(250, 1), &prepared).unwrap_err();
+        assert!(
+            matches!(&error, SmtError::SolverExit { code: Some(0), stderr } if stderr.is_empty()),
+            "{error:?}",
+        );
+        assert_eq!(error.to_string(), "SMT backend exited with Some(0)");
+
+        // The same dialogue after a crash that left a diagnostic: the diagnostic is
+        // the observed cause of the missing answer.
+        let crashed = FakeSolver::new("Z3 version 4.13.3", "", "", Some("crash"));
+        let error = run_dialogue(&crashed.config(250, 1), &prepared).unwrap_err();
+        assert!(
+            matches!(&error, SmtError::SolverExit { code: Some(3), stderr }
+                if stderr == "fake solver crashed"),
+            "{error:?}",
+        );
+        assert_eq!(
+            error.receipt_message(),
+            "SMT backend exited with Some(3): fake solver crashed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_witness_reply_cut_short_is_a_fault_naming_the_reply() {
+        let model = FakeSolver::new(
+            "Z3 version 4.13.3",
+            "sat",
+            "(model (define-fun x () Bool",
+            Some("truncated_witness"),
+        );
+        let prepared = prepare_script("(declare-const x Bool) (assert x)").unwrap();
+        let error = run_dialogue(&model.config(250, 1), &prepared).unwrap_err();
+        assert!(
+            matches!(&error, SmtError::Protocol { message } if message == "solver closed stdout before the model reply"),
+            "{error:?}",
+        );
+
+        let core = FakeSolver::new(
+            "Z3 version 4.13.3",
+            "unsat",
+            "(claim-a",
+            Some("truncated_witness"),
+        );
+        let prepared = prepare_claims(&[
+            SmtClaim {
+                claim_id: "claim-a".to_string(),
+                formula: "true".to_string(),
+            },
+            SmtClaim {
+                claim_id: "claim-b".to_string(),
+                formula: "false".to_string(),
+            },
+        ])
+        .unwrap();
+        let error = run_dialogue(&core.config(250, 1), &prepared).unwrap_err();
+        assert!(
+            matches!(&error, SmtError::Protocol { message }
+                if message == "solver closed stdout before the unsat core reply"),
+            "{error:?}",
+        );
     }
 
     #[test]
@@ -1744,6 +1859,21 @@ mod tests {
             } else {
                 ":"
             };
+            // A solver that closes stdout instead of answering `check-sat`: it
+            // either exits quietly or crashes with a diagnostic, so the exit is
+            // the fixture's own and not one we forced.
+            let no_answer = match behavior {
+                Some("no_answer") => "exit 0",
+                Some("crash") => "printf 'fake solver crashed' >&2 ; exit 3",
+                _ => ":",
+            };
+            // A solver that dies part-way through a witness reply instead of
+            // waiting for `(exit)`.
+            let truncated_witness = if behavior == Some("truncated_witness") {
+                "exit 7"
+            } else {
+                ":"
+            };
             let shell = format!(
                 "#!/bin/sh\n\
                  if [ \"${{1:-}}\" = \"--version\" ]; then\n\
@@ -1755,8 +1885,8 @@ mod tests {
                  while IFS= read -r line; do\n\
                    printf '%s\\n' \"$line\" >> {}\n\
                    case \"$line\" in\n\
-                     '(check-sat)') {} ; printf '%s\\n' {} ;;\n\
-                     '(get-model)'|'(get-unsat-core)'|'(get-info :reason-unknown)') printf '%s\\n' {} ;;\n\
+                     '(check-sat)') {} ; {no_answer} ; printf '%s\\n' {} ;;\n\
+                     '(get-model)'|'(get-unsat-core)'|'(get-info :reason-unknown)') printf '%s\\n' {} ; {truncated_witness} ;;\n\
                      '(exit)') exit 0 ;;\n\
                    esac\n\
                  done\n",

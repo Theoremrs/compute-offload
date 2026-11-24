@@ -1,8 +1,11 @@
-//! Versioned, host-mediated workers for bounded semantic filter fragments.
+//! Versioned, host-mediated workers for bounded semantic filter and map
+//! fragments.
 //!
 //! The host chooses the installed worker, authenticates the input scope, and
 //! owns inference, token estimates and pricing. Executables are trusted
 //! installed adapters. The stdio boundary carries data and brokered calls.
+//! A worker's manifest must advertise the operator a fragment declares before
+//! any row, call or reservation is dispatched.
 
 mod attempt;
 mod inference;
@@ -27,14 +30,17 @@ use crate::graph::stable_hash;
 
 use attempt::LockedAttempt;
 use inference::{InferenceRun, Purpose};
-use process::{encode, WorkerProcess};
+pub(crate) use process::encode;
+use process::WorkerProcess;
 
 const PROTOCOL: u8 = 1;
 const FILTER: &str = "semantic_filter";
+const MAP: &str = "semantic_map";
 const CHAT_CAPABILITY: &str = "inference.chat";
 const MAX_ROWS: usize = 128;
 const MAX_TEXT_BYTES: usize = 32_768;
 const MAX_PREDICATE_BYTES: usize = 4_096;
+const MAX_INSTRUCTION_BYTES: usize = 4_096;
 const MAX_MODELS: usize = 8;
 
 #[derive(Clone, Debug)]
@@ -76,6 +82,10 @@ pub struct FilterRequest {
     pub rows: Vec<FilterRow>,
 }
 
+/// A map materialization is the same bounded, scoped row set a filter uses;
+/// only the declared operator and its parameter differ.
+pub type MapRequest = FilterRequest;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct FilterExecution {
     pub result: ResultEnvelope,
@@ -85,6 +95,9 @@ pub struct FilterExecution {
     pub backend_details: Option<Value>,
     pub error: Option<WorkerError>,
 }
+
+/// A map execution reuses the filter's envelope, calls and diagnostics.
+pub type MapExecution = FilterExecution;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "code", content = "detail", rename_all = "snake_case")]
@@ -101,6 +114,8 @@ pub enum WorkerError {
     Budget(BudgetError),
     InvalidOutput(String),
     EngineFailed(String),
+    /// The worker's manifest omits the operator this plan declares.
+    OperatorUnsupported(String),
     AttemptBusy,
     AttemptConflict,
     AttemptInterrupted,
@@ -126,6 +141,9 @@ impl fmt::Display for WorkerError {
             Self::Budget(error) => error.fmt(f),
             Self::InvalidOutput(detail) => write!(f, "invalid worker output: {detail}"),
             Self::EngineFailed(detail) => write!(f, "semantic worker failed: {detail}"),
+            Self::OperatorUnsupported(operator) => {
+                write!(f, "worker does not advertise the {operator} operator")
+            }
             Self::AttemptBusy => f.write_str("semantic worker attempt is already running"),
             Self::AttemptConflict => f.write_str("semantic worker attempt has a different binding"),
             Self::AttemptInterrupted => {
@@ -166,9 +184,32 @@ pub fn execute_semantic_filter(
     budget: &BudgetLedger,
     inference: &dyn WorkerInference,
 ) -> Result<FilterExecution, WorkerError> {
-    let filter = AdmittedFilter::new(plan, request, profile)?;
-    let attempt = stable_hash((filter.identity, &filter.operation.id, &request.invocation));
-    filter.execute(plan, profile, budget, inference, &attempt, None)
+    let fragment = AdmittedFragment::new(plan, request, profile, FILTER)?;
+    let attempt = stable_hash((
+        fragment.identity,
+        &fragment.operation.id,
+        &request.invocation,
+    ));
+    fragment.execute(plan, profile, budget, inference, &attempt, None)
+}
+
+/// Execute one declared one-operation map fragment. A map transforms every
+/// authorized row, so it is admitted only with full coverage and must return
+/// exactly one value per input row.
+pub fn execute_semantic_map(
+    plan: &ValidatedPlan,
+    request: &MapRequest,
+    profile: &WorkerProfile,
+    budget: &BudgetLedger,
+    inference: &dyn WorkerInference,
+) -> Result<MapExecution, WorkerError> {
+    let fragment = AdmittedFragment::new(plan, request, profile, MAP)?;
+    let attempt = stable_hash((
+        fragment.identity,
+        &fragment.operation.id,
+        &request.invocation,
+    ));
+    fragment.execute(plan, profile, budget, inference, &attempt, None)
 }
 
 /// Execute through a host-private attempt store. After a committed response
@@ -185,18 +226,48 @@ pub fn execute_semantic_filter_durable(
     budget: &BudgetLedger,
     inference: &dyn WorkerInference,
 ) -> Result<FilterExecution, WorkerError> {
-    let filter = AdmittedFilter::new(plan, request, profile)?;
+    let fragment = AdmittedFragment::new(plan, request, profile, FILTER)?;
     let journal = store.lock(scope, plan, request)?;
     if let Some(execution) = journal.admit(plan, request, profile)? {
         return Ok(execution);
     }
     let attempt = stable_hash((
         scope,
-        filter.identity,
-        &filter.operation.id,
+        fragment.identity,
+        &fragment.operation.id,
         &request.invocation,
     ));
-    let execution = filter.execute(plan, profile, budget, inference, &attempt, Some(&journal))?;
+    let execution = fragment.execute(plan, profile, budget, inference, &attempt, Some(&journal))?;
+    plan.validate_result(&execution.result)?;
+    journal.commit(&execution)?;
+    Ok(execution)
+}
+
+/// Execute a map fragment through a host-private attempt store, with the same
+/// recovery and duplicate-refusal guarantees as [`execute_semantic_filter_durable`].
+/// Attempt identity is already scoped by fragment and invocation, so a map
+/// attempt never collides with a filter attempt under the same run.
+pub fn execute_semantic_map_durable(
+    store: &FileWorkerAttemptStore,
+    scope: &str,
+    plan: &ValidatedPlan,
+    request: &MapRequest,
+    profile: &WorkerProfile,
+    budget: &BudgetLedger,
+    inference: &dyn WorkerInference,
+) -> Result<MapExecution, WorkerError> {
+    let fragment = AdmittedFragment::new(plan, request, profile, MAP)?;
+    let journal = store.lock(scope, plan, request)?;
+    if let Some(execution) = journal.admit(plan, request, profile)? {
+        return Ok(execution);
+    }
+    let attempt = stable_hash((
+        scope,
+        fragment.identity,
+        &fragment.operation.id,
+        &request.invocation,
+    ));
+    let execution = fragment.execute(plan, profile, budget, inference, &attempt, Some(&journal))?;
     plan.validate_result(&execution.result)?;
     journal.commit(&execution)?;
     Ok(execution)
@@ -208,20 +279,28 @@ struct FilterParameters {
     predicate: String,
 }
 
-struct AdmittedFilter<'a> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MapParameters {
+    instruction: String,
+}
+
+struct AdmittedFragment<'a> {
     request: &'a FilterRequest,
     operation: &'a LogicalOperation,
     identity: &'a PlanIdentity,
     backend: &'a BackendRef,
-    predicate: String,
+    operator: &'static str,
+    expression: String,
     run_frame: Vec<u8>,
 }
 
-impl<'a> AdmittedFilter<'a> {
+impl<'a> AdmittedFragment<'a> {
     fn new(
         plan: &'a ValidatedPlan,
         request: &'a FilterRequest,
         profile: &WorkerProfile,
+        operator: &'static str,
     ) -> Result<Self, WorkerError> {
         let logical = plan.plan();
         let fragment = logical
@@ -234,7 +313,20 @@ impl<'a> AdmittedFilter<'a> {
                 "fragment backend does not match the installed profile".into(),
             ));
         }
-        let operation = filter_operation(logical, fragment)?;
+        let operation = match operator {
+            FILTER => admitted_operation(
+                logical,
+                fragment,
+                FILTER,
+                &[CoverageScope::Full, CoverageScope::CandidateSubset],
+            )?,
+            MAP => admitted_operation(logical, fragment, MAP, &[CoverageScope::Full])?,
+            _ => {
+                return Err(WorkerError::Unsupported(format!(
+                    "unknown coordinator operator {operator}"
+                )))
+            }
+        };
         validate_profile(profile)?;
         validate_rows(logical, request)?;
         let relation = serde_json::to_value(&request.relation).expect("relation handle serializes");
@@ -244,26 +336,54 @@ impl<'a> AdmittedFilter<'a> {
             ));
         }
         plan.validate_resolved_input(&operation.id, &relation)?;
-        let parameters: FilterParameters = serde_json::from_value(operation.parameters.clone())
-            .map_err(|error| WorkerError::InvalidInput(error.to_string()))?;
-        if parameters.predicate.trim().is_empty()
-            || parameters.predicate.len() > MAX_PREDICATE_BYTES
-        {
-            return Err(WorkerError::InvalidInput(
-                "filter predicate is empty or oversized".into(),
-            ));
-        }
-        let run_frame = encode(&RunFrame::new(
-            request,
-            &parameters.predicate,
-            &profile.models,
-        ))?;
+        let (expression, run_frame) = match operator {
+            FILTER => {
+                let parameters: FilterParameters =
+                    serde_json::from_value(operation.parameters.clone())
+                        .map_err(|error| WorkerError::InvalidInput(error.to_string()))?;
+                if parameters.predicate.trim().is_empty()
+                    || parameters.predicate.len() > MAX_PREDICATE_BYTES
+                {
+                    return Err(WorkerError::InvalidInput(
+                        "filter predicate is empty or oversized".into(),
+                    ));
+                }
+                let run_frame = encode(&RunFrame::new(
+                    request,
+                    FILTER,
+                    &parameters.predicate,
+                    &profile.models,
+                ))?;
+                (parameters.predicate, run_frame)
+            }
+            MAP => {
+                let parameters: MapParameters =
+                    serde_json::from_value(operation.parameters.clone())
+                        .map_err(|error| WorkerError::InvalidInput(error.to_string()))?;
+                if parameters.instruction.trim().is_empty()
+                    || parameters.instruction.len() > MAX_INSTRUCTION_BYTES
+                {
+                    return Err(WorkerError::InvalidInput(
+                        "map instruction is empty or oversized".into(),
+                    ));
+                }
+                let run_frame = encode(&RunFrame::new(
+                    request,
+                    MAP,
+                    &parameters.instruction,
+                    &profile.models,
+                ))?;
+                (parameters.instruction, run_frame)
+            }
+            _ => unreachable!("validated above"),
+        };
         Ok(Self {
             request,
             operation,
             identity: &logical.identity,
             backend: &fragment.backend,
-            predicate: parameters.predicate,
+            operator,
+            expression,
             run_frame,
         })
     }
@@ -306,8 +426,11 @@ impl<'a> AdmittedFilter<'a> {
             .start(profile.timeout)
             .map_err(startup_error)?;
         let hello = worker.receive::<Hello>()?;
-        if hello.kind != "hello" || !hello.manifest.matches(profile) {
+        if hello.kind != "hello" || !hello.manifest.compatible(profile) {
             return Err(WorkerError::IncompatibleManifest);
+        }
+        if !hello.manifest.supports(self.operator) {
+            return Err(WorkerError::OperatorUnsupported(self.operator.to_string()));
         }
         *manifest = Some(hello.manifest);
         worker.send_encoded(run_frame)?;
@@ -333,6 +456,11 @@ impl<'a> AdmittedFilter<'a> {
                     kept_ids,
                     details,
                 } => {
+                    if self.operator != FILTER {
+                        return Err(WorkerError::InvalidOutput(
+                            "a map worker answered with a filter result".into(),
+                        ));
+                    }
                     self.check_invocation(&invocation)?;
                     worker.finish()?;
                     if !self.request.rows.is_empty()
@@ -346,6 +474,30 @@ impl<'a> AdmittedFilter<'a> {
                         ));
                     }
                     return self.check_output(kept_ids, details);
+                }
+                WorkerFrame::Mapped {
+                    invocation,
+                    mappings,
+                    details,
+                } => {
+                    if self.operator != MAP {
+                        return Err(WorkerError::InvalidOutput(
+                            "a filter worker answered with a map result".into(),
+                        ));
+                    }
+                    self.check_invocation(&invocation)?;
+                    worker.finish()?;
+                    if !self.request.rows.is_empty()
+                        && !calls.calls.iter().any(|call| {
+                            call.reservation.kind == crate::budget::SpendKind::SemanticWork
+                                && call.receipt.is_some()
+                        })
+                    {
+                        return Err(WorkerError::InvalidOutput(
+                            "map did not account for any semantic execution".into(),
+                        ));
+                    }
+                    return self.check_map_output(mappings, details);
                 }
                 WorkerFrame::Failed { invocation, reason } => {
                     self.check_invocation(&invocation)?;
@@ -400,6 +552,48 @@ impl<'a> AdmittedFilter<'a> {
             details: Value::Object(details),
         })
     }
+
+    fn check_map_output(
+        &self,
+        mappings: Vec<MappedRow>,
+        details: serde_json::Map<String, Value>,
+    ) -> Result<WorkerResult, WorkerError> {
+        if mappings.len() != self.request.rows.len() {
+            return Err(WorkerError::InvalidOutput(
+                "a map must return exactly one value per input row".into(),
+            ));
+        }
+        let mut matched = Vec::new();
+        let mut lineage = Vec::new();
+        for (row, mapping) in self.request.rows.iter().zip(&mappings) {
+            if row.id != mapping.id {
+                return Err(WorkerError::InvalidOutput(
+                    "map output does not follow the input row order".into(),
+                ));
+            }
+            if mapping.text.len() > MAX_TEXT_BYTES || mapping.text.trim().is_empty() {
+                return Err(WorkerError::InvalidOutput(
+                    "mapped text is empty or oversized".into(),
+                ));
+            }
+            lineage.push(RowLineage {
+                row: row.id.clone(),
+                pointer: format!("/{}", matched.len()),
+                parents: vec![RowRef {
+                    relation: self.request.relation.id.clone(),
+                    snapshot: self.request.relation.snapshot.clone(),
+                    row: row.id.clone(),
+                }],
+                sources: row.sources.clone(),
+            });
+            matched.push(json!({"id": row.id, "text": mapping.text}));
+        }
+        Ok(WorkerResult {
+            rows: Value::Array(matched),
+            lineage,
+            details: Value::Object(details),
+        })
+    }
 }
 
 fn validate_profile(profile: &WorkerProfile) -> Result<(), WorkerError> {
@@ -419,34 +613,32 @@ fn validate_profile(profile: &WorkerProfile) -> Result<(), WorkerError> {
     Ok(())
 }
 
-fn filter_operation<'a>(
+fn admitted_operation<'a>(
     plan: &'a LogicalPlan,
     fragment: &SemanticFragment,
+    operator: &str,
+    coverages: &[CoverageScope],
 ) -> Result<&'a LogicalOperation, WorkerError> {
     let operation = plan
         .operations
         .iter()
         .find(|operation| fragment.operations.contains(&operation.id))
-        .ok_or_else(|| WorkerError::Unsupported("fragment contains no filter".into()))?;
+        .ok_or_else(|| WorkerError::Unsupported(format!("fragment contains no {operator}")))?;
     let capability = CapabilityId::new(CHAT_CAPABILITY).expect("valid builtin capability");
     if fragment.operations.len() != 1
         || !fragment.materialized_outputs.contains(&operation.id)
         || operation.operator.namespace.as_str() != "compute_offload"
-        || operation.operator.name.as_str() != FILTER
+        || operation.operator.name.as_str() != operator
         || operation.operator.version.get() != 1
         || operation.output_shape != OutputShape::Rows
         || operation.effect != EffectClass::ScopedRead
         || !operation.dependencies.is_empty()
         || operation.capabilities != BTreeSet::from([capability])
-        || !matches!(
-            operation.coverage,
-            CoverageScope::Full | CoverageScope::CandidateSubset
-        )
+        || !coverages.contains(&operation.coverage)
     {
-        return Err(WorkerError::Unsupported(
-            "expected one materialized scoped semantic_filter v1 over a declared input relation"
-                .into(),
-        ));
+        return Err(WorkerError::Unsupported(format!(
+            "expected one materialized scoped {operator} v1 over a declared input relation"
+        )));
     }
     if matches!(operation.quality, QualityPolicy::Require { .. }) {
         return Err(WorkerError::Unsupported(
@@ -489,16 +681,19 @@ struct Hello {
 }
 
 impl WorkerManifest {
-    fn matches(&self, profile: &WorkerProfile) -> bool {
+    fn compatible(&self, profile: &WorkerProfile) -> bool {
         self.protocol == PROTOCOL
             && self.backend == profile.backend.id
             && self.backend_version == profile.backend.version
             && self.adapter_version == "1"
             && !self.library_version.is_empty()
-            && self.operators.contains(FILTER)
             && (1..=MAX_MODELS).contains(&self.min_models)
             && self.max_models <= MAX_MODELS
             && (self.min_models..=self.max_models).contains(&profile.models.len())
+    }
+
+    fn supports(&self, operator: &str) -> bool {
+        self.operators.contains(operator)
     }
 }
 
@@ -515,19 +710,31 @@ struct RunFrame<'a> {
     protocol: u8,
     invocation: &'a InvocationId,
     operator: &'static str,
-    predicate: &'a str,
     rows: Vec<WireRow<'a>>,
     models: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    predicate: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instruction: Option<&'a str>,
 }
 
 impl<'a> RunFrame<'a> {
-    fn new(request: &'a FilterRequest, predicate: &'a str, models: &'a [WorkerModel]) -> Self {
+    fn new(
+        request: &'a FilterRequest,
+        operator: &'static str,
+        expression: &'a str,
+        models: &'a [WorkerModel],
+    ) -> Self {
+        let (predicate, instruction) = if operator == MAP {
+            (None, Some(expression))
+        } else {
+            (Some(expression), None)
+        };
         Self {
             kind: "run",
             protocol: PROTOCOL,
             invocation: &request.invocation,
-            operator: FILTER,
-            predicate,
+            operator,
             rows: request
                 .rows
                 .iter()
@@ -537,8 +744,17 @@ impl<'a> RunFrame<'a> {
                 })
                 .collect(),
             models: models.iter().map(|model| model.alias.as_str()).collect(),
+            predicate,
+            instruction,
         }
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct MappedRow {
+    id: RowId,
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -552,6 +768,11 @@ enum WorkerFrame {
     Result {
         invocation: InvocationId,
         kept_ids: Vec<RowId>,
+        details: serde_json::Map<String, Value>,
+    },
+    Mapped {
+        invocation: InvocationId,
+        mappings: Vec<MappedRow>,
         details: serde_json::Map<String, Value>,
     },
     Failed {
@@ -594,7 +815,7 @@ fn startup_error(error: TransportError) -> WorkerError {
     }
 }
 
-impl AdmittedFilter<'_> {
+impl AdmittedFragment<'_> {
     fn report(
         &self,
         plan: &ValidatedPlan,
@@ -648,7 +869,7 @@ impl AdmittedFilter<'_> {
         let digest = stable_hash((
             &result,
             &self.request.fragment,
-            stable_hash((&self.request.relation, &self.request.rows, &self.predicate)),
+            stable_hash((&self.request.relation, &self.request.rows, &self.expression)),
             manifest,
             calls,
             details,
@@ -667,6 +888,7 @@ impl AdmittedFilter<'_> {
         let reason = error.to_string();
         let outcome = match error {
             WorkerError::IncompatibleManifest
+            | WorkerError::OperatorUnsupported(_)
             | WorkerError::Unavailable(_)
             | WorkerError::InferenceRejected(_)
             | WorkerError::Budget(_) => ResultOutcome::Blocked { reason },

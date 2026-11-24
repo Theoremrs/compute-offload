@@ -151,7 +151,7 @@ pub struct Recalibration {
 pub fn recalibrate(previous_version: u64, samples: &[CalibrationSample]) -> Recalibration {
     Recalibration {
         version: previous_version + 1,
-        sample_count: samples.len(),
+        sample_count: samples.iter().filter(|sample| sample.is_usable()).count(),
         calibrator: IsotonicCalibrator::fit(samples),
     }
 }
@@ -279,5 +279,79 @@ mod tests {
             weight: 1.0,
         }];
         assert!(samples_from_receipts(&[cpu], &outcomes).is_empty());
+    }
+
+    #[test]
+    fn isotonic_refit_pools_tied_scores_before_enforcing_monotonicity() {
+        let failure = CalibrationSample {
+            raw_score: 0.8,
+            observed_success: false,
+            weight: 1.0,
+        };
+        let success = CalibrationSample {
+            observed_success: true,
+            weight: 3.0,
+            ..failure.clone()
+        };
+        let prior = CalibrationSample {
+            raw_score: 0.7,
+            ..failure.clone()
+        };
+        let forward = IsotonicCalibrator::fit(&[
+            prior.clone(),
+            CalibrationSample {
+                observed_success: true,
+                ..prior.clone()
+            },
+            failure.clone(),
+            success.clone(),
+        ]);
+        let reverse = IsotonicCalibrator::fit(&[
+            success,
+            failure,
+            CalibrationSample {
+                observed_success: true,
+                ..prior.clone()
+            },
+            prior,
+        ]);
+        assert_eq!(forward, reverse);
+        assert_eq!(forward.points.len(), 2);
+        assert_eq!(forward.predict(0.7), 0.5);
+        assert_eq!(forward.predict(0.8), 0.75);
+    }
+
+    #[test]
+    fn calibration_ignores_nonfinite_samples_and_never_promotes_nonfinite_scores() {
+        let sample = |raw_score, weight, observed_success| CalibrationSample {
+            raw_score,
+            weight,
+            observed_success,
+        };
+        let calibrator = IsotonicCalibrator::fit(&[
+            sample(0.8, f64::MAX, false),
+            sample(0.8, f64::MAX, true),
+            sample(0.8, f64::INFINITY, true),
+            sample(f64::NAN, 1.0, true),
+        ]);
+        assert_eq!(calibrator.predict(0.8), 0.5);
+        assert_eq!(calibrator.predict(f64::NAN), 0.0);
+        let router = CascadeRouter {
+            calibrator,
+            ..Default::default()
+        };
+        assert_eq!(
+            router
+                .route(
+                    &[
+                        candidate("invalid", f64::NAN, 1.0),
+                        candidate("valid", 0.8, 5.0)
+                    ],
+                    0.0
+                )
+                .unwrap()
+                .selected_model_id,
+            "valid"
+        );
     }
 }

@@ -136,3 +136,21 @@ missing `/Volumes/BuildCache` path and was not used.
 W2 corpus/durable runtime (scoped handles, real process restart with injected
 services, dependency invalidation) and W3 native Aries parity, then W4 real
 LOTUS/Palimpzest workers against these contracts.
+
+## Follow-up: cache admission in both runtimes
+
+Two regressions reproduced treating a binding template as a cache identity and
+starting synthesis even though the plan selected a fresh replay. A template
+does not bind current producer values or evidence, so the runtime only plans
+in-memory reuse for operations without upstream inputs. Both execution modes
+recheck freshness at dispatch. A selected replay with no fresh evidence reports
+`cache_unavailable` without reusing stale data or authorizing new execution.
+Materialized dependency identities are a separate follow-up.
+
+## Graph verification is structural
+
+Missing, empty or malformed obligations are unresolved, not a passing graph
+check. A well-formed check only establishes presence or absence of current nodes
+and edges. Its digest binds the checked obligations and the supplied snapshot
+contents; a tombstoned endpoint cannot support an edge. The executor labels this
+structural validation, not factual entailment, and leaves CPU time unobserved.

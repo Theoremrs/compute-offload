@@ -1,0 +1,39 @@
+name: Installed semantic worker qualification
+
+on:
+  workflow_dispatch:
+
+jobs:
+  installed-worker:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - worker: lotus
+            interpreter: OFFLOAD_LOTUS_PYTHON
+            test_filter: pinned_lotus
+          - worker: palimpzest
+            interpreter: OFFLOAD_PALIMPZEST_PYTHON
+            test_filter: pinned_abacus
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Qualify the locked worker with controlled host inference
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/semantic-python
+          WORKER: ${{ matrix.worker }}
+          INTERPRETER_VAR: ${{ matrix.interpreter }}
+          TEST_FILTER: ${{ matrix.test_filter }}
+        run: |
+          uv sync --locked --project "workers/$WORKER" --python 3.12
+          env "$INTERPRETER_VAR=$UV_PROJECT_ENVIRONMENT/bin/python" \
+            cargo test --locked --no-default-features --test semantic_workers -- \
+            --ignored --test-threads=1 "$TEST_FILTER"

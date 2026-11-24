@@ -11,7 +11,7 @@ use crate::{CostEstimate, ExecutorKind, Operation, OperationKind};
 
 /// The original reachability program remains a consumer-owned text pack. It is
 /// not one of the ten fixed substrate rules, so the shared Runtime evaluates it.
-const REACHABILITY_RULES: &str = r#"
+pub(crate) const REACHABILITY_RULES: &str = r#"
 (relation edge (String String))
 (relation path (String String))
 (rule ((edge x y)) ((path x y)) :name "offload-reachability-base")

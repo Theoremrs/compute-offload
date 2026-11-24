@@ -1,0 +1,104 @@
+{
+  "split_id": "t17-synthetic-heldout-a",
+  "notes": "Tiny synthetic held-out sets for the offline scorer. The instance text lives in the route fixtures, not here: only the sealed judgements matter to scoring. Six instances cover supported answers, a correct abstention, a contradictory-source instance, an instance needing no candidate, and citation detail.",
+  "instances": [
+    {
+      "instance_id": "ins-0001",
+      "expected_outcome": "supported",
+      "gold_candidates": [
+        "cand-alpha",
+        "cand-beta"
+      ],
+      "gold_answers": [
+        {
+          "answer_id": "ans-fit",
+          "citations": [
+            "src-report@r3"
+          ]
+        }
+      ],
+      "gold_sources": [
+        "src-report@r3"
+      ]
+    },
+    {
+      "instance_id": "ins-0002",
+      "expected_outcome": "supported",
+      "gold_candidates": [
+        "cand-gamma"
+      ],
+      "gold_answers": [
+        {
+          "answer_id": "ans-pair",
+          "citations": [
+            "src-letter@r1",
+            "src-form@r2"
+          ]
+        }
+      ],
+      "gold_sources": [
+        "src-letter@r1",
+        "src-form@r2"
+      ]
+    },
+    {
+      "instance_id": "ins-0003",
+      "expected_outcome": "insufficient_evidence",
+      "gold_candidates": [
+        "cand-delta"
+      ],
+      "gold_answers": [],
+      "gold_sources": [
+        "src-note@r1"
+      ]
+    },
+    {
+      "instance_id": "ins-0004",
+      "expected_outcome": "supported",
+      "gold_candidates": [],
+      "gold_answers": [
+        {
+          "answer_id": "ans-date",
+          "citations": [
+            "src-export@r9"
+          ]
+        }
+      ],
+      "gold_sources": [
+        "src-export@r9"
+      ]
+    },
+    {
+      "instance_id": "ins-0005",
+      "expected_outcome": "contradictory",
+      "gold_candidates": [
+        "cand-epsilon",
+        "cand-zeta",
+        "cand-eta"
+      ],
+      "gold_answers": [],
+      "gold_sources": [
+        "src-a@r1",
+        "src-b@r2"
+      ]
+    },
+    {
+      "instance_id": "ins-0006",
+      "expected_outcome": "supported",
+      "gold_candidates": [
+        "cand-theta"
+      ],
+      "gold_answers": [
+        {
+          "answer_id": "ans-org",
+          "citations": [
+            "src-dir@r4"
+          ]
+        }
+      ],
+      "gold_sources": [
+        "src-dir@r4"
+      ]
+    }
+  ]
+}

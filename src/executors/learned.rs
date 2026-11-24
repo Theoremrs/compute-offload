@@ -185,13 +185,13 @@ impl LearnedRegistry {
             version,
             CostEstimate {
                 latency_ms: elapsed_ms,
-                cpu_ms: elapsed_ms,
                 quality: fitness,
                 ..CostEstimate::default()
             },
             output.value,
             fitness,
-        );
+        )
+        .with_unobserved_cpu();
         let feedback = crate::feedback::LearnedFeedback {
             operation_id: op.operation_id.clone(),
             executor_id: executor_id.clone(),
@@ -226,12 +226,14 @@ fn validate_parameters(id: &str, count: u64, domain: LearnedDomain) -> Result<()
 pub struct PlannerRuntime {
     pub registry: LearnedRegistry,
     pub calibrator: Arc<dyn Calibrator>,
+    pub counters: crate::context::TokenCounters,
 }
 impl Default for PlannerRuntime {
     fn default() -> Self {
         Self {
             registry: LearnedRegistry::default(),
             calibrator: Arc::new(DefaultCalibrator::default()),
+            counters: crate::context::TokenCounters::default(),
         }
     }
 }
@@ -239,6 +241,7 @@ impl std::fmt::Debug for PlannerRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PlannerRuntime")
             .field("registry", &self.registry)
+            .field("counters", &self.counters)
             .finish_non_exhaustive()
     }
 }

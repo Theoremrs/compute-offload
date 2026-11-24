@@ -22,5 +22,8 @@ toml = "0.8"
 # font for the chart text; the bitmap backend needs no display.
 plotters = { version = "0.3", default-features = false, features = ["bitmap_backend", "bitmap_encoder", "line_series", "ttf"] }
 
+[dev-dependencies]
+tempfile = "3.27"
+
 # Own workspace root: the parent compute-offload is a separate workspace.
 [workspace]
