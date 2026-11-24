@@ -15,7 +15,7 @@ and resumes the plan with the reply.
 Rust 1.96.1 or newer, with no API keys or model:
 
 ```sh
-git clone https://github.com/Travis-Gilbert/compute-offload
+git clone https://github.com/Theoremrs/compute-offload
 cd compute-offload
 cargo run --example mixed_workload
 ```
@@ -57,6 +57,13 @@ Exact facts:
 failing_services: [{"error_rate":7.2,"service":"payments"},{"error_rate":5.6,"service":"search"}]
 transitive_dependency_pairs: 22
 ```
+
+## Versioned builds
+
+[Release builds](docs/releasing.md) package `offload-mcp` for Linux x86_64 and
+macOS ARM64, plus a pinned source archive with manifests, checksums, and the
+requirements scope report. Tagged builds create draft prereleases; they do not
+publish to crates.io or deploy services.
 
 ## Benchmark
 
