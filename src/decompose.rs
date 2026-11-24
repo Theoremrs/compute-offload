@@ -154,105 +154,141 @@ pub enum DecomposeError {
 /// validates is guaranteed to topologically order in the planner without the
 /// reorder fallback firing.
 pub fn validate_operation_dag(value: &Value) -> Result<Vec<Operation>, DecomposeError> {
-    let object = value.as_object().ok_or(DecomposeError::NotAnObject)?;
-    let operations_value = object
-        .get("operations")
-        .ok_or(DecomposeError::MissingOperations)?;
-    let array = operations_value
-        .as_array()
-        .ok_or(DecomposeError::OperationsNotArray)?;
-    if array.is_empty() {
-        return Err(DecomposeError::EmptyOperations);
-    }
-
+    let array = operation_array(value)?;
     let mut operations = Vec::with_capacity(array.len());
     let mut ids = BTreeSet::new();
     for (index, raw) in array.iter().enumerate() {
-        let op_object = raw
-            .as_object()
-            .ok_or_else(|| DecomposeError::InvalidOperation {
-                index,
-                reason: "operation must be an object".to_string(),
-            })?;
-
-        let kind_str = op_object
-            .get("kind")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DecomposeError::InvalidOperation {
-                index,
-                reason: "missing string field 'kind'".to_string(),
-            })?;
-        // The enum's own serde is the single source of truth for valid kinds.
-        if serde_json::from_value::<OperationKind>(Value::String(kind_str.to_string())).is_err() {
-            return Err(DecomposeError::UnknownKind {
-                index,
-                kind: kind_str.to_string(),
-            });
-        }
-
-        let operation_id = op_object
-            .get("operation_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .ok_or(DecomposeError::MissingOperationId { index })?
-            .to_string();
-
-        if let Some(floor) = op_object.get("quality_floor").and_then(Value::as_f64) {
-            if !(0.0..=1.0).contains(&floor) {
-                return Err(DecomposeError::QualityFloorOutOfRange {
-                    operation_id,
-                    floor,
-                });
-            }
-        }
-
-        let operation: Operation =
-            serde_json::from_value(raw.clone()).map_err(|e| DecomposeError::InvalidOperation {
-                index,
-                reason: e.to_string(),
-            })?;
-        validate_binding_shapes(&operation.input_key, "").map_err(|(pointer, reason)| {
-            DecomposeError::InvalidBinding {
-                operation_id: operation_id.clone(),
-                pointer,
-                reason,
-            }
-        })?;
-
+        let (operation_id, operation) = validate_operation(index, raw)?;
         if !ids.insert(operation_id.clone()) {
             return Err(DecomposeError::DuplicateOperationId { operation_id });
         }
         operations.push(operation);
     }
-
-    for operation in &operations {
-        for dependency in &operation.dependencies {
-            if !ids.contains(dependency) {
-                return Err(DecomposeError::UnknownDependency {
-                    operation_id: operation.operation_id.clone(),
-                    dependency: dependency.clone(),
-                });
-            }
-        }
-    }
-
+    check_dependencies(&operations, &ids)?;
     for operation in &mut operations {
-        let mut dependencies: BTreeSet<String> = operation.dependencies.iter().cloned().collect();
-        for target in collect_binding_targets(&operation.input_key) {
-            if !ids.contains(&target) {
-                return Err(DecomposeError::UnknownBindingTarget {
-                    operation_id: operation.operation_id.clone(),
-                    target,
-                });
-            }
-            dependencies.insert(target);
-        }
-        operation.dependencies = dependencies.into_iter().collect();
+        derive_binding_dependencies(operation, &ids)?;
     }
-
     detect_cycle(&operations)?;
     Ok(operations)
+}
+
+fn operation_array(value: &Value) -> Result<&Vec<Value>, DecomposeError> {
+    let object = value.as_object().ok_or(DecomposeError::NotAnObject)?;
+    let array = object
+        .get("operations")
+        .ok_or(DecomposeError::MissingOperations)?
+        .as_array()
+        .ok_or(DecomposeError::OperationsNotArray)?;
+    if array.is_empty() {
+        return Err(DecomposeError::EmptyOperations);
+    }
+    Ok(array)
+}
+
+/// Validate one emitted operation, returning its trimmed id and typed form.
+fn validate_operation(index: usize, raw: &Value) -> Result<(String, Operation), DecomposeError> {
+    let op_object = raw
+        .as_object()
+        .ok_or_else(|| DecomposeError::InvalidOperation {
+            index,
+            reason: "operation must be an object".to_string(),
+        })?;
+    check_kind(index, op_object)?;
+    let operation_id = op_object
+        .get("operation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or(DecomposeError::MissingOperationId { index })?
+        .to_string();
+    check_quality_floor(op_object, &operation_id)?;
+    let operation: Operation =
+        serde_json::from_value(raw.clone()).map_err(|e| DecomposeError::InvalidOperation {
+            index,
+            reason: e.to_string(),
+        })?;
+    validate_binding_shapes(&operation.input_key, "").map_err(|(pointer, reason)| {
+        DecomposeError::InvalidBinding {
+            operation_id: operation_id.clone(),
+            pointer,
+            reason,
+        }
+    })?;
+    Ok((operation_id, operation))
+}
+
+fn check_kind(
+    index: usize,
+    op_object: &serde_json::Map<String, Value>,
+) -> Result<(), DecomposeError> {
+    let kind_str = op_object
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DecomposeError::InvalidOperation {
+            index,
+            reason: "missing string field 'kind'".to_string(),
+        })?;
+    // The enum's own serde is the single source of truth for valid kinds.
+    if serde_json::from_value::<OperationKind>(Value::String(kind_str.to_string())).is_err() {
+        return Err(DecomposeError::UnknownKind {
+            index,
+            kind: kind_str.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn check_quality_floor(
+    op_object: &serde_json::Map<String, Value>,
+    operation_id: &str,
+) -> Result<(), DecomposeError> {
+    match op_object.get("quality_floor").and_then(Value::as_f64) {
+        Some(floor) if !(0.0..=1.0).contains(&floor) => {
+            Err(DecomposeError::QualityFloorOutOfRange {
+                operation_id: operation_id.to_string(),
+                floor,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_dependencies(
+    operations: &[Operation],
+    ids: &BTreeSet<String>,
+) -> Result<(), DecomposeError> {
+    for operation in operations {
+        if let Some(dependency) = operation
+            .dependencies
+            .iter()
+            .find(|dependency| !ids.contains(*dependency))
+        {
+            return Err(DecomposeError::UnknownDependency {
+                operation_id: operation.operation_id.clone(),
+                dependency: dependency.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Every binding derives a dependency edge; the result is sorted and unique.
+fn derive_binding_dependencies(
+    operation: &mut Operation,
+    ids: &BTreeSet<String>,
+) -> Result<(), DecomposeError> {
+    let mut dependencies: BTreeSet<String> = operation.dependencies.iter().cloned().collect();
+    for target in collect_binding_targets(&operation.input_key) {
+        if !ids.contains(&target) {
+            return Err(DecomposeError::UnknownBindingTarget {
+                operation_id: operation.operation_id.clone(),
+                target,
+            });
+        }
+        dependencies.insert(target);
+    }
+    operation.dependencies = dependencies.into_iter().collect();
+    Ok(())
 }
 
 fn escape_pointer_segment(segment: &str) -> String {
@@ -265,53 +301,39 @@ pub(crate) fn validate_binding_shapes(
 ) -> Result<(), (String, String)> {
     match value {
         Value::Object(object) if object.contains_key("$from") => {
-            if object.len() != 2 || !object.contains_key("path") {
-                return Err((
-                    pointer.to_string(),
-                    "binding objects must contain exactly '$from' and 'path'".to_string(),
-                ));
-            }
-            if object
-                .get("$from")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|target| !target.is_empty())
-                .is_none()
-            {
-                return Err((
-                    pointer.to_string(),
-                    "'$from' must be a non-empty string".to_string(),
-                ));
-            }
-            let Some(path) = object.get("path").and_then(Value::as_str) else {
-                return Err((
-                    pointer.to_string(),
-                    "'path' must be a string containing an RFC 6901 JSON Pointer".to_string(),
-                ));
-            };
-            if !path.is_empty() && !path.starts_with('/') {
-                return Err((
-                    pointer.to_string(),
-                    "non-empty binding paths must start with '/' per RFC 6901".to_string(),
-                ));
-            }
-            Ok(())
+            validate_binding(object).map_err(|reason| (pointer.to_string(), reason.to_string()))
         }
-        Value::Object(object) => {
-            for (key, child) in object {
-                let child_pointer = format!("{pointer}/{}", escape_pointer_segment(key));
-                validate_binding_shapes(child, &child_pointer)?;
-            }
-            Ok(())
-        }
-        Value::Array(array) => {
-            for (index, child) in array.iter().enumerate() {
-                validate_binding_shapes(child, &format!("{pointer}/{index}"))?;
-            }
-            Ok(())
-        }
+        Value::Object(object) => object.iter().try_for_each(|(key, child)| {
+            validate_binding_shapes(child, &format!("{pointer}/{}", escape_pointer_segment(key)))
+        }),
+        Value::Array(array) => array.iter().enumerate().try_for_each(|(index, child)| {
+            validate_binding_shapes(child, &format!("{pointer}/{index}"))
+        }),
         _ => Ok(()),
     }
+}
+
+/// A binding object's own shape, or why it is not one.
+fn validate_binding(object: &serde_json::Map<String, Value>) -> Result<(), &'static str> {
+    if object.len() != 2 || !object.contains_key("path") {
+        return Err("binding objects must contain exactly '$from' and 'path'");
+    }
+    if object
+        .get("$from")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|target| !target.is_empty())
+        .is_none()
+    {
+        return Err("'$from' must be a non-empty string");
+    }
+    let Some(path) = object.get("path").and_then(Value::as_str) else {
+        return Err("'path' must be a string containing an RFC 6901 JSON Pointer");
+    };
+    if !path.is_empty() && !path.starts_with('/') {
+        return Err("non-empty binding paths must start with '/' per RFC 6901");
+    }
+    Ok(())
 }
 
 /// Kahn topological pass used only for cycle detection.
