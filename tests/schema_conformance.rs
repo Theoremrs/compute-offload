@@ -7,11 +7,11 @@
 
 use serde_json::{json, Value};
 
-use compute_offload::executors::execute_operations;
+use compute_offload::executors::{execute_operations, ExecutionReceipt};
 use compute_offload::graph::{EdgeRecord, GraphSnapshot, NodeRecord};
 use compute_offload::{
-    verify_claims_against_graph, CascadeRouter, ClaimCheck, CostEstimate, ModelCandidate,
-    Operation, OperationKind, OperationPlanner, PlannerConfig,
+    verify_claims_against_graph, CascadeRouter, ClaimCheck, CostEstimate, ExecutorKind,
+    ModelCandidate, Operation, OperationKind, OperationPlanner, PlannerConfig,
 };
 
 fn validate(schema_src: &str, name: &str, instance: &Value) {
@@ -48,6 +48,42 @@ fn snapshot() -> GraphSnapshot {
             NodeRecord::new("b", ["N"], json!({})),
         ],
         edges: vec![EdgeRecord::new("ab", "a", "LINKS", "b", json!({}))],
+    }
+}
+
+#[test]
+fn theorem_context_kinds_keep_distinct_wire_names() {
+    for (kind, name) in [
+        (OperationKind::ContextQuery, "context_query"),
+        (OperationKind::ContextRecall, "context_recall"),
+    ] {
+        let op = Operation::new(name, kind.clone());
+        let wire = serde_json::to_value(&op).unwrap();
+        assert_eq!(wire["kind"], name);
+        assert_eq!(
+            serde_json::from_value::<Operation>(wire.clone())
+                .unwrap()
+                .kind,
+            kind
+        );
+        validate(schema!("operation"), name, &wire);
+        validate(
+            schema!("operation_dag"),
+            name,
+            &json!({"operations": [wire]}),
+        );
+        let receipt = ExecutionReceipt::finalize_with_model(
+            &op,
+            ExecutorKind::CpuAffordance,
+            None,
+            CostEstimate::default(),
+            Value::Null,
+        );
+        validate(
+            schema!("execution_receipt"),
+            name,
+            &serde_json::to_value(receipt).unwrap(),
+        );
     }
 }
 

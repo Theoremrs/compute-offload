@@ -35,7 +35,7 @@ use compute_offload::resumable::checkpoint::{
 };
 use compute_offload::resumable::{
     execute_until_synthesis_with, resume_plan_with, schema_constrained_synthesis_ids,
-    ExecutionFailure, ExecutionOutcome, PendingSynthesis, SynthesisResult,
+    ExecutionFailure, ExecutionOutcome, PendingSynthesis, ResumeError, SynthesisResult,
 };
 use compute_offload::{
     plan_from_json, CalibrationSample, OffloadLedger, Operation, OperationPlanner, PlannerConfig,
@@ -119,17 +119,16 @@ fn verified_state(token: &str) -> Result<&str, String> {
         .strip_prefix(SIGNED_STATE_PREFIX)
         .and_then(|rest| rest.split_once(':'))
         .ok_or_else(refused)?;
-    let tag = (tag.len() == 64)
-        .then(|| {
-            (0..32)
-                .map(|at| u8::from_str_radix(&tag[2 * at..2 * at + 2], 16).ok())
-                .collect::<Option<Vec<u8>>>()
-        })
-        .flatten()
-        .ok_or_else(refused)?;
+    if tag.len() != 64 || !tag.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(refused());
+    }
+    let mut decoded = [0; 32];
+    for (at, byte) in decoded.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&tag[2 * at..2 * at + 2], 16).map_err(|_| refused())?;
+    }
     let mut mac = state_mac(key);
     mac.update(state.as_bytes());
-    mac.verify_slice(&tag).map_err(|_| refused())?;
+    mac.verify_slice(&decoded).map_err(|_| refused())?;
     Ok(state)
 }
 
@@ -456,6 +455,7 @@ enum ToolDispatch {
     Pending(PendingSynthesis),
     Failed(Box<ExecutionFailure>),
     CheckpointRejected(CheckpointError),
+    ResumeRejected(ResumeError),
 }
 
 fn complete<T: serde::Serialize>(value: T) -> Result<ToolDispatch, String> {
@@ -511,13 +511,18 @@ fn legacy_resume(
         effective_arguments["session_id"] = json!(session_id);
     }
     let registry = execution_registry()?;
-    let outcome = resume_plan_with(
+    let outcome = match resume_plan_with(
         verified_state(request_state)?,
         results,
         &registry,
         &OperationPlanner::new(PlannerConfig::default()),
-    )
-    .map_err(|error| error.to_string())?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(error @ ResumeError::RejectedMetering { .. }) => {
+            return Ok(ToolDispatch::ResumeRejected(error));
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     pending_sessions().lock().unwrap().remove(&state_key);
     dispatch_execution(&effective_arguments, outcome)
 }
@@ -1267,6 +1272,11 @@ pub fn handle_request(request: &Value) -> Option<Value> {
                     }))
                 }
                 Ok(ToolDispatch::CheckpointRejected(error)) => Ok(json!({
+                    "content": [{ "type": "text", "text": error.to_string() }],
+                    "structuredContent": { "error": error },
+                    "isError": true
+                })),
+                Ok(ToolDispatch::ResumeRejected(error)) => Ok(json!({
                     "content": [{ "type": "text", "text": error.to_string() }],
                     "structuredContent": { "error": error },
                     "isError": true

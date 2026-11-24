@@ -238,9 +238,16 @@ the scope grant from host policy when reopening it. Checkpoint directories
 contain plans, prompts, and result data and inherit the host's retention policy.
 
 Set `interpretation.synthesis_output_schema` on a synthesis operation to validate
-its reply with an offline JSON Schema Draft 2020-12 validator. The legacy MCP
-tool validates `results[].output`. Native retry validates the corresponding
-sampling response object.
+its output with an offline JSON Schema Draft 2020-12 validator. Learned
+synthesis validates its value before it can bind or be handed off; a refusal
+still accounts for the work. The legacy MCP tool validates `results[].output`.
+Native retry validates the corresponding sampling response object.
+
+When a budgeted external reply is rejected for invalid metering, the
+`rejected_metering` error carries `detail.accounting_evidence` with the
+reservation ID and the reported meters. A durable MCP error nests the resume
+error under the checkpoint's `reply` error. These reports are not settlements;
+the original pending request can still accept a corrected reply.
 
 ## Hold a synthesis prompt limit over MCP
 

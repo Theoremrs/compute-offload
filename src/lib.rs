@@ -82,6 +82,10 @@ pub enum OffloadAxis {
 #[serde(rename_all = "snake_case")]
 pub enum OperationKind {
     PredicateFilter,
+    /// Theorem-owned query; preserved as a distinct portable cost-history key.
+    ContextQuery,
+    /// Theorem-owned recall; preserved as a distinct portable cost-history key.
+    ContextRecall,
     DatalogDerivation,
     ProbabilisticReliability,
     ConstraintCheck,
@@ -110,7 +114,9 @@ pub enum OperationKind {
 impl OperationKind {
     pub fn primary_axis(&self) -> OffloadAxis {
         match self {
-            Self::PredicateFilter => OffloadAxis::PredicatePushdown,
+            Self::PredicateFilter | Self::ContextQuery | Self::ContextRecall => {
+                OffloadAxis::PredicatePushdown
+            }
             Self::NeuralSynthesis => OffloadAxis::ModelCascade,
             Self::VerificationCheck => OffloadAxis::VerificationOffload,
             Self::CodeSynthesisSurrogate => OffloadAxis::ComputationReuse,
@@ -1934,6 +1940,7 @@ fn cpu_affordance_id(operation: &Operation) -> Option<&'static str> {
             executors::temporal::ARIES_AVAILABLE.then_some("constraint.temporal")
         }
         OperationKind::ConstraintOptimize => cfg!(feature = "cp").then_some("constraint.optimize"),
+        OperationKind::ContextQuery | OperationKind::ContextRecall => None,
         OperationKind::CodeSynthesisSurrogate => None,
         OperationKind::NeuralSynthesis => None,
         OperationKind::CodeExec => None,

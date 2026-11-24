@@ -21,6 +21,8 @@
     "kind": {
       "enum": [
         "predicate_filter",
+        "context_query",
+        "context_recall",
         "datalog_derivation",
         "probabilistic_reliability",
         "constraint_check",

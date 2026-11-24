@@ -22,7 +22,10 @@ CO-EVID-01/04/05). Aries migration and real LOTUS workers stay in W3/W4.
 - Cache entries store the producing receipt's evidence/quality/coverage and a
   key over interpretation dependencies; a hit reuses them verbatim.
 - One budget ledger owns reservations; dispatch reserves, receipts reconcile
-  once, cancellation leaves in-flight exposure visible.
+  once, cancellation leaves in-flight exposure visible. If a dispatched receipt
+  is rejected, the hold stays unresolved and the error receipt preserves the
+  reported meters and reservation identity as unverified recovery evidence,
+  not settled spend or a bindable result.
 
 ## Action log
 
