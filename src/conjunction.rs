@@ -1378,6 +1378,9 @@ mod tests {
     #[test]
     fn reply_statuses_and_transport_failures_stay_typed() {
         let reply = |fields: Value| replying(&fields);
+        // A replying worker gets an allowance no loaded host will spend; only the
+        // worker that never replies is held to a short one.
+        let ample = Duration::from_secs(20);
         let cases = [
             (
                 reply(json!({"protocol": CONTRACT, "status": "unsupported", "detail": "no"})),
@@ -1422,7 +1425,7 @@ mod tests {
                 Some(TransportError::Exit(Some(3))),
             ),
             (
-                "exec /bin/sleep 5".to_string(),
+                "exec /bin/sleep 30".to_string(),
                 "no probability assessed: the worker exceeded its 300 ms allowance before \
                  returning a value",
                 Some(TransportError::Timeout),
@@ -1430,11 +1433,13 @@ mod tests {
         ];
         for (then, expected, transport) in cases {
             let (_directory, backend) = worker(&then);
+            let allowance = if transport == Some(TransportError::Timeout) {
+                Duration::from_millis(300)
+            } else {
+                ample
+            };
             let error = backend
-                .assess(
-                    &fixture(Dependency::SharedLatent),
-                    Duration::from_millis(300),
-                )
+                .assess(&fixture(Dependency::SharedLatent), allowance)
                 .expect_err(expected);
             assert!(
                 error.to_string().starts_with(expected),
