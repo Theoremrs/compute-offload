@@ -1765,4 +1765,219 @@ mod tests {
             Err(Refusal::Unavailable(message)) if message.starts_with("spawn: ")
         ));
     }
+
+    fn refusal(spec: &RecordSpec, observations: &[Observation]) -> String {
+        match admit(spec, observations) {
+            Err(Refusal::Invalid(message)) => message,
+            other => panic!("expected an admission refusal, got {other:?}"),
+        }
+    }
+
+    fn only(kind: FieldType, default: Option<Value>) -> RecordSpec {
+        RecordSpec {
+            label: "only".into(),
+            fields: vec![field("only", kind, true, default)],
+        }
+    }
+
+    #[test]
+    fn admission_names_every_declaration_refusal() {
+        let mut unlabeled = booking();
+        unlabeled.label = "if".into();
+        let empty = RecordSpec {
+            label: "empty".into(),
+            fields: vec![],
+        };
+        let mut crowded = booking();
+        crowded.fields = (0..=MAX_FIELDS)
+            .map(|index| field(&format!("f{index}"), FieldType::Flag, true, None))
+            .collect();
+        let named = |name: &str| RecordSpec {
+            label: "named".into(),
+            fields: vec![field(name, FieldType::Flag, true, None)],
+        };
+        let mut twice = booking();
+        twice
+            .fields
+            .push(field("cpu", FieldType::Flag, false, None));
+        let members = |of: Vec<String>| only(FieldType::Enumeration { of }, None);
+        let cases = [
+            (
+                unlabeled,
+                "the record label must be an identifier".to_string(),
+            ),
+            (empty, format!("a record needs 1..={MAX_FIELDS} fields")),
+            (crowded, format!("a record needs 1..={MAX_FIELDS} fields")),
+            (
+                named("9lives"),
+                "field `9lives` is not an admitted name".into(),
+            ),
+            (twice, "field `cpu` is declared twice".into()),
+            (
+                only(FieldType::Integral { min: 2, max: 1 }, None),
+                "field `only` has an inverted bound".into(),
+            ),
+            (
+                only(
+                    FieldType::Float {
+                        min: f64::NAN,
+                        max: 1.0,
+                    },
+                    None,
+                ),
+                "field `only` requires finite ordered bounds".into(),
+            ),
+            (
+                only(
+                    FieldType::Float {
+                        min: 0.0,
+                        max: f64::INFINITY,
+                    },
+                    None,
+                ),
+                "field `only` requires finite ordered bounds".into(),
+            ),
+            (
+                only(FieldType::Float { min: 1.0, max: 0.5 }, None),
+                "field `only` requires finite ordered bounds".into(),
+            ),
+            (
+                members(vec![]),
+                format!("field `only` needs 1..={MAX_MEMBERS} members"),
+            ),
+            (
+                members((0..=MAX_MEMBERS).map(|index| format!("m{index}")).collect()),
+                format!("field `only` needs 1..={MAX_MEMBERS} members"),
+            ),
+            (
+                members(vec!["x".repeat(MAX_MEMBER_BYTES + 1)]),
+                format!("field `only` has a member exceeding {MAX_MEMBER_BYTES} bytes"),
+            ),
+            (
+                members(vec!["a".into(), "a".into()]),
+                "field `only` repeats an enumeration member".into(),
+            ),
+            (
+                only(FieldType::Flag, Some(json!(1))),
+                "field `only` default needs a JSON bool".into(),
+            ),
+        ];
+        for (spec, expected) in cases {
+            assert_eq!(refusal(&spec, &[]), expected);
+        }
+    }
+
+    #[test]
+    fn admission_accepts_every_declaration_at_its_bounds() {
+        let full = RecordSpec {
+            label: "full".into(),
+            fields: (0..MAX_FIELDS)
+                .map(|index| field(&format!("f{index}"), FieldType::Flag, true, None))
+                .collect(),
+        };
+        let widest = only(
+            FieldType::Enumeration {
+                of: (0..MAX_MEMBERS)
+                    .map(|index| format!("{index}{}", "x".repeat(MAX_MEMBER_BYTES - 1)))
+                    .collect(),
+            },
+            None,
+        );
+        for spec in [
+            full,
+            widest,
+            only(FieldType::Integral { min: 3, max: 3 }, Some(json!(3))),
+            only(FieldType::Float { min: 0.5, max: 0.5 }, Some(json!(0.5))),
+        ] {
+            assert_eq!(admit(&spec, &[]), Ok(()), "{spec:?}");
+        }
+    }
+
+    #[test]
+    fn admission_names_every_observation_refusal() {
+        let spec = booking();
+        let mut unbounded = stated("s1", "cpu", json!(8));
+        unbounded.source_id = "s".repeat(129);
+        let mut silent = stated("s1", "cpu", json!(8));
+        silent.statement = " \t".into();
+        let mut verbose = stated("s1", "cpu", json!(8));
+        verbose.statement = "x".repeat(513);
+        let cases = [
+            (
+                vec![stated("", "cpu", json!(8))],
+                "every observation needs a bounded source id".to_string(),
+            ),
+            (
+                vec![unbounded],
+                "every observation needs a bounded source id".into(),
+            ),
+            (
+                vec![silent],
+                "observation from `s1` needs 1..=512 bytes of source text".into(),
+            ),
+            (
+                vec![verbose],
+                "observation from `s1` needs 1..=512 bytes of source text".into(),
+            ),
+            (
+                vec![stated("s1", "gpu", json!(1))],
+                "`gpu` is not a declared field; preparation cannot invent an undeclared fact"
+                    .into(),
+            ),
+            (
+                vec![stated("s1", "cpu", json!("eight"))],
+                "field `cpu` stated value needs a JSON integer".into(),
+            ),
+            (
+                vec![open("s1", "region", vec![json!("us")])],
+                format!("field `region` must leave 2..={MAX_MEMBERS} values open"),
+            ),
+            (
+                vec![open("s1", "region", vec![json!("us"); MAX_MEMBERS + 1])],
+                format!("field `region` must leave 2..={MAX_MEMBERS} values open"),
+            ),
+            (
+                vec![open(
+                    "s1",
+                    "region",
+                    vec![json!("us"), json!("eu"), json!("us")],
+                )],
+                "field `region` repeats an alternative".into(),
+            ),
+            (
+                vec![open("s1", "region", vec![json!("us"), json!("mars")])],
+                "field `region` alternative needs a declared enumeration member".into(),
+            ),
+            (
+                vec![stated("s1", "cpu", json!(8)); MAX_OBSERVATIONS + 1],
+                format!("at most {MAX_OBSERVATIONS} observations"),
+            ),
+        ];
+        for (observations, expected) in cases {
+            assert_eq!(refusal(&spec, &observations), expected);
+        }
+    }
+
+    #[test]
+    fn admission_accepts_every_observation_at_its_bounds() {
+        let spec = only(
+            FieldType::Enumeration {
+                of: (0..MAX_MEMBERS).map(|index| format!("m{index}")).collect(),
+            },
+            None,
+        );
+        let mut longest = stated(&"s".repeat(128), "only", json!("m0"));
+        longest.statement = "x".repeat(512);
+        let widest = open(
+            "s2",
+            "only",
+            (0..MAX_MEMBERS)
+                .map(|index| json!(format!("m{index}")))
+                .collect(),
+        );
+        let pair = open("s3", "only", vec![json!("m0"), json!("m1")]);
+        let mut many = vec![longest, widest, pair];
+        many.resize(MAX_OBSERVATIONS, stated("s4", "only", json!("m1")));
+        assert_eq!(admit(&spec, &many), Ok(()));
+    }
 }
