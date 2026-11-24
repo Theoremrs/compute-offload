@@ -577,14 +577,18 @@ impl<'a> PackModel<'a> {
                 checked_i32("items.cost", item.cost).map(|cost| decision.scaled(cost))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let tag = solver.new_constraint_tag();
-        let _ = solver
-            .add_constraint(pumpkin_solver::less_than_or_equals(
-                budget_terms,
-                bounds.budget,
-                tag,
-            ))
-            .post();
+        // With no items the budget bounds nothing, and Pumpkin refuses a
+        // linear constraint over no variables.
+        if !budget_terms.is_empty() {
+            let tag = solver.new_constraint_tag();
+            let _ = solver
+                .add_constraint(pumpkin_solver::less_than_or_equals(
+                    budget_terms,
+                    bounds.budget,
+                    tag,
+                ))
+                .post();
+        }
 
         let mut objective_terms = decisions
             .iter()
@@ -3059,5 +3063,24 @@ mod tests {
                 r#"{"constraint_slack":{"constraints":[{"id":"capacity:p","kind":"less_than_or_equal","lhs":1,"rhs":1,"slack":0},{"id":"capacity:q","kind":"less_than_or_equal","lhs":1,"rhs":1,"slack":0},{"id":"capacity:r","kind":"less_than_or_equal","lhs":1,"rhs":1,"slack":0},{"id":"element_value:t1","kind":"equality","lhs":5,"rhs":5,"slack":0},{"id":"element_value:t2","kind":"equality","lhs":6,"rhs":6,"slack":0},{"id":"element_value:t3","kind":"equality","lhs":0,"rhs":0,"slack":0},{"id":"forbidden:t3:q","kind":"less_than_or_equal","lhs":0,"rhs":0,"slack":1},{"id":"objective_definition","kind":"equality","lhs":11,"rhs":11,"slack":0},{"id":"selection:t1","kind":"equality","lhs":0,"rhs":0,"slack":0},{"id":"selection:t2","kind":"equality","lhs":1,"rhs":1,"slack":0},{"id":"selection:t3","kind":"equality","lhs":2,"rhs":2,"slack":0}]},"objective":{"decimal":"0.011","kind":"value","scale_factor":1000,"scaled":11},"solution":{"assignments":[{"agent_id":"p","task_id":"t1","value_scaled":5},{"agent_id":"q","task_id":"t2","value_scaled":6},{"agent_id":"r","task_id":"t3","value_scaled":0}]},"status":"optimal","work_units":30}"#
             )
         );
+    }
+
+    #[test]
+    fn an_empty_pack_is_the_proved_empty_optimum_for_any_budget() {
+        for budget in [0, 5] {
+            let outcome = ConstraintOptimizeExecutor::default()
+                .optimise(ConstraintOptimizeInput::Pack(PackProblem {
+                    items: vec![],
+                    budget,
+                }))
+                .expect("an empty pack is solvable");
+            assert_eq!(outcome.status, CpStatus::Optimal, "{outcome:?}");
+            assert_eq!(
+                outcome.solution,
+                json!({"chosen": [], "used_budget": 0, "remaining_budget": budget})
+            );
+            assert_eq!(outcome.objective, Some(scaled_objective(0)));
+            assert!(outcome.proof.is_some(), "{outcome:?}");
+        }
     }
 }
