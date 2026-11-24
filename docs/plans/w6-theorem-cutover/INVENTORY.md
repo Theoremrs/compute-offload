@@ -66,7 +66,52 @@ building dependencies. It did not establish even the embedded build baseline.
 
 Qualify scheduling first with Aries enabled explicitly, then run the real
 receiver and context boundaries against the same pin before retiring either
-path. No shadow run, host lockfile change, or deployment has been performed.
+path. No host shadow run, host lockfile change, or deployment has been performed.
+
+## Read-only scheduling shadow
+
+[`temporal::shadow::compare`](../../../src/executors/temporal/shadow.rs) is the
+standalone half of the scheduling shadow. The host solves one
+`TemporalProblem` with its active (embedded) scheduler and with the standalone
+pin. Solving is pure, so neither run dispatches, leases or commits anything,
+and only the active side's schedule may be admitted. The host then passes both
+serialized receipts to `compare`. Receipts cross as JSON because the two pins'
+Rust types are distinct. A searched schedule is read from `solution.tasks`, or
+from `incumbent.tasks`, which is where the candidate pin puts a limit-stopped
+candidate.
+
+`compare` re-validates each offered schedule with `validate_schedule` rather
+than trusting either solver. Two valid schedules with the same status and
+makespan agree, even if their assignments differ, because a makespan problem
+can have several optima. The report says whether the assignments were also
+identical. The run diverges in any of these cases:
+
+- the two status words differ;
+- the two validated makespans differ;
+- a schedule fails validation, including a stated makespan the intervals
+  contradict;
+- a receipt lacks the schedule shape.
+
+Each divergence is listed separately. Latency is reported for both sides and
+is never a divergence. Two `infeasible` answers agree. Aries attaches no
+certificate to either, so their agreement is only agreement.
+
+`tests/schedule_shadow.rs` writes receipts out in the wire shape, so the
+comparison is checked without Aries. One `aries`-gated case compares two real
+runs through `execute_operations`. On macOS the suite passed under the default,
+`aries` and exact-only feature sets. `crapper` scored every function at CRAP
+6 or below with full line coverage, `mutator` killed all 5 mutants, and
+`dryer` found no duplication in the temporal module.
+
+The comparison is not yet the host shadow. Theorem still has to:
+
+- call it from `schedule_promoted_plan_joint` beside the active run;
+- record the report without admitting the shadow's schedule;
+- run that against the candidate pin with `aries` enabled.
+
+Rollback over compatible checkpoint state, identifying the active
+implementation, a context-path shadow, and shim retirement conditions remain
+open under `CO-MIG-03`.
 
 ## Evidence and next gates
 

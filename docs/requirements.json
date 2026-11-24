@@ -3110,11 +3110,19 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "shadow runs compare pure/read-only work or replay recorded effects, without duplicating external actions; rollout identifies the active implementation, rollback uses compatible state, and compatibility shims have a defined retirement condition.",
+      "status": "partial",
+      "implementation": ["src/executors/temporal/shadow.rs"],
+      "acceptance_tests": [
+        "tests/schedule_shadow.rs::different_assignments_with_the_same_valid_makespan_agree",
+        "tests/schedule_shadow.rs::a_schedule_that_fails_independent_validation_never_agrees",
+        "tests/schedule_shadow.rs::a_longer_valid_schedule_is_a_makespan_divergence",
+        "tests/schedule_shadow.rs::a_receipt_that_is_not_a_schedule_receipt_is_malformed_not_a_verdict",
+        "tests/schedule_shadow.rs::two_real_runs_of_one_problem_agree"
+      ],
+      "evidence": [
+        {"class": "fixture_contract", "path": "docs/plans/w6-theorem-cutover/INVENTORY.md#read-only-scheduling-shadow"}
+      ],
+      "remaining": "The standalone half of a scheduling shadow exists: a pure comparison that re-validates both receipts' schedules for one problem and dispatches nothing. No host shadow has run. Identifying the active implementation in rollout, rollback over compatible checkpoint state, a context-path shadow, and retirement conditions for compatibility shims remain open.",
       "next_gate": "W6 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T18"

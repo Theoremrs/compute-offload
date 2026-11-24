@@ -18,6 +18,7 @@ use crate::{CostEstimate, ExecutorKind, Operation, OperationKind};
 
 #[cfg(feature = "aries")]
 mod native;
+pub mod shadow;
 
 pub const ARIES_REVISION: &str = "fd5d0d41f66f12060156edcbb224b6c9f4d37176";
 pub const ARIES_AVAILABLE: bool = cfg!(feature = "aries");
