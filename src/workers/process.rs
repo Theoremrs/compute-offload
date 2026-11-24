@@ -541,6 +541,19 @@ if IFS= read -r unwanted; then exit 3; fi"#,
                 .run_text("", TEST_TIMEOUT),
             Err(TransportError::FrameTooLarge)
         );
+        // 256 lines of 4095 bytes and their newlines fill MAX_CONTROL_BYTES
+        // exactly; one more byte on the last line is refused.
+        let full = script(
+            "awk 'BEGIN { line = sprintf(\"%4095s\", \"\"); for (i = 0; i < 256; i++) print line }'",
+        )
+        .run_text("", TEST_TIMEOUT)
+        .expect("output of exactly the limit is accepted");
+        assert_eq!(full.len(), MAX_CONTROL_BYTES);
+        assert_eq!(
+            script("awk 'BEGIN { line = sprintf(\"%4095s\", \"\"); for (i = 0; i < 255; i++) print line; print line \" \" }'")
+                .run_text("", TEST_TIMEOUT),
+            Err(TransportError::FrameTooLarge)
+        );
         assert_eq!(
             script("printf '\\377\\n'").run_text("", TEST_TIMEOUT),
             Err(TransportError::InvalidFrame("non-UTF-8 output".into()))
