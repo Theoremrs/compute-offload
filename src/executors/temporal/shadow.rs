@@ -10,18 +10,22 @@
 //! A makespan problem can have several optima, so two valid schedules with the
 //! same status and makespan agree even when their assignments differ. A
 //! schedule that fails validation, or a receipt that does not have the schedule
-//! shape, never agrees. Latency is observed for both sides but is never a
-//! divergence: the two pins are not expected to cost the same.
+//! shape, diverges. A refusal, failure or unresolved search without a schedule
+//! is inconclusive, not agreement. Latency is reported but never compared.
 //!
 //! Receipts are read as JSON because the two sides may come from different
 //! revisions of this crate, whose Rust types are distinct. A searched schedule
-//! is read from `output.solution.tasks`, or from `output.incumbent.tasks` where a
-//! revision moves a limit-stopped candidate there.
+//! is read from `output.solution.tasks`, or from `output.incumbent.tasks` for
+//! a limit-stopped candidate on revisions that store it there.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{validate_schedule, Assignments, CpError, TemporalProblem};
+use super::{
+    validate_schedule, Assignments, CpError, CpErrorCode, ObjectiveUnit, SolverFidelity,
+    SolverTermination, TemporalProblem,
+};
+use crate::OperationKind;
 
 /// Which of the two compared receipts a finding is about.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -37,6 +41,8 @@ pub enum Side {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Observation {
     pub status: Option<String>,
+    /// The reported stop or legacy error classification, if available.
+    pub termination: Option<SolverTermination>,
     pub makespan: Option<u64>,
     pub latency_ms: Option<f64>,
 }
@@ -55,16 +61,20 @@ pub enum Divergence {
     Malformed { side: Side, reason: String },
 }
 
+/// Whether the two receipts support a comparison.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Verdict {
-    /// Same status, and any schedules validated with the same makespan.
+    /// Matching infeasibility verdicts, or valid schedules with the same status and makespan.
     Agree {
-        identical_assignments: bool,
+        /// `None` for infeasibility: there were no assignments to compare.
+        identical_assignments: Option<bool>,
     },
-    Diverge {
-        divergences: Vec<Divergence>,
-    },
+    /// At least one receipt was malformed, a schedule was invalid, or two comparable results differ.
+    Diverge { divergences: Vec<Divergence> },
+    /// The receipts were well-formed, but at least one had no comparable result.
+    Inconclusive,
 }
 
 /// The comparison of one shadow run, suitable for recording beside the
@@ -77,35 +87,21 @@ pub struct ScheduleShadow {
 }
 
 /// Compare two serialized schedule receipts (each an `ExecutionReceipt` as
-/// JSON) for the same problem. Pure: it reads, validates and reports.
+/// JSON). The caller pairs receipts from runs of the same problem and supplies
+/// that problem for independent validation. No solving or dispatch occurs.
 #[must_use]
 pub fn compare(problem: &TemporalProblem, primary: &Value, shadow: &Value) -> ScheduleShadow {
-    let mut divergences = Vec::new();
-    let primary_schedule = checked_schedule(problem, primary, Side::Primary, &mut divergences);
-    let shadow_schedule = checked_schedule(problem, shadow, Side::Shadow, &mut divergences);
-    let (primary, shadow) = (observe(primary), observe(shadow));
-    if let (Some(first), Some(second)) = (&primary.status, &shadow.status) {
-        if first != second {
-            divergences.push(Divergence::Status {
-                primary: first.clone(),
-                shadow: second.clone(),
-            });
-        }
-    }
-    if let (Some((_, first)), Some((_, second))) = (&primary_schedule, &shadow_schedule) {
-        if first != second {
-            divergences.push(Divergence::Makespan {
-                primary: *first,
-                shadow: *second,
-            });
-        }
-    }
-    let verdict = if divergences.is_empty() {
-        Verdict::Agree {
-            identical_assignments: primary_schedule == shadow_schedule,
-        }
-    } else {
-        Verdict::Diverge { divergences }
+    let (primary, left) = check_receipt(problem, primary, Side::Primary);
+    let (shadow, right) = check_receipt(problem, shadow, Side::Shadow);
+    let verdict = match (left, right) {
+        (Err(left), Err(right)) => Verdict::Diverge {
+            divergences: vec![left, right],
+        },
+        (Err(error), _) | (_, Err(error)) => Verdict::Diverge {
+            divergences: vec![error],
+        },
+        (Ok(Some(left)), Ok(Some(right))) => compare_results(&left, &right),
+        _ => Verdict::Inconclusive,
     };
     ScheduleShadow {
         primary,
@@ -114,57 +110,211 @@ pub fn compare(problem: &TemporalProblem, primary: &Value, shadow: &Value) -> Sc
     }
 }
 
-fn observe(receipt: &Value) -> Observation {
-    let output = &receipt["output"];
-    Observation {
-        status: output["status"].as_str().map(String::from),
-        makespan: output["objective"]["makespan"].as_u64(),
-        latency_ms: receipt["cost"]["latency_ms"].as_f64(),
+#[derive(Deserialize)]
+struct WireReceipt {
+    kind: OperationKind,
+    output: WireOutput,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Optimal,
+    Feasible,
+    Infeasible,
+    Unknown,
+    Invalid,
+    Unavailable,
+}
+
+impl Status {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Optimal => "optimal",
+            Self::Feasible => "feasible",
+            Self::Infeasible => "infeasible",
+            Self::Unknown => "unknown",
+            Self::Invalid => "invalid",
+            Self::Unavailable => "unavailable",
+        }
     }
 }
 
-/// The receipt's schedule once it has passed independent validation, or `None`
-/// when it offers none or the offered one is rejected (recorded in `found`).
-fn checked_schedule(
+#[derive(Deserialize)]
+struct WireOutput {
+    template: Option<String>,
+    backend: Option<WireBackend>,
+    status: Status,
+    objective: Option<WireObjective>,
+    solution: WireSolution,
+    incumbent: Option<WireSolution>,
+    solver_fidelity: Option<SolverFidelity>,
+    error: Option<WireError>,
+}
+
+#[derive(Deserialize)]
+struct WireBackend {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct WireObjective {
+    makespan: u64,
+}
+
+#[derive(Deserialize)]
+struct WireSolution {
+    tasks: Option<Assignments>,
+}
+
+#[derive(Deserialize)]
+struct WireError {
+    code: CpErrorCode,
+}
+
+struct Schedule {
+    assignments: Assignments,
+    makespan: u64,
+}
+
+struct ComparableResult {
+    status: Status,
+    schedule: Option<Schedule>,
+}
+
+fn check_receipt(
     problem: &TemporalProblem,
     receipt: &Value,
     side: Side,
-    found: &mut Vec<Divergence>,
-) -> Option<(Assignments, u64)> {
-    let (assignments, makespan) = match offered_schedule(&receipt["output"]) {
-        Ok(Some(schedule)) => schedule,
-        Ok(None) => return None,
-        Err(reason) => {
-            found.push(Divergence::Malformed { side, reason });
-            return None;
-        }
+) -> (Observation, Result<Option<ComparableResult>, Divergence>) {
+    // Telemetry can still show what a rejected receipt claimed. Only the typed,
+    // validated projection below drives the verdict.
+    let output = &receipt["output"];
+    let mut observation = Observation {
+        status: output["status"].as_str().map(String::from),
+        termination: None,
+        makespan: output["objective"]["makespan"].as_u64(),
+        latency_ms: receipt["cost"]["latency_ms"].as_f64(),
     };
-    match validate_schedule(problem, &assignments, makespan) {
-        Ok(()) => Some((assignments, makespan)),
-        Err(error) => {
-            found.push(Divergence::Invalid { side, error });
-            None
+    let result = WireReceipt::deserialize(receipt)
+        .map_err(|error| Divergence::Malformed {
+            side,
+            reason: error.to_string(),
+        })
+        .and_then(|wire| {
+            observation.termination = wire
+                .output
+                .solver_fidelity
+                .map(|fidelity| fidelity.termination);
+            wire.check(problem, side, &mut observation)
+        });
+    (observation, result)
+}
+
+impl WireReceipt {
+    fn check(
+        self,
+        problem: &TemporalProblem,
+        side: Side,
+        observation: &mut Observation,
+    ) -> Result<Option<ComparableResult>, Divergence> {
+        let malformed = |reason: &str| Divergence::Malformed {
+            side,
+            reason: reason.into(),
+        };
+        let output = self.output;
+        // The embedded executor omitted the template on errors and used
+        // `invalid` even for adapter failures. Accept only its Aries error form.
+        let legacy_error = output.template.is_none()
+            && output.status == Status::Invalid
+            && output.solver_fidelity.is_none()
+            && output
+                .backend
+                .as_ref()
+                .is_some_and(|backend| backend.id == "aries")
+            && output.error.is_some();
+        if self.kind != OperationKind::ConstraintOptimize
+            || (output.template.as_deref() != Some("temporal") && !legacy_error)
+        {
+            return Err(malformed("expected a temporal constraint receipt"));
         }
+        if legacy_error {
+            observation.termination = output
+                .error
+                .as_ref()
+                .map(|error| SolverFidelity::for_error(error.code).termination);
+        }
+
+        let status = output.status;
+        let has_candidate = matches!(status, Status::Optimal | Status::Feasible);
+        if let Some(fidelity) = output.solver_fidelity {
+            let expected = SolverFidelity::searched(
+                fidelity.termination,
+                has_candidate,
+                fidelity.residuals,
+                fidelity.certificate,
+                ObjectiveUnit::RelativeTime,
+            );
+            if fidelity != expected || fidelity.status_word() != status.word() {
+                return Err(malformed(
+                    "solver fidelity does not match the temporal status",
+                ));
+            }
+        }
+        let incumbent = output.incumbent.and_then(|solution| solution.tasks);
+        let schedule = match (status, output.solution.tasks, incumbent, output.objective) {
+            (Status::Optimal | Status::Feasible, Some(assignments), None, Some(objective))
+            | (Status::Feasible, None, Some(assignments), Some(objective))
+                if output.error.is_none() =>
+            {
+                validate_schedule(problem, &assignments, objective.makespan)
+                    .map_err(|error| Divergence::Invalid { side, error })?;
+                Some(Schedule {
+                    assignments,
+                    makespan: objective.makespan,
+                })
+            }
+            (Status::Infeasible, None, None, None) if output.error.is_none() => None,
+            (Status::Unknown | Status::Invalid | Status::Unavailable, None, None, None) => {
+                return Ok(None);
+            }
+            _ => {
+                return Err(malformed(
+                    "schedule payload does not match the temporal status",
+                ))
+            }
+        };
+        Ok(Some(ComparableResult { status, schedule }))
     }
 }
 
-/// Only `optimal` and `feasible` offer a schedule; every other status word is
-/// an answer without one.
-fn offered_schedule(output: &Value) -> Result<Option<(Assignments, u64)>, String> {
-    let status = output["status"]
-        .as_str()
-        .ok_or("the receipt has no status word")?;
-    if !matches!(status, "optimal" | "feasible") {
-        return Ok(None);
+fn compare_results(primary: &ComparableResult, shadow: &ComparableResult) -> Verdict {
+    let mut divergences = Vec::new();
+    if primary.status != shadow.status {
+        divergences.push(Divergence::Status {
+            primary: primary.status.word().into(),
+            shadow: shadow.status.word().into(),
+        });
     }
-    let rows = [&output["solution"]["tasks"], &output["incumbent"]["tasks"]]
-        .into_iter()
-        .find(|rows| !rows.is_null())
-        .ok_or("a searched schedule has no task intervals")?;
-    let assignments = Assignments::deserialize(rows)
-        .map_err(|error| format!("task intervals are malformed: {error}"))?;
-    let makespan = output["objective"]["makespan"]
-        .as_u64()
-        .ok_or("a searched schedule has no makespan")?;
-    Ok(Some((assignments, makespan)))
+    let identical_assignments =
+        primary
+            .schedule
+            .as_ref()
+            .zip(shadow.schedule.as_ref())
+            .map(|(first, second)| {
+                if first.makespan != second.makespan {
+                    divergences.push(Divergence::Makespan {
+                        primary: first.makespan,
+                        shadow: second.makespan,
+                    });
+                }
+                first.assignments == second.assignments
+            });
+    if divergences.is_empty() {
+        Verdict::Agree {
+            identical_assignments,
+        }
+    } else {
+        Verdict::Diverge { divergences }
+    }
 }

@@ -89,6 +89,11 @@ the first feasible result with a controlled termination condition, not a timed
 wall-clock race. A separate adapter fixture checks the incumbent wire shape.
 `aries_schedule` checks the shared projection and `mcp_stdio` checks Aries
 availability and wire parity.
+The Pack, Schedule and Assign executor also checks each backend result against
+the requested template and its declared fidelity before assigning quality and
+publishing the receipt. A contradictory candidate, objective, residual, or
+proof payload becomes `adapter_failed`; this check does not prove the
+backend's result or check a certificate.
 No unbounded objective is expressible in these templates; unboundedness,
 floating-point tolerances, and checked optimization certificates still need
 evidence from a profile that produces them.

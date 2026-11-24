@@ -112,6 +112,10 @@ pub enum ConstraintOptimizeInput {
 }
 
 /// Executor-local seam which prevents Pumpkin's pre-1.0 API from escaping.
+///
+/// Successful results must match the requested template and carry payloads
+/// consistent with their solver fidelity. The executor rejects contradictions as
+/// adapter failures; this check does not independently prove the backend's verdict.
 pub trait ConstraintSolverBackend {
     fn optimise_pack(&self, problem: &PackProblem) -> Result<CpOutcome, CpError>;
     fn optimise_schedule(&self, problem: &ScheduleProblem) -> Result<CpOutcome, CpError>;
@@ -175,16 +179,35 @@ impl<B: ConstraintSolverBackend> OperationExecutor for ConstraintOptimizeExecuto
         }
         let request = serde_json::from_value::<ConstraintOptimizeInput>(op.input_key.clone())
             .map_err(|error| CpError::invalid("input_key", error.to_string()));
-        let result = request.and_then(|request| match request {
-            ConstraintOptimizeInput::Pack(problem) => self.backend.optimise_pack(&problem),
-            ConstraintOptimizeInput::Schedule(problem) => self.backend.optimise_schedule(&problem),
-            ConstraintOptimizeInput::Assign(problem) => self.backend.optimise_assign(&problem),
-            ConstraintOptimizeInput::Temporal(problem) => temporal::solve(
-                &problem,
-                self.backend
-                    .time_limit_ms()
-                    .unwrap_or(DEFAULT_CP_TIME_LIMIT_MS),
-            ),
+        let result = request.and_then(|request| {
+            let (template, outcome) = match request {
+                ConstraintOptimizeInput::Pack(problem) => {
+                    (BackendTemplate::Pack, self.backend.optimise_pack(&problem))
+                }
+                ConstraintOptimizeInput::Schedule(problem) => (
+                    BackendTemplate::Schedule {
+                        task_count: problem.tasks.len(),
+                    },
+                    self.backend.optimise_schedule(&problem),
+                ),
+                ConstraintOptimizeInput::Assign(problem) => (
+                    BackendTemplate::Assign {
+                        task_count: problem.tasks.len(),
+                    },
+                    self.backend.optimise_assign(&problem),
+                ),
+                ConstraintOptimizeInput::Temporal(problem) => {
+                    return temporal::solve(
+                        &problem,
+                        self.backend
+                            .time_limit_ms()
+                            .unwrap_or(DEFAULT_CP_TIME_LIMIT_MS),
+                    )
+                }
+            };
+            let outcome = outcome?;
+            template.check_outcome(&outcome)?;
+            Ok(outcome)
         });
 
         match result {
@@ -231,6 +254,137 @@ impl<B: ConstraintSolverBackend> OperationExecutor for ConstraintOptimizeExecuto
                 )
                 .with_unobserved_cpu()
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BackendTemplate {
+    Pack,
+    Schedule { task_count: usize },
+    Assign { task_count: usize },
+}
+
+impl BackendTemplate {
+    fn check_outcome(self, outcome: &CpOutcome) -> Result<(), CpError> {
+        let (template, rows, unit, task_count) = match self {
+            Self::Pack => ("pack", "chosen", ObjectiveUnit::ValueScaled, None),
+            Self::Schedule { task_count } => (
+                "schedule",
+                "tasks",
+                ObjectiveUnit::RelativeTime,
+                Some(task_count),
+            ),
+            Self::Assign { task_count } => (
+                "assign",
+                "assignments",
+                ObjectiveUnit::ValueScaled,
+                Some(task_count),
+            ),
+        };
+        let fidelity = outcome.fidelity;
+        let candidate = fidelity.solution_availability == SolutionAvailability::Available;
+        if outcome.template != template {
+            return Err(CpError::backend(
+                "template",
+                format!("expected {template} result"),
+            ));
+        }
+        if outcome.status != fidelity.status() {
+            return Err(CpError::backend(
+                "status",
+                "status does not match solver fidelity",
+            ));
+        }
+        if matches!(
+            fidelity.termination,
+            SolverTermination::NotRun { .. } | SolverTermination::AdapterFailed
+        ) || fidelity
+            != SolverFidelity::searched(
+                fidelity.termination,
+                candidate,
+                fidelity.residuals,
+                fidelity.certificate,
+                unit,
+            )
+        {
+            return Err(CpError::backend(
+                "solver_fidelity",
+                "inconsistent search result",
+            ));
+        }
+        let solution_matches = if candidate {
+            outcome.solution[rows].as_array().is_some_and(|rows| {
+                task_count.is_none_or(|count| rows.len() == count)
+                    && rows.iter().all(|row| match self {
+                        Self::Pack => row.is_string(),
+                        Self::Schedule { .. } => {
+                            row["task_id"].is_string()
+                                && row["start"].is_u64()
+                                && row["end"].is_u64()
+                        }
+                        Self::Assign { .. } => {
+                            row["task_id"].is_string()
+                                && row["agent_id"].is_string()
+                                && row["value_scaled"].is_u64()
+                        }
+                    })
+            })
+        } else {
+            outcome
+                .solution
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty)
+        };
+        if !solution_matches {
+            return Err(CpError::backend(
+                "solution",
+                "solution payload does not match availability",
+            ));
+        }
+        match &outcome.objective {
+            Some(objective) if candidate && self.has_objective(objective) => {}
+            None if !candidate => {}
+            _ => {
+                return Err(CpError::backend(
+                    "objective",
+                    "objective does not match candidate or template",
+                ))
+            }
+        }
+        if outcome.proof.is_some() != (fidelity.certificate == CertificateReport::StoredUnchecked) {
+            return Err(CpError::backend(
+                "proof",
+                "proof reference does not match certificate state",
+            ));
+        }
+        let constraints = outcome.constraint_slack.get("constraints");
+        let no_residuals =
+            || constraints.is_none_or(|value| value.as_array().is_some_and(Vec::is_empty));
+        let residuals_match = match fidelity.residuals {
+            ResidualReport::Recorded => constraints.and_then(Value::as_array).is_some_and(|rows| {
+                !rows.is_empty() && rows.iter().all(|row| row["slack"].is_number())
+            }),
+            ResidualReport::ValidationOnly => no_residuals(),
+            ResidualReport::NotApplicable => !candidate && no_residuals(),
+        };
+        if !residuals_match {
+            return Err(CpError::backend(
+                "constraint_slack",
+                "payload does not match residual state",
+            ));
+        }
+        Ok(())
+    }
+
+    fn has_objective(self, objective: &Value) -> bool {
+        match self {
+            Self::Pack | Self::Assign { .. } => {
+                objective["kind"] == "value"
+                    && objective["scaled"].is_u64()
+                    && objective["scale_factor"] == INTEGER_SCALE_FACTOR
+            }
+            Self::Schedule { .. } => objective["kind"] == "makespan" && objective["value"].is_u64(),
         }
     }
 }
@@ -2023,19 +2177,19 @@ mod tests {
         assert_eq!(output["limits"]["time_limit_ms"], 5);
     }
 
-    struct FaultyBackend;
+    struct FixtureBackend(Result<CpOutcome, CpError>);
 
-    impl ConstraintSolverBackend for FaultyBackend {
+    impl ConstraintSolverBackend for FixtureBackend {
         fn optimise_pack(&self, _: &PackProblem) -> Result<CpOutcome, CpError> {
-            Err(adapter_fault())
+            self.0.clone()
         }
 
         fn optimise_schedule(&self, _: &ScheduleProblem) -> Result<CpOutcome, CpError> {
-            Err(adapter_fault())
+            self.0.clone()
         }
 
         fn optimise_assign(&self, _: &AssignProblem) -> Result<CpOutcome, CpError> {
-            Err(adapter_fault())
+            self.0.clone()
         }
     }
 
@@ -2057,8 +2211,9 @@ mod tests {
         }))
         .unwrap();
 
-        let receipt = ConstraintOptimizeExecutor::with_backend(FaultyBackend)
-            .execute(&operation, &ExecutionContext::default());
+        let receipt =
+            ConstraintOptimizeExecutor::with_backend(FixtureBackend(Err(adapter_fault())))
+                .execute(&operation, &ExecutionContext::default());
 
         assert_eq!(receipt.output["error"]["code"], "backend_failure");
         assert_eq!(receipt.output["status"], "unknown");
@@ -2071,6 +2226,75 @@ mod tests {
             "undetermined"
         );
         assert_eq!(receipt.cost.quality, 0.0);
+    }
+
+    #[test]
+    fn contradictory_backend_outcomes_are_not_published_as_solver_results() {
+        let problem = PackProblem {
+            items: vec![pack_item("a", 1, 1_000)],
+            budget: 1,
+        };
+        let valid = PumpkinBackend::default().optimise_pack(&problem).unwrap();
+        let mut operation = Operation::new("check-backend", OperationKind::ConstraintOptimize);
+        operation.input_key = serde_json::to_value(ConstraintOptimizeInput::Pack(problem)).unwrap();
+        let context = ExecutionContext::default();
+
+        let run = |outcome| {
+            ConstraintOptimizeExecutor::with_backend(FixtureBackend(Ok(outcome)))
+                .execute(&operation, &context)
+        };
+        assert_eq!(run(valid.clone()).output["status"], "optimal");
+
+        for (field, contradictory) in [
+            (
+                "solution",
+                CpOutcome {
+                    solution: json!({}),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "objective",
+                CpOutcome {
+                    objective: None,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "proof",
+                CpOutcome {
+                    proof: None,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "constraint_slack",
+                CpOutcome {
+                    constraint_slack: json!({}),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "status",
+                CpOutcome {
+                    status: CpStatus::Unknown,
+                    ..valid.clone()
+                },
+            ),
+        ] {
+            let receipt = run(contradictory);
+            assert_eq!(
+                receipt.output["error"]["code"], "backend_failure",
+                "{field}"
+            );
+            assert_eq!(receipt.output["error"]["field"], field);
+            assert_eq!(receipt.output["status"], "unknown", "{field}");
+            assert_eq!(
+                receipt.output["solver_fidelity"]["termination"]["kind"],
+                "adapter_failed"
+            );
+            assert_eq!(receipt.cost.quality, 0.0);
+        }
     }
 
     #[test]

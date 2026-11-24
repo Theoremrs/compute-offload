@@ -110,8 +110,11 @@ not reach a solver adapter.
 
 The adapters derive `status` from `termination` and `solution_availability`.
 Adapter faults use the existing `unknown` word; `invalid` denotes refused
-input. No shipped template admits an unbounded objective. An adapter for a
-profile that does admit one must report unboundedness separately.
+input. The Pack, Schedule and Assign executor rejects backend results whose
+template, candidate, objective, residuals or proof reference contradict the
+declared fidelity. This is a consistency check, not mathematical verification.
+No shipped template admits an unbounded objective. An adapter for a profile
+that does admit one must report unboundedness separately.
 
 ### Equality rewrite
 

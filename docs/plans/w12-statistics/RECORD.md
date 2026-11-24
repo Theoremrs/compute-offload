@@ -90,9 +90,8 @@ this process's live direct children and requires none, so neither an overdue nor
 a completed activation leaves a worker behind, and the second call had no process
 to reuse. Linux answers from `/proc/self/task/*/children`; macOS answers from
 `pgrep -P`, which was checked to report a deliberately retained `sleep` child.
-Where neither answers, the test reports that it did not observe retention rather
-than claiming it. The test passed on both platforms, and the ProbLog CI job runs
-it serially.
+If neither observer answers, the opt-in test fails: a missing observation is not
+evidence that no worker remains. The ProbLog CI job runs the test serially.
 
 What these numbers are and are not: observations of one profile on two
 deployments, with the page cache warm and the locked environment occupying 18 MiB

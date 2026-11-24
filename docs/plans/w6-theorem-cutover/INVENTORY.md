@@ -80,28 +80,26 @@ Rust types are distinct. A searched schedule is read from `solution.tasks`, or
 from `incumbent.tasks`, which is where the candidate pin puts a limit-stopped
 candidate.
 
-`compare` re-validates each offered schedule with `validate_schedule` rather
-than trusting either solver. Two valid schedules with the same status and
-makespan agree, even if their assignments differ, because a makespan problem
-can have several optima. The report says whether the assignments were also
-identical. The run diverges in any of these cases:
+`compare` requires a temporal `constraint_optimize` receipt. The legacy
+embedded Aries error omitted the template; it is recognized as an error,
+not as a scheduling result. Offered schedules are re-validated with
+`validate_schedule`. The report distinguishes:
 
-- the two status words differ;
-- the two validated makespans differ;
-- a schedule fails validation, including a stated makespan the intervals
-  contradict;
-- a receipt lacks the schedule shape.
+- **Agree:** two valid schedules with the same status and makespan, even if
+  their assignments differ; or two `infeasible` verdicts. Assignment equality
+  is reported only when both have assignments. Infeasibility agreement is not
+  a certificate.
+- **Diverge:** a malformed receipt, a schedule that fails validation, or
+  comparable results with different statuses or makespans.
+- **Inconclusive:** at least one well-formed side timed out without a candidate,
+  was refused, reported no verdict, or failed. The stop reason, when known,
+  is recorded separately for each side.
 
-Each divergence is listed separately. Latency is reported for both sides and
-is never a divergence. Two `infeasible` answers agree. Aries attaches no
-certificate to either, so their agreement is only agreement.
-
-`tests/schedule_shadow.rs` writes receipts out in the wire shape, so the
-comparison is checked without Aries. One `aries`-gated case compares two real
-runs through `execute_operations`. On macOS the suite passed under the default,
-`aries` and exact-only feature sets. `crapper` scored every function at CRAP
-6 or below with full line coverage, `mutator` killed all 5 mutants, and
-`dryer` found no duplication in the temporal module.
+Latency is reported for both sides and does not determine the verdict.
+`tests/schedule_shadow.rs` checks wire cases including both incumbent layouts,
+wrong receipt kinds, and timeout versus failure. An `aries`-gated test compares
+two real runs through `execute_operations`; it does not exercise the host
+cutover.
 
 The comparison is not yet the host shadow. Theorem still has to:
 

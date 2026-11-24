@@ -2030,6 +2030,7 @@
         "src/executors/cp.rs::pumpkin_preserves_a_real_incumbent_when_improvement_times_out",
         "src/executors/cp.rs::a_stopped_search_publishes_its_incumbent_without_a_bracket",
         "src/executors/cp.rs::an_adapter_fault_is_not_a_solver_verdict",
+        "src/executors/cp.rs::contradictory_backend_outcomes_are_not_published_as_solver_results",
         "tests/aries_schedule.rs::both_solver_arms_publish_one_fidelity_projection",
         "tests/mcp_stdio.rs::temporal_schedule_has_the_same_solver_outcome_through_stdio_and_the_library"
       ],
@@ -3123,6 +3124,8 @@
         "tests/schedule_shadow.rs::a_schedule_that_fails_independent_validation_never_agrees",
         "tests/schedule_shadow.rs::a_longer_valid_schedule_is_a_makespan_divergence",
         "tests/schedule_shadow.rs::a_receipt_that_is_not_a_schedule_receipt_is_malformed_not_a_verdict",
+        "tests/schedule_shadow.rs::status_only_json_and_an_infeasible_pack_cannot_agree",
+        "tests/schedule_shadow.rs::a_timeout_and_an_adapter_failure_remain_distinct_and_inconclusive",
         "tests/schedule_shadow.rs::two_real_runs_of_one_problem_agree"
       ],
       "evidence": [

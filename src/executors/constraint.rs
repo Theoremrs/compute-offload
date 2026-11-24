@@ -37,7 +37,7 @@ pub enum CpStatus {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CpErrorCode {
     InvalidInput,
@@ -114,7 +114,7 @@ pub struct ProofArtifactRef {
 /// cannot claim a verdict no producer exists for. An arm whose engine does
 /// report unboundedness (an LP/QP adapter) adds its own variant here rather
 /// than borrowing a placeholder now.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SolverTermination {
     /// The backend completed its search and reported the objective as optimal.
@@ -133,7 +133,7 @@ pub enum SolverTermination {
 }
 
 /// Which declared allowance a search stopped at.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SolverLimit {
     /// The wall-clock budget installed for this search.
@@ -144,7 +144,7 @@ pub enum SolverLimit {
 }
 
 /// Why a run produced no verdict at all.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotRunReason {
     /// The input was refused before a model was built.
@@ -155,7 +155,7 @@ pub enum NotRunReason {
 }
 
 /// Whether a candidate is available from the run.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SolutionAvailability {
     /// A candidate the arm's own validation accepted is reported.
@@ -170,7 +170,7 @@ pub enum SolutionAvailability {
 
 /// The unit an objective number is expressed in, so a stated gap says what its
 /// zero measures.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectiveUnit {
     /// Milli-units of the template's declared integer scale factor.
@@ -180,7 +180,7 @@ pub enum ObjectiveUnit {
 }
 
 /// How far a run brackets the objective it reports.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum GapReport {
     /// The run proved its objective optimal, so both sides of the bracket are
@@ -194,7 +194,7 @@ pub enum GapReport {
 }
 
 /// How the reported candidate's constraints were checked.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResidualReport {
     /// Per-constraint residuals for the candidate are in `constraint_slack`.
@@ -207,7 +207,7 @@ pub enum ResidualReport {
 }
 
 /// What a certificate on this run is worth.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CertificateReport {
     /// The run reports no certificate. A missing certificate is never inferred
@@ -224,7 +224,7 @@ pub enum CertificateReport {
 /// [`SolverFidelity::not_run`] so termination, candidate availability, and
 /// each explicitly absent axis come from one rule rather than from an arm's
 /// own labelling; the coarse legacy `status` word is derived from it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SolverFidelity {
     pub termination: SolverTermination,
     pub solution_availability: SolutionAvailability,

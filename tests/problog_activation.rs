@@ -34,8 +34,8 @@
 //!
 //! It shows the allowance is spent from before the process exists, so it bounds
 //! the whole operation rather than the compile, and that neither an overdue nor a
-//! completed activation leaves this process a live direct child. Reading live
-//! children is a `procfs` observation, so that half is `#[cfg(unix)]`.
+//! completed activation leaves this process a live direct child. The opt-in
+//! Unix check requires a working procfs or `pgrep -P` observer.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -184,9 +184,7 @@ fn a_refused_declaration_set_never_asks_for_a_worker() {
 }
 
 /// This process's live direct children, from Linux `procfs` or else `pgrep -P`.
-/// `None` is not a failure: where neither answers, the retention claim rests on
-/// the supervision rule in `src/child.rs` rather than on an observation, so the
-/// test reports rather than invents a result.
+/// `None` means neither could make an observation, not that the list is empty.
 #[cfg(unix)]
 fn direct_children() -> Option<Vec<i32>> {
     procfs_children().or_else(pgrep_children)
@@ -239,14 +237,11 @@ fn pgrep_children() -> Option<Vec<i32>> {
 
 #[cfg(unix)]
 fn no_worker_retained(what: &str) {
-    if let Some(children) = direct_children() {
-        assert!(
-            children.is_empty(),
-            "{what} left this process a live direct child: {children:?}"
-        );
-    } else {
-        eprintln!("{what}: neither procfs nor pgrep answered, so retention is not observed");
-    }
+    let children = direct_children().expect("retention check requires working procfs or pgrep -P");
+    assert!(
+        children.is_empty(),
+        "{what} left this process a live direct child: {children:?}"
+    );
 }
 
 /// One call activates the pinned backend and finishes with nothing held: the
@@ -276,7 +271,7 @@ fn activation_is_per_call_and_retains_nothing() {
     no_worker_retained("an overdue activation");
 
     // The same deployment serves the ceiling model twice. Equal assessments
-    // establish deterministic results; procfs checks for retained processes.
+    // establish deterministic results; check for retained processes each time.
     let first = backend
         .assess(&problem, ALLOWANCE)
         .expect("the ceiling model compiles");
