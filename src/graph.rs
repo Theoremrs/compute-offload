@@ -201,24 +201,10 @@ pub fn paths_shortest_weighted(
         return Some((vec![source.to_string()], 0.0));
     }
 
-    let mut adjacency: HashMap<&str, Vec<(&str, f64)>> = HashMap::new();
-    for edge in edges {
-        if edge.tombstone {
-            continue;
-        }
-        let cost = 1.0 - edge.effective_confidence();
-        adjacency
-            .entry(edge.from_id.as_str())
-            .or_default()
-            .push((edge.to_id.as_str(), cost));
-    }
-
-    let mut best_cost: HashMap<(String, usize), f64> = HashMap::new();
-    let mut parent: HashMap<(String, usize), (String, usize)> = HashMap::new();
-    let mut heap = BinaryHeap::new();
-
-    best_cost.insert((source.to_string(), 0), 0.0);
-    heap.push(WeightedNode {
+    let adjacency = cost_adjacency(edges);
+    let mut search = DepthSearch::default();
+    search.best_cost.insert((source.to_string(), 0), 0.0);
+    search.heap.push(WeightedNode {
         node_id: source.to_string(),
         cost: 0.0,
         depth: 0,
@@ -228,49 +214,80 @@ pub fn paths_shortest_weighted(
         node_id,
         cost,
         depth,
-    }) = heap.pop()
+    }) = search.heap.pop()
     {
-        let state = (node_id.clone(), depth);
-        if node_id == target {
-            let mut path = vec![node_id];
-            let mut current = state;
-            while let Some(previous) = parent.get(&current) {
-                path.push(previous.0.clone());
-                current = previous.clone();
-            }
-            path.reverse();
-            return Some((path, cost));
+        let state = (node_id, depth);
+        if state.0 == target {
+            return Some((search.path_to(state), cost));
         }
-
-        if let Some(&known) = best_cost.get(&state) {
-            if cost > known {
-                continue;
-            }
-        }
-
-        if depth >= max_depth {
+        if search.is_stale(&state, cost) || depth >= max_depth {
             continue;
         }
-
-        if let Some(neighbors) = adjacency.get(node_id.as_str()) {
-            for &(neighbor, edge_cost) in neighbors {
-                let new_cost = cost + edge_cost;
-                let neighbor_str = neighbor.to_string();
-                let next_state = (neighbor_str.clone(), depth + 1);
-                if !best_cost.contains_key(&next_state) || new_cost < best_cost[&next_state] {
-                    best_cost.insert(next_state.clone(), new_cost);
-                    parent.insert(next_state, state.clone());
-                    heap.push(WeightedNode {
-                        node_id: neighbor_str,
-                        cost: new_cost,
-                        depth: depth + 1,
-                    });
-                }
-            }
+        for &(neighbor, edge_cost) in adjacency.get(state.0.as_str()).into_iter().flatten() {
+            search.relax(&state, neighbor, cost + edge_cost);
         }
     }
 
     None
+}
+
+/// Outgoing `(target, 1 - confidence)` pairs per live edge source.
+fn cost_adjacency(edges: &[EdgeRecord]) -> HashMap<&str, Vec<(&str, f64)>> {
+    let mut adjacency: HashMap<&str, Vec<(&str, f64)>> = HashMap::new();
+    for edge in edges.iter().filter(|edge| !edge.tombstone) {
+        let cost = 1.0 - edge.effective_confidence();
+        adjacency
+            .entry(edge.from_id.as_str())
+            .or_default()
+            .push((edge.to_id.as_str(), cost));
+    }
+    adjacency
+}
+
+/// A search state is a node at a depth, so a costlier but shallower route stays
+/// open when the depth bound would cut the cheaper one off.
+type SearchState = (String, usize);
+
+#[derive(Default)]
+struct DepthSearch {
+    best_cost: HashMap<SearchState, f64>,
+    parent: HashMap<SearchState, SearchState>,
+    heap: BinaryHeap<WeightedNode>,
+}
+
+impl DepthSearch {
+    fn is_stale(&self, state: &SearchState, cost: f64) -> bool {
+        self.best_cost.get(state).is_some_and(|&known| cost > known)
+    }
+
+    fn relax(&mut self, state: &SearchState, neighbor: &str, new_cost: f64) {
+        let next_state = (neighbor.to_string(), state.1 + 1);
+        let improves = self
+            .best_cost
+            .get(&next_state)
+            .is_none_or(|&known| new_cost < known);
+        if !improves {
+            return;
+        }
+        self.best_cost.insert(next_state.clone(), new_cost);
+        self.parent.insert(next_state, state.clone());
+        self.heap.push(WeightedNode {
+            node_id: neighbor.to_string(),
+            cost: new_cost,
+            depth: state.1 + 1,
+        });
+    }
+
+    fn path_to(&self, state: SearchState) -> Vec<String> {
+        let mut path = vec![state.0.clone()];
+        let mut current = state;
+        while let Some(previous) = self.parent.get(&current) {
+            path.push(previous.0.clone());
+            current = previous.clone();
+        }
+        path.reverse();
+        path
+    }
 }
 
 /// Power-iteration PageRank. Returns score per node id, sums to 1.0.
@@ -280,19 +297,7 @@ pub fn pagerank(
     max_iter: usize,
     tolerance: f64,
 ) -> HashMap<String, f64> {
-    let mut nodes: HashSet<String> = HashSet::new();
-    let mut out_links: HashMap<String, Vec<String>> = HashMap::new();
-    for edge in edges {
-        if edge.tombstone {
-            continue;
-        }
-        nodes.insert(edge.from_id.clone());
-        nodes.insert(edge.to_id.clone());
-        out_links
-            .entry(edge.from_id.clone())
-            .or_default()
-            .push(edge.to_id.clone());
-    }
+    let (nodes, out_links) = link_structure(edges);
     if nodes.is_empty() {
         return HashMap::new();
     }
@@ -301,30 +306,8 @@ pub fn pagerank(
     let mut rank: HashMap<String, f64> = nodes.iter().map(|id| (id.clone(), init)).collect();
 
     for _ in 0..max_iter {
-        let mut new_rank: HashMap<String, f64> = nodes.iter().map(|id| (id.clone(), 0.0)).collect();
-        let mut dangling = 0.0;
-        for node in nodes.iter() {
-            let out = out_links.get(node).map(|v| v.len()).unwrap_or(0);
-            let mass = rank[node];
-            if out == 0 {
-                dangling += mass;
-            } else {
-                let share = mass / out as f64;
-                for target in &out_links[node] {
-                    if let Some(slot) = new_rank.get_mut(target) {
-                        *slot += share;
-                    }
-                }
-            }
-        }
-        let teleport = (1.0 - damping) / n + damping * dangling / n;
-        for score in new_rank.values_mut() {
-            *score = teleport + damping * *score;
-        }
-        let mut delta = 0.0;
-        for id in nodes.iter() {
-            delta += (new_rank[id] - rank[id]).abs();
-        }
+        let new_rank = pagerank_step(&nodes, &out_links, &rank, damping);
+        let delta: f64 = nodes.iter().map(|id| (new_rank[id] - rank[id]).abs()).sum();
         rank = new_rank;
         if delta < tolerance {
             break;
@@ -333,16 +316,74 @@ pub fn pagerank(
     rank
 }
 
+type OutLinks = HashMap<String, Vec<String>>;
+
+/// Every endpoint of a live edge, and each source's outgoing targets.
+fn link_structure(edges: &[EdgeRecord]) -> (HashSet<String>, OutLinks) {
+    let mut nodes: HashSet<String> = HashSet::new();
+    let mut out_links: OutLinks = HashMap::new();
+    for edge in edges.iter().filter(|edge| !edge.tombstone) {
+        nodes.insert(edge.from_id.clone());
+        nodes.insert(edge.to_id.clone());
+        out_links
+            .entry(edge.from_id.clone())
+            .or_default()
+            .push(edge.to_id.clone());
+    }
+    (nodes, out_links)
+}
+
+/// One power iteration: share each node's mass over its out-links, spread
+/// dangling mass uniformly, and apply damping with teleport.
+fn pagerank_step(
+    nodes: &HashSet<String>,
+    out_links: &OutLinks,
+    rank: &HashMap<String, f64>,
+    damping: f64,
+) -> HashMap<String, f64> {
+    let n = nodes.len() as f64;
+    let mut new_rank: HashMap<String, f64> = nodes.iter().map(|id| (id.clone(), 0.0)).collect();
+    let mut dangling = 0.0;
+    for node in nodes.iter() {
+        let mass = rank[node];
+        match out_links.get(node) {
+            Some(targets) if !targets.is_empty() => {
+                let share = mass / targets.len() as f64;
+                for target in targets {
+                    if let Some(slot) = new_rank.get_mut(target) {
+                        *slot += share;
+                    }
+                }
+            }
+            _ => dangling += mass,
+        }
+    }
+    let teleport = (1.0 - damping) / n + damping * dangling / n;
+    for score in new_rank.values_mut() {
+        *score = teleport + damping * *score;
+    }
+    new_rank
+}
+
+type WeightedAdjacency = HashMap<String, HashMap<String, f64>>;
+
 /// Community detection via Raghavan-Albert-Kumara label propagation on the
 /// undirected, edge-weight-aware projection. Deterministic; ties break to the
 /// lowest community id. Returns (node_id -> community_id, modularity).
 pub fn label_propagation_communities(edges: &[EdgeRecord]) -> (HashMap<String, u64>, f64) {
-    let mut adjacency: HashMap<String, HashMap<String, f64>> = HashMap::new();
+    let (adjacency, total_weight) = undirected_adjacency(edges);
+    let label = propagate_labels(&adjacency);
+    let community = compact_labels(&label);
+    let modularity = modularity(&adjacency, &community, total_weight);
+    (community, modularity)
+}
+
+/// The undirected projection, each live edge adding its confidence (floored at
+/// 1e-6) in both directions, and the total of those directed weights.
+fn undirected_adjacency(edges: &[EdgeRecord]) -> (WeightedAdjacency, f64) {
+    let mut adjacency: WeightedAdjacency = HashMap::new();
     let mut total_weight = 0.0;
-    for edge in edges {
-        if edge.tombstone {
-            continue;
-        }
+    for edge in edges.iter().filter(|edge| !edge.tombstone) {
         let w = edge.effective_confidence().max(1e-6);
         *adjacency
             .entry(edge.from_id.clone())
@@ -356,7 +397,12 @@ pub fn label_propagation_communities(edges: &[EdgeRecord]) -> (HashMap<String, u
             .or_insert(0.0) += w;
         total_weight += 2.0 * w;
     }
+    (adjacency, total_weight)
+}
 
+/// Synchronous label propagation for at most 32 rounds, starting from each
+/// node's rank in sorted order.
+fn propagate_labels(adjacency: &WeightedAdjacency) -> HashMap<String, u64> {
     let mut nodes: Vec<String> = adjacency.keys().cloned().collect();
     nodes.sort();
 
@@ -366,33 +412,16 @@ pub fn label_propagation_communities(edges: &[EdgeRecord]) -> (HashMap<String, u
         .map(|(i, n)| (n.clone(), i as u64))
         .collect();
 
-    let strength: HashMap<String, f64> = adjacency
-        .iter()
-        .map(|(n, neighbors)| (n.clone(), neighbors.values().sum()))
-        .collect();
-
     for _ in 0..32 {
         let mut changed = false;
         let snapshot = label.clone();
         for node in nodes.iter() {
-            let Some(neighbors) = adjacency.get(node) else {
+            let Some(best) = adjacency
+                .get(node)
+                .and_then(|neighbors| winning_label(neighbors, &snapshot))
+            else {
                 continue;
             };
-            if neighbors.is_empty() {
-                continue;
-            }
-            let mut votes: HashMap<u64, f64> = HashMap::new();
-            for (neighbor, w) in neighbors.iter() {
-                let c = snapshot.get(neighbor).copied().unwrap_or(0);
-                *votes.entry(c).or_insert(0.0) += w;
-            }
-            let mut entries: Vec<(u64, f64)> = votes.into_iter().collect();
-            entries.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-            let best = entries[0].0;
             if label[node] != best {
                 label.insert(node.clone(), best);
                 changed = true;
@@ -402,19 +431,50 @@ pub fn label_propagation_communities(edges: &[EdgeRecord]) -> (HashMap<String, u
             break;
         }
     }
+    label
+}
 
+/// The neighbour label with the most weight, ties to the lowest label; `None`
+/// for a node without neighbours.
+fn winning_label(neighbors: &HashMap<String, f64>, labels: &HashMap<String, u64>) -> Option<u64> {
+    let mut votes: HashMap<u64, f64> = HashMap::new();
+    for (neighbor, w) in neighbors.iter() {
+        let c = labels.get(neighbor).copied().unwrap_or(0);
+        *votes.entry(c).or_insert(0.0) += w;
+    }
+    let mut entries: Vec<(u64, f64)> = votes.into_iter().collect();
+    entries.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    entries.first().map(|(label, _)| *label)
+}
+
+/// Renumber the surviving labels densely from zero.
+fn compact_labels(label: &HashMap<String, u64>) -> HashMap<String, u64> {
     let mut compact: HashMap<u64, u64> = HashMap::new();
-    let mut next = 0u64;
     let mut community: HashMap<String, u64> = HashMap::with_capacity(label.len());
     for (node, c) in label.iter() {
-        let id = *compact.entry(*c).or_insert_with(|| {
-            let v = next;
-            next += 1;
-            v
-        });
+        let next = compact.len() as u64;
+        let id = *compact.entry(*c).or_insert(next);
         community.insert(node.clone(), id);
     }
+    community
+}
 
+/// Modularity of the partition over the weighted undirected projection. It
+/// counts adjacent pairs only, so two members of one community without an edge
+/// between them add no expected-weight term.
+fn modularity(
+    adjacency: &WeightedAdjacency,
+    community: &HashMap<String, u64>,
+    total_weight: f64,
+) -> f64 {
+    let strength: HashMap<&String, f64> = adjacency
+        .iter()
+        .map(|(n, neighbors)| (n, neighbors.values().sum()))
+        .collect();
     let mut modularity = 0.0;
     for (u, neighbors) in adjacency.iter() {
         let cu = community[u];
@@ -430,7 +490,7 @@ pub fn label_propagation_communities(edges: &[EdgeRecord]) -> (HashMap<String, u
     if total_weight > 0.0 {
         modularity /= total_weight;
     }
-    (community, modularity)
+    modularity
 }
 
 #[cfg(test)]
