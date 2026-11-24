@@ -434,6 +434,21 @@ impl FileCorpus {
         Ok(MetadataPage { sources, next })
     }
 
+    /// Resolve metadata for an exact whole source under the current grant.
+    pub(crate) fn inspect_source<'a>(
+        &self,
+        access: &'a CorpusAccess,
+        run: &RunId,
+        handle: &RelationHandle,
+        source: &SourceRef,
+    ) -> Result<&'a SourceMetadata, CorpusError> {
+        self.check_access(access, run, handle)?;
+        if source.locator != SourceLocator::Whole {
+            return Err(CorpusError::UnsupportedLocator);
+        }
+        find_source(&access.entries, source)
+    }
+
     /// Resolve a bounded byte range or explicitly materialize a whole source.
     /// Only the chunks needed for the requested interval are opened.
     pub fn read(
@@ -697,16 +712,23 @@ fn requested_range(
 ) -> Result<std::ops::Range<u64>, CorpusError> {
     let mut whole = source.clone();
     whole.locator = SourceLocator::Whole;
-    let position = entries
-        .binary_search_by(|entry| entry.source.cmp(&whole))
-        .map_err(|_| CorpusError::UnknownSource)?;
-    let byte_len = entries[position].byte_len;
+    let byte_len = find_source(entries, &whole)?.byte_len;
     match source.locator {
         SourceLocator::Whole => Ok(0..byte_len),
         SourceLocator::Bytes { start, end } if start < end && end <= byte_len => Ok(start..end),
         SourceLocator::Bytes { .. } => Err(CorpusError::InvalidRange),
         _ => Err(CorpusError::UnsupportedLocator),
     }
+}
+
+fn find_source<'a>(
+    entries: &'a [SourceMetadata],
+    whole: &SourceRef,
+) -> Result<&'a SourceMetadata, CorpusError> {
+    entries
+        .binary_search_by(|entry| entry.source.cmp(whole))
+        .map(|position| &entries[position])
+        .map_err(|_| CorpusError::UnknownSource)
 }
 
 fn check_limit(axis: &str, requested: u64, maximum: u64) -> Result<(), CorpusError> {

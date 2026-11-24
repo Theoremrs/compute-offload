@@ -34,6 +34,7 @@ pub mod numeric;
 pub mod query_rewrite;
 pub mod record;
 pub mod recovery;
+pub mod relational;
 pub mod replan;
 pub mod resumable;
 mod storage;
