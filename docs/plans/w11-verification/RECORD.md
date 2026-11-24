@@ -28,3 +28,24 @@ cvc5 for the backend attribution test. This is a Rust library profile, not
 an automatic repair loop or an MCP route. Candidate generation, repeated
 failure detection, parent-runtime budgeting, durable artifact recovery, and
 textual support and retrieval judgments remain open.
+
+## Verbatim citation checking
+
+`grounding::check_quote` compares a host's quote with the bytes returned by
+`FileCorpus::reopen` for its revision-pinned citation under the current grant.
+The constructor rejects empty quotes and quotes over 1 MiB before copying or
+hashing them. The grant separately bounds the source read.
+
+Reproduction establishes byte fidelity, not entailment or truth. A mismatch
+reports both lengths and the first differing byte position, not a contradiction
+between claims. If no comparison ran, the report retains the corpus error and
+names the omitted locator. The outcome directs the host to record the
+reproduction, revise the quote, gather evidence, or report a verifier fault.
+Expired or out-of-scope reads and broken corpus objects never count as
+negative observations.
+
+`tests/grounded_quotes.rs` uses real filesystem storage, including expired and
+retargeted grants, malformed locators, tampered and missing chunks, and the
+same citation first used to populate a context fact. The profile is in-process
+only: it neither rewrites an answer nor establishes semantic support,
+cross-source contradiction, or retrieval sufficiency.

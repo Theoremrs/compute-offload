@@ -2753,11 +2753,18 @@
         "CO-VER-03",
         "CO-EVID-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "an unsupported claim triggers revision or evidence gathering, and a failed verifier cannot be interpreted as a valid negative observation.",
+      "status": "partial",
+      "implementation": ["src/grounding.rs", "src/corpus.rs"],
+      "acceptance_tests": [
+        "tests/grounded_quotes.rs::a_source_fact_in_a_prompt_is_the_quote_the_check_compares",
+        "tests/grounded_quotes.rs::a_refused_read_gathers_evidence_and_observes_nothing",
+        "tests/grounded_quotes.rs::a_store_that_cannot_answer_is_a_fault_not_a_negative",
+        "tests/grounded_quotes.rs::the_quote_ceiling_counts_utf8_bytes_and_is_inclusive"
+      ],
+      "evidence": [
+        {"class": "filesystem_integration", "path": "docs/plans/w11-verification/RECORD.md#verbatim-citation-checking"}
+      ],
+      "remaining": "The Rust verbatim check separates citation mismatch, unavailable evidence, and verifier fault. A deployed answer repair loop, learned textual support, contradiction assessment, and retrieval sufficiency remain open.",
       "next_gate": "W11 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T28",
