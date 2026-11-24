@@ -567,7 +567,132 @@ fn backend(error: datafusion::error::DataFusionError) -> TableQueryError {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_bitmap;
+    use super::{column_expr, invalid, lower_predicate, typed_literal, validate_bitmap};
+    use crate::contracts::OperatorName;
+    use crate::relational::{ColumnType, Comparison, TableColumn, TablePredicate, TableValue};
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::Expr;
+    use datafusion::prelude::lit;
+
+    fn name(text: &str) -> OperatorName {
+        OperatorName::new(text).expect("a valid column name")
+    }
+
+    #[test]
+    fn every_predicate_lowers_to_its_own_expression() {
+        let columns = [TableColumn {
+            name: name("n"),
+            data_type: ColumnType::Int64,
+            nullable: true,
+        }];
+        let seven = || lit(ScalarValue::Int64(Some(7)));
+        let n = || column_expr("n");
+        let comparisons: [(Comparison, Expr); 6] = [
+            (Comparison::Eq, n().eq(seven())),
+            (Comparison::Ne, n().not_eq(seven())),
+            (Comparison::Lt, n().lt(seven())),
+            (Comparison::Le, n().lt_eq(seven())),
+            (Comparison::Gt, n().gt(seven())),
+            (Comparison::Ge, n().gt_eq(seven())),
+        ];
+        for (comparison, expected) in comparisons {
+            let predicate = TablePredicate::Compare {
+                column: name("n"),
+                comparison,
+                value: TableValue::Int64("7".into()),
+            };
+            assert_eq!(lower_predicate(&columns, &predicate), Ok(expected));
+        }
+        assert_eq!(
+            lower_predicate(&columns, &TablePredicate::IsNull { column: name("n") }),
+            Ok(n().is_null())
+        );
+        assert_eq!(
+            lower_predicate(&columns, &TablePredicate::IsNotNull { column: name("n") }),
+            Ok(n().is_not_null())
+        );
+        assert_eq!(
+            lower_predicate(&columns, &TablePredicate::IsNull { column: name("m") }),
+            Err(invalid("query refers to an unknown column"))
+        );
+    }
+
+    #[test]
+    fn a_literal_is_admitted_only_in_its_own_column_type() {
+        let decimal = ColumnType::Decimal128 {
+            precision: 3,
+            scale: 1,
+        };
+        let text = |value: &str| value.to_string();
+        let cases = [
+            (
+                ColumnType::Boolean,
+                TableValue::Boolean(true),
+                Ok(ScalarValue::Boolean(Some(true))),
+            ),
+            (
+                ColumnType::Int64,
+                TableValue::Int64(text("-3")),
+                Ok(ScalarValue::Int64(Some(-3))),
+            ),
+            (
+                ColumnType::UInt64,
+                TableValue::UInt64(text("3")),
+                Ok(ScalarValue::UInt64(Some(3))),
+            ),
+            (
+                ColumnType::Utf8,
+                TableValue::Utf8(text("x")),
+                Ok(ScalarValue::Utf8(Some(text("x")))),
+            ),
+            (
+                decimal,
+                TableValue::Decimal128(text("-999")),
+                Ok(ScalarValue::Decimal128(Some(-999), 3, 1)),
+            ),
+            (
+                decimal,
+                TableValue::Decimal128(text("1000")),
+                Err(invalid("decimal coefficient exceeds the column precision")),
+            ),
+            (
+                decimal,
+                TableValue::Decimal128(text("-1000")),
+                Err(invalid("decimal coefficient exceeds the column precision")),
+            ),
+            (
+                ColumnType::Int64,
+                TableValue::Null,
+                Err(invalid("use is_null or is_not_null for a null test")),
+            ),
+            (
+                ColumnType::Int64,
+                TableValue::UInt64(text("3")),
+                Err(invalid(
+                    "predicate value must match the column type exactly",
+                )),
+            ),
+            (
+                ColumnType::Int64,
+                TableValue::Int64(text("07")),
+                Err(invalid(
+                    "numeric predicate values require a canonical base-10 integer string",
+                )),
+            ),
+            (
+                ColumnType::UInt64,
+                TableValue::UInt64(text("-1")),
+                Err(invalid("invalid numeric predicate value")),
+            ),
+        ];
+        for (column, value, expected) in cases {
+            assert_eq!(
+                typed_literal(&column, &value),
+                expected,
+                "{column:?} {value:?}"
+            );
+        }
+    }
 
     #[test]
     fn verifies_row_validity_even_when_the_declared_null_count_is_zero() {
