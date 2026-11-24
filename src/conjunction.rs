@@ -506,6 +506,28 @@ struct Model {
 /// Collapse repeated keys, lay out latents, emit the internal model. Nothing
 /// here touches a backend, so every refusal is reachable before a process exists.
 fn admit(problem: &Problem) -> Result<Model, Error> {
+    check_counts(problem)?;
+    let declared = declared_sources(problem)?;
+    let unique = unique_assertions(problem, &declared)?;
+    let mut model = Model {
+        latents: Vec::new(),
+        assignments: Vec::new(),
+        program: String::new(),
+        sources: Vec::new(),
+        assertions: Vec::new(),
+    };
+    for (source, &dependency) in &declared {
+        let keys: Vec<_> = unique
+            .iter()
+            .filter(|((key_source, _), _)| key_source == source)
+            .collect();
+        lay_out_source(&mut model, source, dependency, &keys)?;
+    }
+    model.program = program(&model.latents, &model.assignments);
+    Ok(model)
+}
+
+fn check_counts(problem: &Problem) -> Result<(), Error> {
     if problem.sources.is_empty() || problem.sources.len() > MAX_SOURCES {
         return Err(Error::invalid(format!(
             "1..={MAX_SOURCES} source declarations, got {}",
@@ -518,6 +540,10 @@ fn admit(problem: &Problem) -> Result<Model, Error> {
             problem.assertions.len()
         )));
     }
+    Ok(())
+}
+
+fn declared_sources(problem: &Problem) -> Result<BTreeMap<&SourceId, Dependency>, Error> {
     let mut declared: BTreeMap<&SourceId, Dependency> = BTreeMap::new();
     for (source, dependency) in &problem.sources {
         if declared.insert(source, *dependency).is_some() {
@@ -527,30 +553,24 @@ fn admit(problem: &Problem) -> Result<Model, Error> {
             )));
         }
     }
-    struct Stated {
-        prior: f64,
-        statements: u64,
-    }
-    let mut unique: BTreeMap<(&SourceId, &SourceId), Stated> = BTreeMap::new();
+    Ok(declared)
+}
+
+/// One unique `(source, proposition)` key's prior and how often it was stated.
+struct Stated {
+    prior: f64,
+    statements: u64,
+}
+
+type Key<'a> = (&'a SourceId, &'a SourceId);
+
+fn unique_assertions<'a>(
+    problem: &'a Problem,
+    declared: &BTreeMap<&SourceId, Dependency>,
+) -> Result<BTreeMap<Key<'a>, Stated>, Error> {
+    let mut unique: BTreeMap<Key<'a>, Stated> = BTreeMap::new();
     for assertion in &problem.assertions {
-        if !declared.contains_key(&assertion.source) {
-            return Err(Error::invalid(format!(
-                "source `{}` states proposition `{}` but declares no dependency model; \
-                 independence is never a default",
-                assertion.source.as_str(),
-                assertion.proposition.as_str()
-            )));
-        }
-        // Boundary priors are out of scope. All admitted conjunctions have a
-        // mathematically positive probability strictly below one.
-        if !(assertion.prior.is_finite() && 0.0 < assertion.prior && assertion.prior < 1.0) {
-            return Err(Error::invalid(format!(
-                "the prior for `{}`/`{}` must be finite and strictly between 0 and 1, got {}",
-                assertion.source.as_str(),
-                assertion.proposition.as_str(),
-                assertion.prior
-            )));
-        }
+        admit_assertion(assertion, declared)?;
         match unique.get_mut(&(&assertion.source, &assertion.proposition)) {
             None => {
                 unique.insert(
@@ -578,75 +598,106 @@ fn admit(problem: &Problem) -> Result<Model, Error> {
             }
         }
     }
+    Ok(unique)
+}
 
-    let mut latents = Vec::new();
-    let mut assignments = Vec::new();
-    let mut sources = Vec::new();
-    let mut assertions = Vec::new();
-    for source in declared.keys() {
-        let dependency = declared[source];
-        let keys: Vec<_> = unique
-            .iter()
-            .filter(|((key_source, _), _)| key_source == source)
-            .collect();
-        if keys.is_empty() {
-            return Err(Error::invalid(format!(
-                "source `{}` declares {} but asserts nothing; an unused declaration is an \
-                 assumption with no model behind it",
-                source.as_str(),
-                dependency.label()
-            )));
-        }
-        let first = latents.len();
-        if dependency == Dependency::SharedLatent {
-            let shared = keys[0].1.prior;
-            if let Some(((_, proposition), stated)) = keys
-                .iter()
-                .find(|(_, stated)| stated.prior.to_bits() != shared.to_bits())
-            {
-                return Err(Error::invalid(format!(
-                    "source `{}` declares a shared latent but states {} for `{}` and {} for \
-                     `{}`; one latent holds one probability",
-                    source.as_str(),
-                    shared,
-                    keys[0].0 .1.as_str(),
-                    stated.prior,
-                    proposition.as_str()
-                )));
-            }
-            latents.push(shared);
-        } else {
-            for (_, stated) in &keys {
-                latents.push(stated.prior);
-            }
-        }
-        sources.push(json!({
-            "source": source.as_str(),
-            "dependency": dependency.label(),
-            "latents": (latents.len() - first) as u64,
-            "assertions": keys.len() as u64,
-        }));
-        for (offset, ((_, proposition), stated)) in keys.iter().enumerate() {
-            let latent = match dependency {
-                Dependency::SharedLatent => first,
-                Dependency::IndependentPerUniqueAssertion => first + offset,
-            } as u64;
-            assignments.push(latent);
-            // The prior travels as its exact bits, not as a decimal: two priors
-            // that print alike but differ in bits must not look alike here.
-            assertions.push(json!({
-                "source": source.as_str(),
-                "proposition": proposition.as_str(),
-                "prior_bits": format!("{:016x}", stated.prior.to_bits()),
-                "statements": stated.statements,
-                "latent": latent,
-            }));
-        }
+fn admit_assertion(
+    assertion: &Assertion,
+    declared: &BTreeMap<&SourceId, Dependency>,
+) -> Result<(), Error> {
+    if !declared.contains_key(&assertion.source) {
+        return Err(Error::invalid(format!(
+            "source `{}` states proposition `{}` but declares no dependency model; \
+             independence is never a default",
+            assertion.source.as_str(),
+            assertion.proposition.as_str()
+        )));
     }
+    // Boundary priors are out of scope. All admitted conjunctions have a
+    // mathematically positive probability strictly below one.
+    if !(assertion.prior.is_finite() && 0.0 < assertion.prior && assertion.prior < 1.0) {
+        return Err(Error::invalid(format!(
+            "the prior for `{}`/`{}` must be finite and strictly between 0 and 1, got {}",
+            assertion.source.as_str(),
+            assertion.proposition.as_str(),
+            assertion.prior
+        )));
+    }
+    Ok(())
+}
 
-    // The one place internal syntax is produced: weighted facts over indexed
-    // latents, one rule per assertion, one conjunction. No identifier text
-    // appears, so nothing a caller wrote can reach Prolog as text.
+/// Lay out one declared source's latents, its source row and its assertion rows.
+fn lay_out_source(
+    model: &mut Model,
+    source: &SourceId,
+    dependency: Dependency,
+    keys: &[(&Key<'_>, &Stated)],
+) -> Result<(), Error> {
+    if keys.is_empty() {
+        return Err(Error::invalid(format!(
+            "source `{}` declares {} but asserts nothing; an unused declaration is an \
+             assumption with no model behind it",
+            source.as_str(),
+            dependency.label()
+        )));
+    }
+    let first = model.latents.len();
+    if dependency == Dependency::SharedLatent {
+        model.latents.push(shared_prior(source, keys)?);
+    } else {
+        model
+            .latents
+            .extend(keys.iter().map(|(_, stated)| stated.prior));
+    }
+    model.sources.push(json!({
+        "source": source.as_str(),
+        "dependency": dependency.label(),
+        "latents": (model.latents.len() - first) as u64,
+        "assertions": keys.len() as u64,
+    }));
+    for (offset, ((_, proposition), stated)) in keys.iter().enumerate() {
+        let latent = match dependency {
+            Dependency::SharedLatent => first,
+            Dependency::IndependentPerUniqueAssertion => first + offset,
+        } as u64;
+        model.assignments.push(latent);
+        // The prior travels as its exact bits, not as a decimal: two priors
+        // that print alike but differ in bits must not look alike here.
+        model.assertions.push(json!({
+            "source": source.as_str(),
+            "proposition": proposition.as_str(),
+            "prior_bits": format!("{:016x}", stated.prior.to_bits()),
+            "statements": stated.statements,
+            "latent": latent,
+        }));
+    }
+    Ok(())
+}
+
+/// The one prior a shared latent holds, or a refusal naming the first that differs.
+fn shared_prior(source: &SourceId, keys: &[(&Key<'_>, &Stated)]) -> Result<f64, Error> {
+    let shared = keys[0].1.prior;
+    if let Some(((_, proposition), stated)) = keys
+        .iter()
+        .find(|(_, stated)| stated.prior.to_bits() != shared.to_bits())
+    {
+        return Err(Error::invalid(format!(
+            "source `{}` declares a shared latent but states {} for `{}` and {} for \
+             `{}`; one latent holds one probability",
+            source.as_str(),
+            shared,
+            keys[0].0 .1.as_str(),
+            stated.prior,
+            proposition.as_str()
+        )));
+    }
+    Ok(shared)
+}
+
+/// The one place internal syntax is produced: weighted facts over indexed
+/// latents, one rule per assertion, one conjunction. No identifier text
+/// appears, so nothing a caller wrote can reach Prolog as text.
+fn program(latents: &[f64], assignments: &[u64]) -> String {
     let mut program = String::new();
     for (index, prior) in latents.iter().enumerate() {
         program.push_str(&format!("{prior:e}::c{index}.\n"));
@@ -658,13 +709,7 @@ fn admit(problem: &Problem) -> Result<Model, Error> {
         .map(|index| format!("p{index}"))
         .collect();
     program.push_str(&format!("q :- {}.\nquery(q).\n", query.join(",")));
-    Ok(Model {
-        latents,
-        assignments,
-        program,
-        sources,
-        assertions,
-    })
+    program
 }
 
 /// What each diagnostic family can say about this profile (CO-STAT-03). The
