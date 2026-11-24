@@ -1944,6 +1944,11 @@ fn a_keyed_server_refuses_a_portable_request_state_it_did_not_sign() {
     for (token, why) in [
         (format!("offload-signed:1:{mac}:{}", edit(inner)), "edited"),
         (inner.to_string(), "unsigned"),
+        (
+            signed.replace(mac, &format!("０{}", "0".repeat(61))),
+            "non-ASCII tag",
+        ),
+        (signed.replace(mac, &"g".repeat(64)), "non-hex tag"),
         (signed.replace(mac, &"0".repeat(64)), "wrong signature"),
     ] {
         let refused = resume(Some(KEY), &token);

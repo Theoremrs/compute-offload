@@ -52,6 +52,13 @@ type and validates it against the schema, and validates every fixture.
 The binding-specific contract is versioned alongside this document in
 `SPEC-OFFLOAD-BINDING-v0.md`.
 
+`context_query` and `context_recall` are distinct operation kinds for Theorem's
+cost history. They do not grant a portable runtime access to Theorem context.
+
+If a dispatched receipt cannot reconcile, the unresolved error receipt
+retains `output.accounting_evidence` with its reservation ID and the reported
+meters. These are recovery claims, not settled spend or consumable output.
+
 ## Versioning
 
 - Additive fields are a **minor** version bump. Consumers must ignore unknown
@@ -91,6 +98,11 @@ and an optional observed outcome for each invocation. Missing labels remain
 unknown until verification; confidence is never relabelled as ground truth.
 A below-floor result is handed forward as `learned_handoff.value`, with its
 source receipt and executor identity, while excluding that arm from replanning.
+Those attempt receipts are retained for accounting, not supplied as dependency
+results. The operation ledger sums token, GPU, and elapsed time across
+sequential attempts, adding only observed CPU time from handoffs. The terminal
+receipt determines the route and quality; unobserved terminal CPU time retains
+the planner's estimate.
 
 
 ## Speech amendment

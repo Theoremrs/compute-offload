@@ -1184,48 +1184,22 @@ impl RunAccumulator {
             budget,
         } = *services;
         let mut residual = op.clone();
-        let mut fallback_planner = planner.clone();
-        if let Some((learned_receipt, feedback)) = planner.runtime.registry.execute(
-            op,
-            &step.selected.executor,
-            planner.runtime.calibrator.as_ref(),
-        ) {
-            self.learned_feedback.push(feedback);
-            let below_floor = learned_receipt
-                .fitness
-                .is_some_and(|fitness| fitness + f64::EPSILON < op.quality_floor);
-            if !below_floor {
-                let receipt = account_dispatch(op, learned_receipt, budget, reservation.as_ref());
+        let mut fallback_planner = std::borrow::Cow::Borrowed(planner);
+        let first_attempt = self.receipts.len();
+        let (dispatch, feedback) = dispatch_learned(
+            &mut residual,
+            step,
+            &mut fallback_planner,
+            budget,
+            reservation.as_ref(),
+        );
+        self.learned_feedback.extend(feedback);
+        match dispatch {
+            LearnedDispatch::Terminal(receipt) => {
                 self.record(receipt, ledger);
                 return;
             }
-            // This receipt is handoff evidence, not the terminal operation result.
-            if let Some((budget, reservation)) = budget.zip(reservation.as_ref()) {
-                if let Err(error) = budget.reconcile(reservation, &learned_receipt) {
-                    let receipt =
-                        fail_accounting(op, learned_receipt.executor, budget, reservation, error);
-                    self.record(receipt, ledger);
-                    return;
-                }
-            }
-            learned::handoff_input(&mut residual, &learned_receipt);
-            ledger.record_measured(&learned_receipt);
-            self.receipts.push(learned_receipt);
-        } else {
-            // Binding may invalidate an executor's acceptance predicate.
-            // No invocation happened, so return the hold before replanning.
-            if let Some((budget, reservation)) = budget.zip(reservation.as_ref()) {
-                assert!(
-                    budget.release_undispatched(reservation),
-                    "the undispatched learned attempt still owns its reservation"
-                );
-            }
-            if let ExecutorKind::Learned { executor_id, .. } = &step.selected.executor {
-                fallback_planner.runtime.registry.unregister(executor_id);
-            }
-            residual
-                .candidates
-                .retain(|candidate| candidate.executor != step.selected.executor);
+            LearnedDispatch::Retry(handoff) => self.receipts.extend(handoff),
         }
         let fallback = execute_operations_with_services(
             vec![residual],
@@ -1240,14 +1214,69 @@ impl RunAccumulator {
         // All fallback receipts are already accounted for. Only the terminal
         // receipt becomes available to downstream dependencies.
         let final_receipt = fallback_receipts.pop();
-        for receipt in fallback_receipts {
-            ledger.record_measured(&receipt);
-            self.receipts.push(receipt);
-        }
+        self.receipts.extend(fallback_receipts);
         if let Some(receipt) = final_receipt {
-            self.record(receipt, ledger);
+            ledger.record_measured_after(&receipt, &self.receipts[first_attempt..]);
+            self.receipts_by_id
+                .insert(receipt.operation_id.clone(), receipt.clone());
+            self.receipts.push(receipt);
+        } else if let Some((last, earlier)) = self.receipts[first_attempt..].split_last() {
+            ledger.record_measured_after(last, earlier);
         }
     }
+}
+
+pub(crate) enum LearnedDispatch {
+    Terminal(ExecutionReceipt),
+    /// A retry may have no receipt when the bound operation was not accepted.
+    Retry(Option<ExecutionReceipt>),
+}
+
+/// Both runtimes settle a learned call before choosing or reserving another arm.
+pub(crate) fn dispatch_learned(
+    op: &mut Operation,
+    step: &crate::PlannedOperation,
+    planner: &mut std::borrow::Cow<'_, crate::OperationPlanner>,
+    budget: Option<&BudgetLedger>,
+    reservation: Option<&Reservation>,
+) -> (LearnedDispatch, Option<crate::feedback::LearnedFeedback>) {
+    let Some((receipt, feedback)) = planner.runtime.registry.execute(
+        op,
+        &step.selected.executor,
+        planner.runtime.calibrator.as_ref(),
+    ) else {
+        if let Some((budget, reservation)) = budget.zip(reservation) {
+            assert!(budget.release_undispatched(reservation));
+        }
+        // Binding can invalidate the arm's acceptance predicate. Exclude it
+        // from this step's replanning without changing the caller's registry.
+        if let ExecutorKind::Learned { executor_id, .. } = &step.selected.executor {
+            planner.to_mut().runtime.registry.unregister(executor_id);
+        }
+        op.candidates
+            .retain(|candidate| candidate.executor != step.selected.executor);
+        return (LearnedDispatch::Retry(None), None);
+    };
+    let dispatch = if receipt
+        .fitness
+        .is_some_and(|fitness| fitness + f64::EPSILON < op.quality_floor)
+    {
+        match reconcile(budget, reservation, &receipt) {
+            Ok(()) => {
+                learned::handoff_input(op, &receipt);
+                LearnedDispatch::Retry(Some(receipt))
+            }
+            Err(error) => {
+                let (budget, reservation) = budget
+                    .zip(reservation)
+                    .expect("reconciliation requires a reservation");
+                LearnedDispatch::Terminal(fail_accounting(op, &receipt, budget, reservation, error))
+            }
+        }
+    } else {
+        LearnedDispatch::Terminal(account_dispatch(op, receipt, budget, reservation))
+    };
+    (dispatch, Some(feedback))
 }
 
 pub(crate) fn pre_dispatch_refusal(
@@ -1382,24 +1411,36 @@ pub(crate) fn account_dispatch(
     let (Some(budget), Some(reservation)) = (budget, reservation) else {
         return admit_quality(op, receipt);
     };
-    let executor = receipt.executor.clone();
-    let accounted = crate::budget::validate_receipt(reservation, &receipt).and_then(|()| {
-        let receipt = admit_quality(op, receipt);
-        budget.reconcile(reservation, &receipt)?;
-        Ok(receipt)
-    });
-    accounted.unwrap_or_else(|error| fail_accounting(op, executor, budget, reservation, error))
+    if let Err(error) = crate::budget::validate_receipt(reservation, &receipt) {
+        return fail_accounting(op, &receipt, budget, reservation, error);
+    }
+    let receipt = admit_quality(op, receipt);
+    match budget.reconcile(reservation, &receipt) {
+        Ok(()) => receipt,
+        Err(error) => fail_accounting(op, &receipt, budget, reservation, error),
+    }
 }
 
 fn fail_accounting(
     op: &Operation,
-    executor: ExecutorKind,
+    rejected: &ExecutionReceipt,
     budget: &BudgetLedger,
     reservation: &Reservation,
     error: BudgetError,
 ) -> ExecutionReceipt {
     let _ = budget.cancel(reservation);
-    ExecutionReceipt::error(op, executor, &error.to_string())
+    // Preserve the provider's claim for recovery without treating it as a
+    // settlement, exposing its output, or changing the reservation identity.
+    let mut receipt = ExecutionReceipt::error(op, rejected.executor.clone(), &error.to_string());
+    receipt.output["accounting_evidence"] = json!({
+        "reservation_id": reservation.reservation_id,
+        "reported_operation_id": rejected.operation_id,
+        "reported_receipt_hash": rejected.receipt_hash,
+        "reported_model_id": rejected.model_id,
+        "reported_cost": rejected.cost,
+        "reported_cpu_time_observation": rejected.cpu_time_observation,
+    });
+    receipt
         .with_evidence(vec![EvidenceClass::Unresolved])
         .with_unobserved_cpu()
 }
@@ -1607,6 +1648,8 @@ pub(crate) fn is_recomputation_kind(kind: &OperationKind) -> bool {
         | OperationKind::EqualityRewrite => true,
         // A model request: the frontier owns it, and it is never local CPU work.
         OperationKind::NeuralSynthesis => false,
+        // Theorem owns access to live context; the portable kind only names it.
+        OperationKind::ContextQuery | OperationKind::ContextRecall => false,
         // Planned onto a model or learned route; no shipped CPU arm exists.
         OperationKind::CodeSynthesisSurrogate => false,
         // The qualified synthesis route invokes a native solver.
@@ -1719,6 +1762,17 @@ impl OffloadLedger {
     /// ledger entry, so totals reflect measured CPU cost rather than the
     /// planner's estimate. No-op if the operation is not in the ledger.
     pub fn record_measured(&mut self, receipt: &ExecutionReceipt) {
+        self.record_measured_after(receipt, &[]);
+    }
+
+    /// Sum resources and wall time for sequential attempts. Only the terminal
+    /// receipt supplies route and quality; an unobserved terminal CPU time
+    /// retains the plan estimate, and unobserved handoff CPU adds nothing.
+    pub(crate) fn record_measured_after(
+        &mut self,
+        receipt: &ExecutionReceipt,
+        handoffs: &[ExecutionReceipt],
+    ) {
         if let Some(entry) = self
             .entries
             .iter_mut()
@@ -1734,11 +1788,20 @@ impl OffloadLedger {
             if !receipt.cpu_time_observation.is_observed() {
                 entry.selected.cpu_ms = prior_cpu;
             }
+            for attempt in handoffs {
+                entry.selected.prompt_tokens += attempt.cost.prompt_tokens;
+                entry.selected.completion_tokens += attempt.cost.completion_tokens;
+                entry.selected.gpu_seconds += attempt.cost.gpu_seconds;
+                entry.selected.latency_ms += attempt.cost.latency_ms;
+                if attempt.cpu_time_observation.is_observed() {
+                    entry.selected.cpu_ms += attempt.cost.cpu_ms;
+                }
+            }
             entry.selected.prompt_tokens += injected_tokens;
             entry.selected_executor = receipt.executor.clone();
             entry.tokens_saved = (entry.baseline.tokens() - entry.selected.tokens()).max(0.0);
             entry.gpu_seconds_saved =
-                (entry.baseline.gpu_seconds - receipt.cost.gpu_seconds).max(0.0);
+                (entry.baseline.gpu_seconds - entry.selected.gpu_seconds).max(0.0);
         }
     }
 }

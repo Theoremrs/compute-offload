@@ -119,17 +119,16 @@ fn verified_state(token: &str) -> Result<&str, String> {
         .strip_prefix(SIGNED_STATE_PREFIX)
         .and_then(|rest| rest.split_once(':'))
         .ok_or_else(refused)?;
-    let tag = (tag.len() == 64)
-        .then(|| {
-            (0..32)
-                .map(|at| u8::from_str_radix(&tag[2 * at..2 * at + 2], 16).ok())
-                .collect::<Option<Vec<u8>>>()
-        })
-        .flatten()
-        .ok_or_else(refused)?;
+    if tag.len() != 64 || !tag.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(refused());
+    }
+    let mut decoded = [0; 32];
+    for (at, byte) in decoded.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&tag[2 * at..2 * at + 2], 16).map_err(|_| refused())?;
+    }
     let mut mac = state_mac(key);
     mac.update(state.as_bytes());
-    mac.verify_slice(&tag).map_err(|_| refused())?;
+    mac.verify_slice(&decoded).map_err(|_| refused())?;
     Ok(state)
 }
 

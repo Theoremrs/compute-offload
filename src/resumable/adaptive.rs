@@ -249,6 +249,8 @@ fn is_appendable(kind: &OperationKind) -> bool {
         // Host-sandboxed execution can observe or change state outside the run.
         // bounding it is the open CO-RUN-07 gate, so an append never grants it.
         OperationKind::CodeExec => false,
+        // Only Theorem can authorize reads of its live context.
+        OperationKind::ContextQuery | OperationKind::ContextRecall => false,
     }
 }
 

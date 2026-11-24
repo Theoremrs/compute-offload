@@ -6,6 +6,9 @@ use compute_offload::executors::{
     execute_operations_with_planner, ExecutionContext, ExecutionReceipt, ExecutorRegistry,
     OperationExecutor,
 };
+use compute_offload::resumable::{
+    execute_until_synthesis_with, resume_plan_with, ExecutionOutcome, SynthesisResult,
+};
 use compute_offload::{
     Calibrator, CostEstimate, DefaultCalibrator, ExecutorKind, LearnedExecutor, LearnedOutput,
     LearnedRegistry, Operation, OperationKind, OperationPlanner, Outcome, PhysicalCandidate,
@@ -445,7 +448,10 @@ impl LearnedExecutor for CountingLearned {
         "v1"
     }
     fn accepts(&self, op: &Operation) -> bool {
-        op.kind == OperationKind::CodeExec
+        matches!(
+            op.kind,
+            OperationKind::CodeExec | OperationKind::NeuralSynthesis
+        )
     }
     fn parameter_count(&self) -> u64 {
         1
@@ -488,6 +494,7 @@ impl OperationExecutor for CountingHost {
                 quality: 0.99,
                 prompt_tokens: 1_000.0,
                 completion_tokens: 50.0,
+                latency_ms: 5.0,
                 ..CostEstimate::default()
             },
             op.input_key.clone(),
@@ -766,6 +773,13 @@ fn assert_learned_handoff_accounts_each_attempt(max_concurrent: Option<u64>) {
         fallback.output["learned_handoff"]["source_receipt"],
         learned.receipt_hash
     );
+    let measured = run.ledger.entries[0].selected;
+    assert_eq!(
+        measured.latency_ms,
+        fallback.cost.latency_ms + learned.cost.latency_ms
+    );
+    assert_eq!(measured.quality, fallback.cost.quality);
+    assert_eq!(run.ledger.totals().selected_prompt_tokens, 1_000.0);
     let budget = run.budget.expect("a configured run snapshots");
     assert_eq!(budget.reservations.len(), 2);
     for receipt in [learned, fallback] {
@@ -794,6 +808,149 @@ fn learned_handoff_accounts_each_attempt_once() {
 #[test]
 fn learned_handoff_can_use_a_single_concurrency_slot() {
     assert_learned_handoff_accounts_each_attempt(Some(1));
+}
+
+#[test]
+fn resumable_code_exec_hands_off_a_below_floor_learned_result() {
+    let learned_runs = Arc::new(AtomicUsize::new(0));
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let planner = learned_planner(
+        0.95,
+        0.2,
+        CostEstimate::default(),
+        &learned_runs,
+        Some(BudgetLimits {
+            max_concurrent: Some(1),
+            ..BudgetLimits::default()
+        }),
+    );
+    let ExecutionOutcome::Complete(run) = execute_until_synthesis_with(
+        vec![model_op(1_000.0, 0.8)],
+        None,
+        planner.config.clone(),
+        &counting_host(&model_calls),
+        &planner,
+    ) else {
+        panic!("the bound host handles the CodeExec fallback locally");
+    };
+    let [learned, fallback] = run.receipts.as_slice() else {
+        panic!("expected both the rejected attempt and the terminal receipt");
+    };
+    assert_eq!(learned.fitness, Some(0.2));
+    assert_eq!(
+        fallback.output["learned_handoff"]["source_receipt"],
+        learned.receipt_hash
+    );
+    assert_eq!(
+        (
+            learned_runs.load(Ordering::SeqCst),
+            model_calls.load(Ordering::SeqCst)
+        ),
+        (1, 1)
+    );
+    assert_eq!(run.budget.unwrap().reservations.len(), 2);
+}
+
+#[test]
+fn resumable_synthesis_only_pends_a_selected_external_route() {
+    for raw in [0.95, 0.2] {
+        let learned_runs = Arc::new(AtomicUsize::new(0));
+        let planner = learned_planner(
+            0.95,
+            raw,
+            CostEstimate::default(),
+            &learned_runs,
+            Some(BudgetLimits {
+                max_concurrent: Some(1),
+                ..BudgetLimits::default()
+            }),
+        );
+        let mut synthesis = model_op(1_000.0, 0.8);
+        synthesis.kind = OperationKind::NeuralSynthesis;
+        let registry = ExecutorRegistry::with_default_cpu_arms();
+        let mut operations = vec![synthesis];
+        if raw < 0.8 {
+            let mut consumer = Operation::new("consumer", OperationKind::SetIntersection);
+            consumer.input_key =
+                json!({"left": {"$from": "link", "path": "/node_ids"}, "right": ["final"]});
+            operations.push(consumer);
+        }
+        let outcome = execute_until_synthesis_with(
+            operations,
+            None,
+            planner.config.clone(),
+            &registry,
+            &planner,
+        );
+        assert_eq!(learned_runs.load(Ordering::SeqCst), 1);
+        if raw >= 0.8 {
+            let ExecutionOutcome::Complete(run) = outcome else {
+                panic!("an accepted learned route needs no external request");
+            };
+            assert_eq!(run.receipts.len(), 1);
+            assert_eq!(run.receipts[0].fitness, Some(raw));
+            continue;
+        }
+        let ExecutionOutcome::PendingSynthesis(pending) = outcome else {
+            panic!("the below-floor result should pend its model fallback");
+        };
+        let [request] = pending.requests.as_slice() else {
+            panic!("only the fallback should pend");
+        };
+        assert_eq!(request.model_preferences["executor"], "expensive_model");
+        let handoff: serde_json::Value = serde_json::from_str(&request.prompt).unwrap();
+        let source = handoff["learned_handoff"]["source_receipt"]
+            .as_str()
+            .unwrap();
+        let ExecutionOutcome::Complete(run) = resume_plan_with(
+            &pending.request_state,
+            vec![SynthesisResult {
+                operation_id: "link".into(),
+                output: json!({"node_ids": ["final"]}),
+                cost: CostEstimate {
+                    prompt_tokens: 123.0,
+                    latency_ms: 6.0,
+                    quality: 0.9,
+                    ..Default::default()
+                },
+                raw_confidence: None,
+                observed_success: None,
+                model_id: None,
+            }],
+            &registry,
+            &OperationPlanner::new(PlannerConfig::default()),
+        )
+        .unwrap() else {
+            panic!("the checkpoint should resume without the learned runtime");
+        };
+        let [learned, fallback, consumer] = run.receipts.as_slice() else {
+            panic!("expected the handoff, the fallback and its consumer");
+        };
+        assert_eq!(learned.receipt_hash, source);
+        assert_eq!(fallback.executor, ExecutorKind::ExpensiveModel);
+        assert_eq!(consumer.operation_id, "consumer");
+        assert_eq!(run.resolved_inputs["consumer"]["left"], json!(["final"]));
+        assert_eq!(run.learned_feedback.len(), 1);
+        assert_eq!(
+            run.ledger.entries[0].selected.latency_ms,
+            6.0 + learned.cost.latency_ms
+        );
+        let budget = run.budget.unwrap();
+        for receipt in [learned, fallback] {
+            assert!(budget.reservations.iter().any(|record| {
+                record.receipt_hash.as_deref() == Some(&receipt.receipt_hash)
+                    && record.state == ReservationState::Reconciled
+            }));
+        }
+        assert_eq!(
+            BudgetLedger::restore(budget)
+                .unwrap()
+                .totals()
+                .observed_prompt_tokens,
+            123.0
+        );
+        assert_eq!(learned_runs.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[test]

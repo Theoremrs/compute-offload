@@ -289,7 +289,8 @@ pub(crate) fn advance(
             // A binding failure or pre-dispatch refusal records a receipt
             // without running anything, and so does a dispatch: either way the
             // step is settled and the durable record says so.
-            Ok(()) => receipts.extend(state.receipts[committed..].iter().cloned()),
+            Ok(None) => receipts.extend(state.receipts[committed..].iter().cloned()),
+            Ok(Some(_)) => unreachable!("only shipped recomputation routes overlap"),
             Err(refusal) => {
                 let StepRefusal {
                     operation, error, ..
