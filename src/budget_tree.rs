@@ -302,107 +302,101 @@ impl ScopeRequest {
 }
 
 /// Why delegation was refused. No scope is created in any of these cases.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case", tag = "error", content = "detail")]
 pub enum DelegateError {
     /// A requested bound exceeds the parent's bound on that axis.
+    #[error("child scope widens {axis}: {requested} requested against a ceiling of {ceiling}")]
     Widened {
         axis: LimitAxis,
         requested: u64,
         ceiling: u64,
     },
     /// The request names a capability the parent was never granted.
-    CapabilityNotGranted {
-        capability: String,
-    },
+    #[error("capability '{capability}' was never granted to the parent scope")]
+    CapabilityNotGranted { capability: String },
     /// The parent scope has no delegations left.
-    DepthExhausted {
-        inquiry: InquiryId,
-        max_depth: u32,
-    },
+    #[error("inquiry '{inquiry}' cannot delegate again at depth bound {max_depth}")]
+    DepthExhausted { inquiry: InquiryId, max_depth: u32 },
     /// The parent scope's subtree already holds as many inquiries as it allows.
+    #[error("inquiry '{inquiry}' subtree already holds {max_inquiries} inquiries")]
     InquiriesExhausted {
         inquiry: InquiryId,
         max_inquiries: u64,
     },
     /// The tree already holds as many scopes as it may ever hold.
-    ScopeCeilingReached {
-        inquiry: InquiryId,
-        ceiling: u64,
-    },
+    #[error("inquiry '{inquiry}' cannot grow: the tree holds its ceiling of {ceiling} scopes")]
+    ScopeCeilingReached { inquiry: InquiryId, ceiling: u64 },
     /// The parent scope's wall budget is spent; a child cannot buy time.
-    DeadlineExceeded {
-        inquiry: InquiryId,
-    },
+    #[error("inquiry '{inquiry}' has spent its wall-time budget")]
+    DeadlineExceeded { inquiry: InquiryId },
     /// A requested wall window cannot be represented as an absolute instant on
     /// this platform. Refused rather than wrapped into an earlier deadline.
+    #[error("inquiry '{inquiry}' requested a {requested_millis} ms window that cannot be represented as a deadline")]
     DeadlineUnrepresentable {
         inquiry: InquiryId,
         requested_millis: u64,
     },
-    UnknownInquiry {
-        inquiry: InquiryId,
-    },
+    #[error("unknown inquiry '{inquiry}'")]
+    UnknownInquiry { inquiry: InquiryId },
 }
 
 /// Why a dispatch was refused before any allowance was held.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case", tag = "error", content = "detail")]
 pub enum DispatchError {
     /// A scope bound is used up: `used` against `limit`.
+    #[error("{axis} bound reached: {used} used of {limit}")]
     Scope {
         axis: LimitAxis,
         used: u64,
         limit: u64,
     },
     /// A declared output allowance exceeds the scope's remaining output budget.
-    OutputAllowanceExceeded {
-        requested: u64,
-        remaining: u64,
-    },
+    #[error("output allowance {requested} exceeds the {remaining} bytes left in this scope")]
+    OutputAllowanceExceeded { requested: u64, remaining: u64 },
     /// An attempt under a scope with an output bound declared no allowance, and
     /// zero is not accepted as a substitute for "unbounded".
+    #[error("inquiry '{inquiry}' holds an output bound of {bound} bytes, so the attempt must declare an output allowance; 0 is a declaration of no payload, not of unbounded output")]
     OutputAllowanceUndeclared {
         inquiry: InquiryId,
         /// The tightest output bound the attempt would have to fit inside.
         bound: u64,
     },
     /// The attempt needs a capability this scope was never granted.
+    #[error("inquiry '{inquiry}' was never granted capability '{capability}' that this attempt requires")]
     CapabilityNotHeld {
         inquiry: InquiryId,
         capability: String,
     },
     /// The scope's wall budget is spent.
-    DeadlineExceeded {
-        inquiry: InquiryId,
-    },
+    #[error("inquiry '{inquiry}' has spent its wall-time budget")]
+    DeadlineExceeded { inquiry: InquiryId },
     /// This scope already holds an attempt with the same operation and invocation.
-    DuplicateAttempt {
-        attempt: AttemptId,
-    },
-    UnknownInquiry {
-        inquiry: InquiryId,
-    },
+    #[error("attempt '{attempt}' is already dispatched in this inquiry")]
+    DuplicateAttempt { attempt: AttemptId },
+    #[error("unknown inquiry '{inquiry}'")]
+    UnknownInquiry { inquiry: InquiryId },
     /// The shared ledger refused the reservation, or the estimate was invalid.
+    #[error("shared ledger refused the reservation: {0}")]
     Ledger(BudgetError),
 }
 
 /// Why a settlement or release could not be recorded. Nothing is mutated in
 /// either book until every check below has passed, so a refusal leaves the
 /// attempt exactly as it found it.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case", tag = "error", content = "detail")]
 pub enum SettleError {
     /// No attempt with this identity was dispatched by this tree.
-    UnknownAttempt {
-        attempt: AttemptId,
-    },
+    #[error("unknown attempt '{attempt}'")]
+    UnknownAttempt { attempt: AttemptId },
     /// The handle is not the one this tree issued for that attempt identity: its
     /// inquiry, operation, invocation or reservation does not match the book.
-    UnboundHandle {
-        attempt: AttemptId,
-    },
+    #[error("handle for attempt '{attempt}' is not the one this tree issued for it")]
+    UnboundHandle { attempt: AttemptId },
     /// The receipt was sealed for a different operation than this attempt called.
+    #[error("receipt for operation '{found}' cannot settle attempt '{attempt}', which called '{expected}'")]
     UnrelatedReceipt {
         attempt: AttemptId,
         expected: String,
@@ -410,18 +404,18 @@ pub enum SettleError {
     },
     /// The receipt's seal does not cover its contents, so neither its cost nor
     /// its output can be trusted as a record of anything.
+    #[error("receipt '{receipt_hash}' does not verify against its own contents, so it cannot settle attempt '{attempt}'")]
     UnverifiedReceipt {
         attempt: AttemptId,
         receipt_hash: String,
     },
     /// The receipt's measured cost is not a valid estimate: finite and
     /// non-negative on every component.
-    InvalidCost {
-        attempt: AttemptId,
-        reason: String,
-    },
+    #[error("receipt for attempt '{attempt}' has an invalid cost: {reason}")]
+    InvalidCost { attempt: AttemptId, reason: String },
     /// The attempt already closed with a receipt, and a different receipt cannot
     /// rewrite that outcome.
+    #[error("attempt '{attempt}' already settled with receipt '{settled_hash}'; receipt '{conflicting_hash}' cannot rewrite that outcome")]
     ConflictingSettlement {
         attempt: AttemptId,
         settled_hash: String,
@@ -429,149 +423,18 @@ pub enum SettleError {
     },
     /// The attempt is already closed by an outcome other than a receipt, so no
     /// receipt may be attached to it and it may not be written off.
-    ClosedAttempt {
-        attempt: AttemptId,
-    },
+    #[error("attempt '{attempt}' is closed by an outcome other than a receipt")]
+    ClosedAttempt { attempt: AttemptId },
     /// A write-off was asked for an attempt still in flight. Its outcome is not
     /// yet known to be absent, so cancel it first and write it off only once the
     /// uncertainty is recorded.
-    NotReleased {
-        attempt: AttemptId,
-    },
+    #[error(
+        "attempt '{attempt}' is still in flight; release it as uncertain before writing it off"
+    )]
+    NotReleased { attempt: AttemptId },
+    #[error("shared ledger refused the settlement: {0}")]
     Ledger(BudgetError),
 }
-
-impl fmt::Display for DelegateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Widened {
-                axis,
-                requested,
-                ceiling,
-            } => write!(
-                f,
-                "child scope widens {axis}: {requested} requested against a ceiling of {ceiling}"
-            ),
-            Self::CapabilityNotGranted { capability } => write!(
-                f,
-                "capability '{capability}' was never granted to the parent scope"
-            ),
-            Self::DepthExhausted { inquiry, max_depth } => write!(
-                f,
-                "inquiry '{inquiry}' cannot delegate again at depth bound {max_depth}"
-            ),
-            Self::InquiriesExhausted {
-                inquiry,
-                max_inquiries,
-            } => write!(
-                f,
-                "inquiry '{inquiry}' subtree already holds {max_inquiries} inquiries"
-            ),
-            Self::ScopeCeilingReached { inquiry, ceiling } => write!(
-                f,
-                "inquiry '{inquiry}' cannot grow: the tree holds its ceiling of {ceiling} scopes"
-            ),
-            Self::DeadlineExceeded { inquiry } => {
-                write!(f, "inquiry '{inquiry}' has spent its wall-time budget")
-            }
-            Self::DeadlineUnrepresentable {
-                inquiry,
-                requested_millis,
-            } => write!(
-                f,
-                "inquiry '{inquiry}' requested a {requested_millis} ms window that cannot be represented as a deadline"
-            ),
-            Self::UnknownInquiry { inquiry } => write!(f, "unknown inquiry '{inquiry}'"),
-        }
-    }
-}
-
-impl fmt::Display for DispatchError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Scope { axis, used, limit } => {
-                write!(f, "{axis} bound reached: {used} used of {limit}")
-            }
-            Self::OutputAllowanceExceeded {
-                requested,
-                remaining,
-            } => write!(
-                f,
-                "output allowance {requested} exceeds the {remaining} bytes left in this scope"
-            ),
-            Self::OutputAllowanceUndeclared { inquiry, bound } => write!(
-                f,
-                "inquiry '{inquiry}' holds an output bound of {bound} bytes, so the attempt must declare an output allowance; 0 is a declaration of no payload, not of unbounded output"
-            ),
-            Self::CapabilityNotHeld { inquiry, capability } => write!(
-                f,
-                "inquiry '{inquiry}' was never granted capability '{capability}' that this attempt requires"
-            ),
-            Self::DeadlineExceeded { inquiry } => {
-                write!(f, "inquiry '{inquiry}' has spent its wall-time budget")
-            }
-            Self::DuplicateAttempt { attempt } => {
-                write!(
-                    f,
-                    "attempt '{attempt}' is already dispatched in this inquiry"
-                )
-            }
-            Self::UnknownInquiry { inquiry } => write!(f, "unknown inquiry '{inquiry}'"),
-            Self::Ledger(error) => write!(f, "shared ledger refused the reservation: {error}"),
-        }
-    }
-}
-
-impl fmt::Display for SettleError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownAttempt { attempt } => write!(f, "unknown attempt '{attempt}'"),
-            Self::UnboundHandle { attempt } => write!(
-                f,
-                "handle for attempt '{attempt}' is not the one this tree issued for it"
-            ),
-            Self::UnrelatedReceipt {
-                attempt,
-                expected,
-                found,
-            } => write!(
-                f,
-                "receipt for operation '{found}' cannot settle attempt '{attempt}', which called '{expected}'"
-            ),
-            Self::UnverifiedReceipt {
-                attempt,
-                receipt_hash,
-            } => write!(
-                f,
-                "receipt '{receipt_hash}' does not verify against its own contents, so it cannot settle attempt '{attempt}'"
-            ),
-            Self::InvalidCost { attempt, reason } => {
-                write!(f, "receipt for attempt '{attempt}' has an invalid cost: {reason}")
-            }
-            Self::ConflictingSettlement {
-                attempt,
-                settled_hash,
-                conflicting_hash,
-            } => write!(
-                f,
-                "attempt '{attempt}' already settled with receipt '{settled_hash}'; receipt '{conflicting_hash}' cannot rewrite that outcome"
-            ),
-            Self::ClosedAttempt { attempt } => write!(
-                f,
-                "attempt '{attempt}' is closed by an outcome other than a receipt"
-            ),
-            Self::NotReleased { attempt } => write!(
-                f,
-                "attempt '{attempt}' is still in flight; release it as uncertain before writing it off"
-            ),
-            Self::Ledger(error) => write!(f, "shared ledger refused the settlement: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for DelegateError {}
-impl std::error::Error for DispatchError {}
-impl std::error::Error for SettleError {}
 
 /// What a settlement recorded, separating the provider spend that already
 /// happened from the question of whether a scope can admit the result it came
@@ -975,95 +838,15 @@ impl<'a> DelegationTree<'a> {
         }
 
         let requested = request.limits.clone().unwrap_or_default();
-        let max_depth = child_depth(parent_scope, requested.max_depth, parent)?;
-        let max_calls = narrow(
-            LimitAxis::Calls,
-            requested.max_calls,
-            parent_scope.max_calls,
-        )?;
-        let max_concurrent = narrow(
-            LimitAxis::Concurrent,
-            requested.max_concurrent,
-            parent_scope.max_concurrent,
-        )?;
-        let max_wall_millis = narrow(
-            LimitAxis::WallMillis,
+        let limits = ChildLimits::narrow(parent_scope, &requested, parent)?;
+        check_room(&guard, parent_scope, parent)?;
+        let deadline = child_deadline(
+            now,
+            parent_scope.deadline,
             requested.max_wall_millis,
-            parent_scope.max_wall_millis,
+            parent,
         )?;
-        let max_output_bytes = narrow(
-            LimitAxis::OutputBytes,
-            requested.max_output_bytes,
-            parent_scope.max_output_bytes,
-        )?;
-        let max_inquiries = narrow(
-            LimitAxis::Inquiries,
-            requested.max_inquiries,
-            parent_scope.max_inquiries,
-        )?;
-        // Breadth needs its own bound because depth does not supply one: a
-        // parent with depth left can still be full of siblings. The count is
-        // only walked when the parent actually named a breadth bound.
-        if let Some(limit) = parent_scope.max_inquiries {
-            if subtree_usage(&guard, parent).inquiries >= limit {
-                return Err(DelegateError::InquiriesExhausted {
-                    inquiry: parent.clone(),
-                    max_inquiries: limit,
-                });
-            }
-        }
-        if guard.scopes.len() as u64 >= MAX_SCOPE_COUNT {
-            return Err(DelegateError::ScopeCeilingReached {
-                inquiry: parent.clone(),
-                ceiling: MAX_SCOPE_COUNT,
-            });
-        }
-        // A child inherits its parent's absolute window and cannot extend it. A
-        // declared window is measured against the time the parent has left, not
-        // against the parent's original declaration; an omitted one is the
-        // parent's own declaration and needs no such comparison, because the
-        // parent's deadline already bounds it.
-        let declared_millis = requested.max_wall_millis;
-        if let (Some(millis), Some(parent_deadline)) = (declared_millis, parent_scope.deadline) {
-            let remaining = parent_deadline.saturating_duration_since(now).as_millis();
-            let remaining = remaining.min(u64::MAX as u128) as u64;
-            if millis > remaining {
-                return Err(DelegateError::Widened {
-                    axis: LimitAxis::WallMillis,
-                    requested: millis,
-                    ceiling: remaining,
-                });
-            }
-        }
-        // A narrow wall request only moves the deadline earlier than the parent's.
-        let requested_deadline = match declared_millis {
-            Some(millis) => Some(now_plus(now, millis).ok_or(
-                DelegateError::DeadlineUnrepresentable {
-                    inquiry: parent.clone(),
-                    requested_millis: millis,
-                },
-            )?),
-            None => None,
-        };
-        let deadline = match (parent_scope.deadline, requested_deadline) {
-            (Some(parent_deadline), Some(child_deadline)) => {
-                Some(parent_deadline.min(child_deadline))
-            }
-            (Some(parent_deadline), None) => Some(parent_deadline),
-            (None, Some(child_deadline)) => Some(child_deadline),
-            (None, None) => None,
-        };
-        let capabilities = match &request.capabilities {
-            Some(wanted) => {
-                if let Some(extra) = wanted.difference(&parent_scope.capabilities).next() {
-                    return Err(DelegateError::CapabilityNotGranted {
-                        capability: extra.clone(),
-                    });
-                }
-                wanted.clone()
-            }
-            None => parent_scope.capabilities.clone(),
-        };
+        let capabilities = child_capabilities(request.capabilities.as_ref(), parent_scope)?;
 
         let depth = parent_scope.depth + 1;
         let parent_id = parent.clone();
@@ -1078,13 +861,13 @@ impl<'a> DelegationTree<'a> {
             Scope {
                 parent: Some(parent_id.clone()),
                 depth,
-                max_depth,
-                max_inquiries,
-                max_calls,
-                max_concurrent,
-                max_wall_millis,
+                max_depth: limits.max_depth,
+                max_inquiries: limits.max_inquiries,
+                max_calls: limits.max_calls,
+                max_concurrent: limits.max_concurrent,
+                max_wall_millis: limits.max_wall_millis,
                 deadline,
-                max_output_bytes,
+                max_output_bytes: limits.max_output_bytes,
                 capabilities,
             },
         );
@@ -1237,54 +1020,12 @@ impl<'a> DelegationTree<'a> {
         };
         verify_handle(attempt, entry)?;
         let bound = tightest_output_bound(&guard, &entry.inquiry);
-
-        if entry.state == BookState::Settled {
-            let settled_hash = entry.receipt_hash.clone().unwrap_or_default();
-            if settled_hash == receipt.receipt_hash {
-                return Ok(settlement_for(
-                    entry.output_bytes,
-                    entry.reserved_bytes,
-                    bound,
-                ));
-            }
-            return Err(SettleError::ConflictingSettlement {
-                attempt: attempt.attempt_id.clone(),
-                settled_hash,
-                conflicting_hash: receipt.receipt_hash.clone(),
-            });
+        if let Some(settled) = check_open(entry, &attempt.attempt_id, receipt, bound)? {
+            return Ok(settled);
         }
-        if entry.state != BookState::InFlight && entry.state != BookState::Released {
-            return Err(SettleError::ClosedAttempt {
-                attempt: attempt.attempt_id.clone(),
-            });
-        }
-
         // Attribute the receipt to this attempt before either book moves.
-        let expected = entry.operation_id.clone();
-        if receipt.operation_id != expected {
-            return Err(SettleError::UnrelatedReceipt {
-                attempt: attempt.attempt_id.clone(),
-                expected,
-                found: receipt.operation_id.clone(),
-            });
-        }
-        if !receipt.verify_hash() {
-            return Err(SettleError::UnverifiedReceipt {
-                attempt: attempt.attempt_id.clone(),
-                receipt_hash: receipt.receipt_hash.clone(),
-            });
-        }
+        attribute_receipt(entry, &attempt.attempt_id, receipt)?;
         let bytes = output_len(receipt);
-        let cost = receipt.cost;
-        // The ledger's own estimate rule, applied to a measured receipt rather
-        // than a declaration, so an unrepresentable cost cannot enter either book.
-        validate_estimate(cost).map_err(|error| SettleError::InvalidCost {
-            attempt: attempt.attempt_id.clone(),
-            reason: match error {
-                BudgetError::InvalidEstimate { reason } => reason,
-                other => other.to_string(),
-            },
-        })?;
 
         self.ledger
             .reconcile(&attempt.reservation, receipt)
@@ -1497,6 +1238,68 @@ fn settlement_for(output_bytes: u64, reserved_bytes: u64, bound: Option<u64>) ->
 
 /// Confirm a handle is the one this tree issued for the attempt it names, so a
 /// copied, stale or reconstructed handle cannot close someone else's attempt.
+/// Whether `entry` can still take `receipt`. A repeat of the receipt it
+/// already settled with converges on that settlement; any other closed
+/// outcome is refused.
+fn check_open(
+    entry: &Attempt,
+    attempt: &AttemptId,
+    receipt: &ExecutionReceipt,
+    bound: Option<u64>,
+) -> Result<Option<Settlement>, SettleError> {
+    if entry.state == BookState::Settled {
+        let settled_hash = entry.receipt_hash.clone().unwrap_or_default();
+        if settled_hash == receipt.receipt_hash {
+            return Ok(Some(settlement_for(
+                entry.output_bytes,
+                entry.reserved_bytes,
+                bound,
+            )));
+        }
+        return Err(SettleError::ConflictingSettlement {
+            attempt: attempt.clone(),
+            settled_hash,
+            conflicting_hash: receipt.receipt_hash.clone(),
+        });
+    }
+    if entry.state != BookState::InFlight && entry.state != BookState::Released {
+        return Err(SettleError::ClosedAttempt {
+            attempt: attempt.clone(),
+        });
+    }
+    Ok(None)
+}
+
+/// Refuse a receipt sealed for another operation, one whose seal does not
+/// cover its contents, or one whose measured cost the ledger's own estimate
+/// rule rejects, so an unrepresentable cost cannot enter either book.
+fn attribute_receipt(
+    entry: &Attempt,
+    attempt: &AttemptId,
+    receipt: &ExecutionReceipt,
+) -> Result<(), SettleError> {
+    if receipt.operation_id != entry.operation_id {
+        return Err(SettleError::UnrelatedReceipt {
+            attempt: attempt.clone(),
+            expected: entry.operation_id.clone(),
+            found: receipt.operation_id.clone(),
+        });
+    }
+    if !receipt.verify_hash() {
+        return Err(SettleError::UnverifiedReceipt {
+            attempt: attempt.clone(),
+            receipt_hash: receipt.receipt_hash.clone(),
+        });
+    }
+    validate_estimate(receipt.cost).map_err(|error| SettleError::InvalidCost {
+        attempt: attempt.clone(),
+        reason: match error {
+            BudgetError::InvalidEstimate { reason } => reason,
+            other => other.to_string(),
+        },
+    })
+}
+
 fn verify_handle(attempt: &AttemptHandle, entry: &Attempt) -> Result<(), SettleError> {
     if attempt.inquiry == entry.inquiry
         && attempt.operation_id == entry.operation_id
@@ -1528,6 +1331,151 @@ fn intersect(left: Option<u64>, right: Option<u64>) -> Option<u64> {
 /// Output size recorded for a receipt: the length of its compact JSON encoding.
 fn output_len(receipt: &ExecutionReceipt) -> u64 {
     receipt.output.to_string().len() as u64
+}
+
+/// A child's bounds, each narrowed against its parent's on the same axis.
+struct ChildLimits {
+    max_depth: Option<u32>,
+    max_inquiries: Option<u64>,
+    max_calls: Option<u64>,
+    max_concurrent: Option<u64>,
+    max_wall_millis: Option<u64>,
+    max_output_bytes: Option<u64>,
+}
+
+impl ChildLimits {
+    /// Narrow every requested bound, refusing the first axis that widens, in
+    /// the order depth, calls, concurrency, wall time, output, inquiries.
+    fn narrow(
+        parent_scope: &Scope,
+        requested: &TreeLimits,
+        parent: &InquiryId,
+    ) -> Result<Self, DelegateError> {
+        let max_depth = child_depth(parent_scope, requested.max_depth, parent)?;
+        let max_calls = narrow(
+            LimitAxis::Calls,
+            requested.max_calls,
+            parent_scope.max_calls,
+        )?;
+        let max_concurrent = narrow(
+            LimitAxis::Concurrent,
+            requested.max_concurrent,
+            parent_scope.max_concurrent,
+        )?;
+        let max_wall_millis = narrow(
+            LimitAxis::WallMillis,
+            requested.max_wall_millis,
+            parent_scope.max_wall_millis,
+        )?;
+        let max_output_bytes = narrow(
+            LimitAxis::OutputBytes,
+            requested.max_output_bytes,
+            parent_scope.max_output_bytes,
+        )?;
+        let max_inquiries = narrow(
+            LimitAxis::Inquiries,
+            requested.max_inquiries,
+            parent_scope.max_inquiries,
+        )?;
+        Ok(Self {
+            max_depth,
+            max_inquiries,
+            max_calls,
+            max_concurrent,
+            max_wall_millis,
+            max_output_bytes,
+        })
+    }
+}
+
+/// Refuse a child when the parent's subtree or the whole tree is full.
+///
+/// Breadth needs its own bound because depth does not supply one: a parent
+/// with depth left can still be full of siblings. The count is only walked
+/// when the parent actually named a breadth bound.
+fn check_room(
+    inner: &Inner,
+    parent_scope: &Scope,
+    parent: &InquiryId,
+) -> Result<(), DelegateError> {
+    if let Some(limit) = parent_scope.max_inquiries {
+        if subtree_usage(inner, parent).inquiries >= limit {
+            return Err(DelegateError::InquiriesExhausted {
+                inquiry: parent.clone(),
+                max_inquiries: limit,
+            });
+        }
+    }
+    if inner.scopes.len() as u64 >= MAX_SCOPE_COUNT {
+        return Err(DelegateError::ScopeCeilingReached {
+            inquiry: parent.clone(),
+            ceiling: MAX_SCOPE_COUNT,
+        });
+    }
+    Ok(())
+}
+
+/// A child inherits its parent's absolute window and cannot extend it. A
+/// declared window is measured against the time the parent has left, not
+/// against the parent's original declaration; an omitted one is the
+/// parent's own declaration and needs no such comparison, because the
+/// parent's deadline already bounds it.
+fn check_window(
+    now: Instant,
+    parent_deadline: Option<Instant>,
+    declared_millis: Option<u64>,
+) -> Result<(), DelegateError> {
+    if let (Some(millis), Some(parent_deadline)) = (declared_millis, parent_deadline) {
+        let remaining = parent_deadline.saturating_duration_since(now).as_millis();
+        let remaining = remaining.min(u64::MAX as u128) as u64;
+        if millis > remaining {
+            return Err(DelegateError::Widened {
+                axis: LimitAxis::WallMillis,
+                requested: millis,
+                ceiling: remaining,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The child's deadline: `min(parent's deadline, now + declared)`. A narrow
+/// wall request only moves the deadline earlier than the parent's.
+fn child_deadline(
+    now: Instant,
+    parent_deadline: Option<Instant>,
+    declared_millis: Option<u64>,
+    parent: &InquiryId,
+) -> Result<Option<Instant>, DelegateError> {
+    check_window(now, parent_deadline, declared_millis)?;
+    let requested_deadline = declared_millis
+        .map(|millis| {
+            now_plus(now, millis).ok_or_else(|| DelegateError::DeadlineUnrepresentable {
+                inquiry: parent.clone(),
+                requested_millis: millis,
+            })
+        })
+        .transpose()?;
+    Ok(match (parent_deadline, requested_deadline) {
+        (Some(parent_deadline), Some(child_deadline)) => Some(parent_deadline.min(child_deadline)),
+        (parent_deadline, child_deadline) => parent_deadline.or(child_deadline),
+    })
+}
+
+/// The capabilities a child holds: the parent's, or a subset it names.
+fn child_capabilities(
+    wanted: Option<&BTreeSet<String>>,
+    parent_scope: &Scope,
+) -> Result<BTreeSet<String>, DelegateError> {
+    let Some(wanted) = wanted else {
+        return Ok(parent_scope.capabilities.clone());
+    };
+    if let Some(extra) = wanted.difference(&parent_scope.capabilities).next() {
+        return Err(DelegateError::CapabilityNotGranted {
+            capability: extra.clone(),
+        });
+    }
+    Ok(wanted.clone())
 }
 
 /// Resolve a child's depth bound. Growing from a scope with no delegations left
@@ -1593,31 +1541,33 @@ fn check_ancestor_bounds(
             continue;
         };
         let usage = subtree_usage(inner, &scope_id);
-        if let Some(limit) = scope.max_calls {
-            if usage.calls >= limit {
-                return Err(DispatchError::Scope {
-                    axis: LimitAxis::Calls,
-                    used: usage.calls,
-                    limit,
-                });
-            }
-        }
-        if let Some(limit) = scope.max_concurrent {
-            if usage.in_flight >= limit {
-                return Err(DispatchError::Scope {
-                    axis: LimitAxis::Concurrent,
-                    used: usage.in_flight,
-                    limit,
-                });
-            }
-        }
+        check_bound(LimitAxis::Calls, usage.calls, scope.max_calls)?;
+        check_bound(LimitAxis::Concurrent, usage.in_flight, scope.max_concurrent)?;
         if let Some(limit) = scope.max_output_bytes {
             let remaining = limit.saturating_sub(usage.held_output_bytes);
-            tightest_bound = Some(tightest_bound.map_or(limit, |tightest| tightest.min(limit)));
-            least_remaining =
-                Some(least_remaining.map_or(remaining, |least: u64| least.min(remaining)));
+            tightest_bound = intersect(tightest_bound, Some(limit));
+            least_remaining = intersect(least_remaining, Some(remaining));
         }
     }
+    check_output_allowance(inquiry, allowance, tightest_bound, least_remaining)
+}
+
+/// Refuse a dispatch on an axis whose bound is already used up.
+fn check_bound(axis: LimitAxis, used: u64, limit: Option<u64>) -> Result<(), DispatchError> {
+    match limit {
+        Some(limit) if used >= limit => Err(DispatchError::Scope { axis, used, limit }),
+        _ => Ok(()),
+    }
+}
+
+/// Under any bounded ancestor an undeclared allowance is a missing
+/// declaration, and a declared one must fit the least output left.
+fn check_output_allowance(
+    inquiry: &InquiryId,
+    allowance: Option<u64>,
+    tightest_bound: Option<u64>,
+    least_remaining: Option<u64>,
+) -> Result<(), DispatchError> {
     let Some(allowance) = allowance else {
         return match tightest_bound {
             Some(bound) => Err(DispatchError::OutputAllowanceUndeclared {
@@ -1699,6 +1649,215 @@ mod tests {
             "a delegated subquestion may legitimately re-ask the same operation"
         );
         assert_eq!(tree.report(tree.root()).unwrap().calls, 2);
+    }
+
+    fn inquiry() -> InquiryId {
+        InquiryId("q".to_string())
+    }
+
+    fn attempt() -> AttemptId {
+        AttemptId("a".to_string())
+    }
+
+    fn ledger_error() -> BudgetError {
+        BudgetError::ConcurrencyExceeded {
+            in_flight: 2,
+            limit: 2,
+        }
+    }
+
+    #[test]
+    fn every_limit_axis_has_its_wire_label() {
+        let axes = [
+            (LimitAxis::Depth, "depth"),
+            (LimitAxis::Inquiries, "inquiries"),
+            (LimitAxis::Calls, "calls"),
+            (LimitAxis::Concurrent, "concurrent"),
+            (LimitAxis::WallMillis, "wall_millis"),
+            (LimitAxis::OutputBytes, "output_bytes"),
+        ];
+        for (axis, label) in axes {
+            assert_eq!(axis.to_string(), label);
+            assert_eq!(serde_json::to_value(axis).unwrap(), json!(label));
+        }
+    }
+
+    #[test]
+    fn every_delegate_error_message_is_pinned() {
+        let cases = [
+            (
+                DelegateError::Widened {
+                    axis: LimitAxis::Calls,
+                    requested: 5,
+                    ceiling: 3,
+                },
+                "child scope widens calls: 5 requested against a ceiling of 3",
+            ),
+            (
+                DelegateError::CapabilityNotGranted {
+                    capability: "net".to_string(),
+                },
+                "capability 'net' was never granted to the parent scope",
+            ),
+            (
+                DelegateError::DepthExhausted {
+                    inquiry: inquiry(),
+                    max_depth: 0,
+                },
+                "inquiry 'q' cannot delegate again at depth bound 0",
+            ),
+            (
+                DelegateError::InquiriesExhausted {
+                    inquiry: inquiry(),
+                    max_inquiries: 4,
+                },
+                "inquiry 'q' subtree already holds 4 inquiries",
+            ),
+            (
+                DelegateError::ScopeCeilingReached {
+                    inquiry: inquiry(),
+                    ceiling: 4096,
+                },
+                "inquiry 'q' cannot grow: the tree holds its ceiling of 4096 scopes",
+            ),
+            (
+                DelegateError::DeadlineExceeded { inquiry: inquiry() },
+                "inquiry 'q' has spent its wall-time budget",
+            ),
+            (
+                DelegateError::DeadlineUnrepresentable {
+                    inquiry: inquiry(),
+                    requested_millis: 9,
+                },
+                "inquiry 'q' requested a 9 ms window that cannot be represented as a deadline",
+            ),
+            (
+                DelegateError::UnknownInquiry { inquiry: inquiry() },
+                "unknown inquiry 'q'",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+
+    #[test]
+    fn every_dispatch_error_message_is_pinned() {
+        let cases = [
+            (
+                DispatchError::Scope {
+                    axis: LimitAxis::Concurrent,
+                    used: 2,
+                    limit: 2,
+                },
+                "concurrent bound reached: 2 used of 2",
+            ),
+            (
+                DispatchError::OutputAllowanceExceeded {
+                    requested: 10,
+                    remaining: 4,
+                },
+                "output allowance 10 exceeds the 4 bytes left in this scope",
+            ),
+            (
+                DispatchError::OutputAllowanceUndeclared {
+                    inquiry: inquiry(),
+                    bound: 64,
+                },
+                "inquiry 'q' holds an output bound of 64 bytes, so the attempt must declare an \
+                 output allowance; 0 is a declaration of no payload, not of unbounded output",
+            ),
+            (
+                DispatchError::CapabilityNotHeld {
+                    inquiry: inquiry(),
+                    capability: "net".to_string(),
+                },
+                "inquiry 'q' was never granted capability 'net' that this attempt requires",
+            ),
+            (
+                DispatchError::DeadlineExceeded { inquiry: inquiry() },
+                "inquiry 'q' has spent its wall-time budget",
+            ),
+            (
+                DispatchError::DuplicateAttempt { attempt: attempt() },
+                "attempt 'a' is already dispatched in this inquiry",
+            ),
+            (
+                DispatchError::UnknownInquiry { inquiry: inquiry() },
+                "unknown inquiry 'q'",
+            ),
+            (
+                DispatchError::Ledger(ledger_error()),
+                "shared ledger refused the reservation: concurrency limit 2 reached with 2 in flight",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+
+    #[test]
+    fn every_settle_error_message_is_pinned() {
+        let cases = [
+            (
+                SettleError::UnknownAttempt { attempt: attempt() },
+                "unknown attempt 'a'",
+            ),
+            (
+                SettleError::UnboundHandle { attempt: attempt() },
+                "handle for attempt 'a' is not the one this tree issued for it",
+            ),
+            (
+                SettleError::UnrelatedReceipt {
+                    attempt: attempt(),
+                    expected: "probe".to_string(),
+                    found: "other".to_string(),
+                },
+                "receipt for operation 'other' cannot settle attempt 'a', which called 'probe'",
+            ),
+            (
+                SettleError::UnverifiedReceipt {
+                    attempt: attempt(),
+                    receipt_hash: "h1".to_string(),
+                },
+                "receipt 'h1' does not verify against its own contents, so it cannot settle \
+                 attempt 'a'",
+            ),
+            (
+                SettleError::InvalidCost {
+                    attempt: attempt(),
+                    reason: "negative".to_string(),
+                },
+                "receipt for attempt 'a' has an invalid cost: negative",
+            ),
+            (
+                SettleError::ConflictingSettlement {
+                    attempt: attempt(),
+                    settled_hash: "h1".to_string(),
+                    conflicting_hash: "h2".to_string(),
+                },
+                "attempt 'a' already settled with receipt 'h1'; receipt 'h2' cannot rewrite that \
+                 outcome",
+            ),
+            (
+                SettleError::ClosedAttempt { attempt: attempt() },
+                "attempt 'a' is closed by an outcome other than a receipt",
+            ),
+            (
+                SettleError::NotReleased { attempt: attempt() },
+                "attempt 'a' is still in flight; release it as uncertain before writing it off",
+            ),
+            (
+                SettleError::Ledger(ledger_error()),
+                "shared ledger refused the settlement: concurrency limit 2 reached with 2 in flight",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
     }
 
     #[test]

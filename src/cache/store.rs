@@ -400,41 +400,32 @@ pub struct MaintenanceReport {
 }
 
 /// Typed storage and protocol failures.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum CacheError {
+    #[error("invalid or unsupported cache run id")]
     InvalidHandle,
+    #[error("cache artifact not found")]
     NotFound,
+    #[error("cache artifact belongs to another session")]
     ScopeMismatch,
     /// The request cannot be honored against recorded history without
     /// claiming semantics this store does not have.
+    #[error("cache history conflict: {0}")]
     Conflict(String),
     /// The host supplied an identity or declared text this store cannot
     /// record.
+    #[error("invalid cache input: {0}")]
     InvalidInput(String),
     /// Another holder is advancing this run; retry the operation.
+    #[error("cache artifact is being advanced")]
     Busy,
+    #[error("invalid cache record: {0}")]
     InvalidRecord(String),
+    #[error("invalid cache contract: {0}")]
     Contract(Box<ContractError>),
+    #[error("cache storage: {0}")]
     Storage(String),
 }
-
-impl std::fmt::Display for CacheError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidHandle => f.write_str("invalid or unsupported cache run id"),
-            Self::NotFound => f.write_str("cache artifact not found"),
-            Self::ScopeMismatch => f.write_str("cache artifact belongs to another session"),
-            Self::Conflict(detail) => write!(f, "cache history conflict: {detail}"),
-            Self::InvalidInput(detail) => write!(f, "invalid cache input: {detail}"),
-            Self::Busy => f.write_str("cache artifact is being advanced"),
-            Self::InvalidRecord(detail) => write!(f, "invalid cache record: {detail}"),
-            Self::Contract(error) => write!(f, "invalid cache contract: {error}"),
-            Self::Storage(detail) => write!(f, "cache storage: {detail}"),
-        }
-    }
-}
-
-impl std::error::Error for CacheError {}
 
 impl From<io::Error> for CacheError {
     fn from(error: io::Error) -> Self {
@@ -579,41 +570,8 @@ impl FileDependencyCache {
         receipt: &ExecutionReceipt,
     ) -> Result<ArtifactRecord, CacheError> {
         validate_dependencies(dependencies)?;
-        // The durable record keeps the producing operation id verbatim, so
-        // it must already be a valid typed identity, not a placeholder.
-        OperationId::new(&operation.operation_id)
-            .map_err(|error| CacheError::InvalidInput(format!("operation id: {error}")))?;
-        if receipt.executor == ExecutorKind::Cache {
-            return Err(CacheError::Conflict(
-                "a cache-hit receipt replays earlier work and cannot be recorded as an execution"
-                    .into(),
-            ));
-        }
-        if !receipt.verify_hash() {
-            return Err(CacheError::Conflict(format!(
-                "receipt {} failed integrity verification",
-                receipt.receipt_hash
-            )));
-        }
-        if receipt.operation_id != operation.operation_id || receipt.kind != operation.kind {
-            return Err(CacheError::Conflict(
-                "the producing receipt does not describe this operation".into(),
-            ));
-        }
-        // Failed, blocked, budget-refused or unavailable producer outcomes
-        // are not cache-reusable work: booking one would serve a non-result
-        // as a hit later. The same rule `crate::binding` applies when
-        // consuming receipts, applied at recording.
-        if crate::binding::producer_failed(receipt) {
-            return Err(CacheError::Conflict(
-                "a failed, blocked or unavailable producer outcome cannot be recorded as a cache-reusable execution".into(),
-            ));
-        }
-        let receipt_bytes = serde_json::to_vec(receipt)
-            .map_err(|error| invalid_record(format!("encode receipt: {error}")))?;
-        if receipt_bytes.len() > MAX_RECORD_BYTES {
-            return Err(invalid_record("receipt object is oversized"));
-        }
+        check_producing_receipt(operation, receipt)?;
+        let receipt_bytes = encode_receipt(receipt)?;
         let metadata = Metadata {
             scope: scope.as_str().to_owned(),
             cache_key: cache_key_for_operation(operation),
@@ -626,10 +584,22 @@ impl FileDependencyCache {
         let run_id = metadata.run_id();
         let directory = self.run(&run_id)?;
         create_private_directory(&directory.path)?;
-        // Publication is serialized by this run's guard lock. A retry of
-        // the same invocation — including after the run was settled by a
-        // concurrent maintenance pass — converges here on the settled
-        // record instead of racing a second publication.
+        self.record_once(scope, invocation, &directory, metadata, &receipt_bytes)
+    }
+
+    /// Publish a run under its guard lock. Publication is serialized by this
+    /// lock: a retry of the same invocation — including after the run was
+    /// settled by a concurrent maintenance pass — converges here on the
+    /// settled record instead of racing a second publication.
+    fn record_once(
+        &self,
+        scope: &ScopeId,
+        invocation: &InvocationId,
+        directory: &RunDirectory,
+        metadata: Metadata,
+        receipt_bytes: &[u8],
+    ) -> Result<ArtifactRecord, CacheError> {
+        let run_id = metadata.run_id();
         let _lock = directory.lock()?;
         if let Some(record) = directory.read_verified(scope, &run_id)? {
             // One invocation, one execution: the recorded answer stands,
@@ -646,7 +616,18 @@ impl FileDependencyCache {
                 invocation.as_str()
             )));
         }
-        directory.put_object(&receipt_bytes)?;
+        self.publish_run(directory, metadata, receipt_bytes)
+    }
+
+    /// Publish the receipt object, then the run's first record.
+    fn publish_run(
+        &self,
+        directory: &RunDirectory,
+        metadata: Metadata,
+        receipt_bytes: &[u8],
+    ) -> Result<ArtifactRecord, CacheError> {
+        let run_id = metadata.run_id();
+        directory.put_object(receipt_bytes)?;
         let record = Record::new(metadata, 0, ArtifactState::Current);
         directory.publish_record(&encode_record(&record)?)?;
         sync_directory(&self.root)?;
@@ -684,26 +665,7 @@ impl FileDependencyCache {
         // first, then decide against the caller's view.
         let record = self.deliver_retraction(scope, run_id, record)?;
         let artifact = record.clone().into_artifact(run_id)?;
-        // Settled history is reported as such, before any dependency
-        // evaluation: it is never a hit, however well the view matches.
-        match &record.state {
-            ArtifactState::Invalidated { .. } => Ok(LookupOutcome::Invalidated(artifact)),
-            ArtifactState::Superseded { .. } => Ok(LookupOutcome::Superseded(artifact)),
-            ArtifactState::Current => {
-                let receipt = directory.receipt(&artifact)?;
-                Ok(match evaluate(&artifact.dependencies, view) {
-                    Freshness::Fresh => LookupOutcome::Fresh {
-                        artifact,
-                        receipt: Box::new(receipt),
-                    },
-                    freshness => LookupOutcome::Stale {
-                        artifact,
-                        receipt: Box::new(receipt),
-                        freshness,
-                    },
-                })
-            }
-        }
+        lookup_outcome(&directory, &record.state, artifact, view)
     }
 
     /// Return the receipt recorded for a run, whatever its durable state.
@@ -725,22 +687,7 @@ impl FileDependencyCache {
         let record = self.deliver_retraction(scope, run_id, record)?;
         let artifact = record.clone().into_artifact(run_id)?;
         let receipt = directory.receipt(&artifact)?;
-        Ok(match &record.state {
-            ArtifactState::Current => ReplayOutcome::Current {
-                artifact,
-                receipt: Box::new(receipt),
-            },
-            ArtifactState::Superseded { by } => ReplayOutcome::Superseded {
-                artifact,
-                by: by.clone(),
-                receipt: Box::new(receipt),
-            },
-            ArtifactState::Invalidated { cause } => ReplayOutcome::Invalidated {
-                artifact,
-                cause: cause.clone(),
-                receipt: Box::new(receipt),
-            },
-        })
+        Ok(replay_outcome(artifact, &record.state, receipt))
     }
 
     /// Settle one artifact by run id. A current run becomes invalidated;
@@ -766,22 +713,8 @@ impl FileDependencyCache {
         let record = directory
             .read_verified(scope, run_id)?
             .ok_or(CacheError::NotFound)?;
-        match &record.state {
-            ArtifactState::Current => (),
-            ArtifactState::Invalidated { .. } => {
-                // Idempotent repeat: the recorded cause stands, unchanged.
-                return record.into_artifact(run_id);
-            }
-            ArtifactState::Superseded { .. } => {
-                return Err(CacheError::Conflict(
-                    "a superseded run is settled history and cannot be invalidated".into(),
-                ))
-            }
-        }
-        if !cause_attributable(&cause, &record.metadata.dependencies) {
-            return Err(CacheError::Conflict(
-                "the invalidation cause names a dependency this artifact did not record".into(),
-            ));
+        if let Some(settled) = settled_invalidation(&record, &cause, run_id)? {
+            return Ok(settled);
         }
         directory
             .advance(&record, ArtifactState::Invalidated { cause })
@@ -825,23 +758,26 @@ impl FileDependencyCache {
         // Settled history is never rewritten, whatever successor was named.
         // This unlocked read only decides refusals; the booking itself
         // re-reads under the lock pair below.
-        if let Some(record) = directory.read_scoped(scope, run_id)? {
-            if !record.state.is_current() {
-                return self.settled_supersession(&record, run_id, by);
-            }
+        if let Some(record) = directory
+            .read_scoped(scope, run_id)?
+            .filter(|record| !record.state.is_current())
+        {
+            return self.settled_supersession(&record, run_id, by);
         }
-        // Locks are taken in sorted path order over the pair, so two
-        // opposing supersessions cannot deadlock. Each record is then read
-        // from its own directory, never from the pair slot it happened to
-        // occupy.
-        let (first, second) = if directory.path <= successor_directory.path {
-            (&directory, &successor_directory)
-        } else {
-            (&successor_directory, &directory)
-        };
-        let _first_lock = first.lock()?;
-        let _second_lock = second.lock()?;
+        let _locks = lock_pair(&directory, &successor_directory)?;
+        self.book_supersession(scope, &directory, &successor_directory, run_id, by)
+    }
 
+    /// Book the edge with both run locks held. Each record is read from its
+    /// own directory, never from the pair slot it happened to occupy.
+    fn book_supersession(
+        &self,
+        scope: &ScopeId,
+        directory: &RunDirectory,
+        successor_directory: &RunDirectory,
+        run_id: &str,
+        by: &str,
+    ) -> Result<ArtifactRecord, CacheError> {
         let record = directory
             .read_verified(scope, run_id)?
             .ok_or(CacheError::NotFound)?;
@@ -852,19 +788,7 @@ impl FileDependencyCache {
         let successor = successor_directory
             .read_verified(scope, by)?
             .ok_or(CacheError::NotFound)?;
-        if successor.metadata.cache_key != record.metadata.cache_key {
-            return Err(CacheError::Conflict(
-                "the successor run is a different operation identity".into(),
-            ));
-        }
-        if !successor.state.is_current() {
-            // A settled successor cannot receive a new edge; that is how
-            // cycles stay unrepresentable.
-            return Err(CacheError::Conflict(
-                "a supersession target must still be current; a corrected answer is a new run"
-                    .into(),
-            ));
-        }
+        check_successor(&record, &successor)?;
         directory
             .advance(&record, ArtifactState::Superseded { by: by.to_owned() })
             .and_then(|record| record.into_artifact(run_id))
@@ -962,28 +886,17 @@ impl FileDependencyCache {
     fn publish_marker(&self, marker: &Marker) -> Result<(), CacheError> {
         let directory = self.root.join(MARKERS_DIRECTORY);
         create_private_directory(&directory)?;
-        let bytes = serde_json::to_vec(marker)
-            .map_err(|error| invalid_record(format!("encode marker: {error}")))?;
-        if bytes.len() > MAX_MARKER_BYTES {
-            return Err(invalid_record("marker is oversized"));
-        }
-        let destination = directory.join(marker.address());
-        let mut temp = pending_file(&directory)?;
-        write_durable(&mut temp, &bytes)?;
-        match temp.persist_noclobber(&destination) {
-            Ok(_) => (),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                // The first publication wins. Identical content converges;
-                // different content at a content address is damage.
-                let existing = read_marker_bytes(&directory, &marker.address())?
-                    .ok_or_else(|| invalid_record("published marker disappeared"))?;
-                if existing != bytes {
-                    return Err(invalid_record(
-                        "a different marker occupies this retraction address",
-                    ));
-                }
-            }
-            Err(error) => return Err(error.error.into()),
+        let bytes = encode_marker(marker)?;
+        if !publish_once(&directory, &directory.join(marker.address()), &bytes)? {
+            // The first publication wins. Identical content converges;
+            // different content at a content address is damage.
+            let existing = read_marker_bytes(&directory, &marker.address())?
+                .ok_or_else(|| invalid_record("published marker disappeared"))?;
+            same_bytes(
+                &existing,
+                &bytes,
+                invalid_record("a different marker occupies this retraction address"),
+            )?;
         }
         sync_directory(&directory)?;
         Ok(())
@@ -1103,39 +1016,39 @@ impl FileDependencyCache {
     ) -> Result<MaintenanceReport, CacheError> {
         let mut report = MaintenanceReport::default();
         for run_id in self.walk()? {
-            let directory = self.run(&run_id)?;
-            let Some(record) = directory.read_scoped(scope, &run_id)? else {
-                continue;
-            };
-            let matched = matches(&record.metadata.dependencies);
-            if !record.state.is_current() {
-                // Settled history is only this pass's business when it
-                // matches the retracted identity; unrelated settled runs
-                // are not counted in any bucket of this report.
-                if matched {
-                    report.already_settled.push(run_id);
-                }
-                continue;
-            }
-            if !matched {
-                report.preserved_current.push(run_id);
-                continue;
-            }
-            let _lock = directory.lock()?;
-            // Re-read under the lock. Recorded dependencies never change
-            // while a run is current, so only the state can have moved: a
-            // concurrent settler wins and this pass converges onto its
-            // history.
-            match directory.read_scoped(scope, &run_id)? {
-                Some(record) if record.state.is_current() => {
-                    directory.advance(&record, ArtifactState::Invalidated { cause: cause()? })?;
-                    report.invalidated.push(run_id);
-                }
-                Some(_) => report.already_settled.push(run_id),
-                None => (),
-            }
+            self.settle_run(scope, run_id, &matches, &cause, &mut report)?;
         }
         Ok(report)
+    }
+
+    /// Settle one run of the walk and file it in the report's bucket.
+    fn settle_run(
+        &self,
+        scope: &ScopeId,
+        run_id: String,
+        matches: &impl Fn(&DependencyVersions) -> bool,
+        cause: &impl Fn() -> Result<InvalidationCause, CacheError>,
+        report: &mut MaintenanceReport,
+    ) -> Result<(), CacheError> {
+        let directory = self.run(&run_id)?;
+        let Some(record) = directory.read_scoped(scope, &run_id)? else {
+            return Ok(());
+        };
+        let matched = matches(&record.metadata.dependencies);
+        if !record.state.is_current() {
+            // Settled history is only this pass's business when it
+            // matches the retracted identity; unrelated settled runs
+            // are not counted in any bucket of this report.
+            if matched {
+                report.already_settled.push(run_id);
+            }
+            return Ok(());
+        }
+        if !matched {
+            report.preserved_current.push(run_id);
+            return Ok(());
+        }
+        settle_locked(scope, &directory, run_id, cause, report)
     }
 
     /// Whether this scope already records `invocation` on a different run.
@@ -1256,11 +1169,210 @@ fn cause_attributable(cause: &InvalidationCause, dependencies: &DependencyVersio
     }
 }
 
+/// Invalidate a matched current run under its lock. Recorded dependencies
+/// never change while a run is current, so only the state can have moved: a
+/// concurrent settler wins and this pass converges onto its history.
+fn settle_locked(
+    scope: &ScopeId,
+    directory: &RunDirectory,
+    run_id: String,
+    cause: &impl Fn() -> Result<InvalidationCause, CacheError>,
+    report: &mut MaintenanceReport,
+) -> Result<(), CacheError> {
+    let _lock = directory.lock()?;
+    match directory.read_scoped(scope, &run_id)? {
+        Some(record) if record.state.is_current() => {
+            directory.advance(&record, ArtifactState::Invalidated { cause: cause()? })?;
+            report.invalidated.push(run_id);
+        }
+        Some(_) => report.already_settled.push(run_id),
+        None => (),
+    }
+    Ok(())
+}
+
+/// Take both run locks in sorted path order over the pair, so two opposing
+/// supersessions cannot deadlock.
+fn lock_pair(one: &RunDirectory, other: &RunDirectory) -> Result<[FileLock; 2], CacheError> {
+    let (first, second) = if one.path <= other.path {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    let first = first.lock()?;
+    Ok([first, second.lock()?])
+}
+
+/// A successor must be the same operation identity and still current: a
+/// settled successor cannot receive a new edge, which is how cycles stay
+/// unrepresentable.
+fn check_successor(record: &Record, successor: &Record) -> Result<(), CacheError> {
+    if successor.metadata.cache_key != record.metadata.cache_key {
+        return Err(CacheError::Conflict(
+            "the successor run is a different operation identity".into(),
+        ));
+    }
+    if !successor.state.is_current() {
+        return Err(CacheError::Conflict(
+            "a supersession target must still be current; a corrected answer is a new run".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Settled history is reported as such, before any dependency evaluation:
+/// it is never a hit, however well the view matches.
+fn lookup_outcome(
+    directory: &RunDirectory,
+    state: &ArtifactState,
+    artifact: ArtifactRecord,
+    view: &DependencyVersions,
+) -> Result<LookupOutcome, CacheError> {
+    match state {
+        ArtifactState::Invalidated { .. } => Ok(LookupOutcome::Invalidated(artifact)),
+        ArtifactState::Superseded { .. } => Ok(LookupOutcome::Superseded(artifact)),
+        ArtifactState::Current => {
+            let receipt = directory.receipt(&artifact)?;
+            Ok(current_outcome(artifact, receipt, view))
+        }
+    }
+}
+
+/// A current artifact is a hit only when the view holds every recorded
+/// dependency at its recorded identity.
+fn current_outcome(
+    artifact: ArtifactRecord,
+    receipt: ExecutionReceipt,
+    view: &DependencyVersions,
+) -> LookupOutcome {
+    match evaluate(&artifact.dependencies, view) {
+        Freshness::Fresh => LookupOutcome::Fresh {
+            artifact,
+            receipt: Box::new(receipt),
+        },
+        freshness => LookupOutcome::Stale {
+            artifact,
+            receipt: Box::new(receipt),
+            freshness,
+        },
+    }
+}
+
+/// The replay verdict for a run in `state`; the receipt is replayed unchanged.
+fn replay_outcome(
+    artifact: ArtifactRecord,
+    state: &ArtifactState,
+    receipt: ExecutionReceipt,
+) -> ReplayOutcome {
+    let receipt = Box::new(receipt);
+    match state {
+        ArtifactState::Current => ReplayOutcome::Current { artifact, receipt },
+        ArtifactState::Superseded { by } => ReplayOutcome::Superseded {
+            artifact,
+            by: by.clone(),
+            receipt,
+        },
+        ArtifactState::Invalidated { cause } => ReplayOutcome::Invalidated {
+            artifact,
+            cause: cause.clone(),
+            receipt,
+        },
+    }
+}
+
+/// Whether `cause` may invalidate `record`. A current run may be invalidated
+/// by a cause attributable to its recorded dependencies (`Ok(None)`); a
+/// duplicate invalidation is an idempotent no-op returning the recorded
+/// history; a superseded run is settled in the other direction.
+fn settled_invalidation(
+    record: &Record,
+    cause: &InvalidationCause,
+    run_id: &str,
+) -> Result<Option<ArtifactRecord>, CacheError> {
+    match &record.state {
+        ArtifactState::Current => (),
+        // Idempotent repeat: the recorded cause stands, unchanged.
+        ArtifactState::Invalidated { .. } => return record.clone().into_artifact(run_id).map(Some),
+        ArtifactState::Superseded { .. } => {
+            return Err(CacheError::Conflict(
+                "a superseded run is settled history and cannot be invalidated".into(),
+            ))
+        }
+    }
+    if !cause_attributable(cause, &record.metadata.dependencies) {
+        return Err(CacheError::Conflict(
+            "the invalidation cause names a dependency this artifact did not record".into(),
+        ));
+    }
+    Ok(None)
+}
+
+/// Refuse a receipt that is not a fresh, verified, successful execution of
+/// `operation`. The durable record keeps the producing operation id
+/// verbatim, so it must already be a valid typed identity, not a placeholder.
+fn check_producing_receipt(
+    operation: &Operation,
+    receipt: &ExecutionReceipt,
+) -> Result<(), CacheError> {
+    OperationId::new(&operation.operation_id)
+        .map_err(|error| CacheError::InvalidInput(format!("operation id: {error}")))?;
+    if receipt.executor == ExecutorKind::Cache {
+        return Err(CacheError::Conflict(
+            "a cache-hit receipt replays earlier work and cannot be recorded as an execution"
+                .into(),
+        ));
+    }
+    if !receipt.verify_hash() {
+        return Err(CacheError::Conflict(format!(
+            "receipt {} failed integrity verification",
+            receipt.receipt_hash
+        )));
+    }
+    if receipt.operation_id != operation.operation_id || receipt.kind != operation.kind {
+        return Err(CacheError::Conflict(
+            "the producing receipt does not describe this operation".into(),
+        ));
+    }
+    // Failed, blocked, budget-refused or unavailable producer outcomes
+    // are not cache-reusable work: booking one would serve a non-result
+    // as a hit later. The same rule `crate::binding` applies when
+    // consuming receipts, applied at recording.
+    if crate::binding::producer_failed(receipt) {
+        return Err(CacheError::Conflict(
+            "a failed, blocked or unavailable producer outcome cannot be recorded as a cache-reusable execution".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn encode_record(record: &Record) -> Result<Vec<u8>, CacheError> {
-    let bytes = serde_json::to_vec(record)
-        .map_err(|error| invalid_record(format!("encode record: {error}")))?;
-    if bytes.len() > MAX_RECORD_BYTES {
-        return Err(invalid_record("record is oversized"));
+    encode_bounded(record, "record", MAX_RECORD_BYTES, "record is oversized")
+}
+
+fn encode_receipt(receipt: &ExecutionReceipt) -> Result<Vec<u8>, CacheError> {
+    encode_bounded(
+        receipt,
+        "receipt",
+        MAX_RECORD_BYTES,
+        "receipt object is oversized",
+    )
+}
+
+fn encode_marker(marker: &Marker) -> Result<Vec<u8>, CacheError> {
+    encode_bounded(marker, "marker", MAX_MARKER_BYTES, "marker is oversized")
+}
+
+/// Serialize `value`, refusing it once it exceeds `limit` bytes.
+fn encode_bounded(
+    value: &impl Serialize,
+    what: &str,
+    limit: usize,
+    oversized: &str,
+) -> Result<Vec<u8>, CacheError> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| invalid_record(format!("encode {what}: {error}")))?;
+    if bytes.len() > limit {
+        return Err(invalid_record(oversized));
     }
     Ok(bytes)
 }
@@ -1332,36 +1444,33 @@ impl RunDirectory {
     /// bytes converges; different bytes at this content address are a
     /// conflict, never an overwrite.
     fn publish_record(&self, bytes: &[u8]) -> Result<(), CacheError> {
-        let destination = self.path.join("artifact.json");
-        match self.raw_record()? {
-            Some(existing) if existing == bytes => return Ok(()),
-            Some(_) => {
-                return Err(CacheError::Conflict(
+        if let Some(existing) = self.raw_record()? {
+            return same_bytes(
+                &existing,
+                bytes,
+                CacheError::Conflict(
                     "a different record already occupies this run identity".into(),
-                ))
-            }
-            None => (),
+                ),
+            );
         }
-        let mut temp = pending_file(&self.path)?;
-        write_durable(&mut temp, bytes)?;
-        match temp.persist_noclobber(&destination) {
-            Ok(_) => (),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                // Lost a publication race. The winner's record is the same
-                // bytes, because both derive from one content address.
-                let existing = self
-                    .raw_record()?
-                    .ok_or_else(|| invalid_record("published record disappeared"))?;
-                if existing != bytes {
-                    return Err(CacheError::Conflict(
-                        "a conflicting record occupied this run identity".into(),
-                    ));
-                }
-            }
-            Err(error) => return Err(error.error.into()),
+        if !publish_once(&self.path, &self.path.join("artifact.json"), bytes)? {
+            self.converge_record(bytes)?;
         }
         sync_directory(&self.path)?;
         Ok(())
+    }
+
+    /// Lost a publication race. The winner's record is the same bytes,
+    /// because both derive from one content address.
+    fn converge_record(&self, bytes: &[u8]) -> Result<(), CacheError> {
+        let existing = self
+            .raw_record()?
+            .ok_or_else(|| invalid_record("published record disappeared"))?;
+        same_bytes(
+            &existing,
+            bytes,
+            CacheError::Conflict("a conflicting record occupied this run identity".into()),
+        )
     }
 
     /// Atomically replace the record of a locked run with the next settled
@@ -1388,15 +1497,9 @@ impl RunDirectory {
         create_private_directory(&directory)?;
         let digest = revision_id(&Sha256::digest(bytes));
         let destination = directory.join(object_name(&digest)?);
-        let mut temp = pending_file(&directory)?;
-        write_durable(&mut temp, bytes)?;
-        match temp.persist_noclobber(&destination) {
-            Ok(_) => (),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                // Same address: verify the winner holds exactly these bytes.
-                read_object(&directory, &digest, MAX_RECORD_BYTES)?;
-            }
-            Err(error) => return Err(error.error.into()),
+        if !publish_once(&directory, &destination, bytes)? {
+            // Same address: verify the winner holds exactly these bytes.
+            read_object(&directory, &digest, MAX_RECORD_BYTES)?;
         }
         sync_directory(&directory)?;
         Ok(digest)
@@ -1444,11 +1547,19 @@ fn read_marker_bytes(directory: &Path, name: &str) -> Result<Option<Vec<u8>>, Ca
         return Err(CacheError::InvalidHandle);
     }
     let path = directory.join(name);
-    let metadata = match fs::symlink_metadata(&path) {
+    if !marker_present(&path)? {
+        return Ok(None);
+    }
+    read_bounded_marker(&path)
+}
+
+/// Whether a well-formed marker entry exists at `path`. An absent marker is
+/// the normal case, not damage: the markers directory itself does not exist
+/// until the first retraction.
+fn marker_present(path: &Path) -> Result<bool, CacheError> {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        // An absent marker is the normal case, not damage. The markers
-        // directory itself does not exist until the first retraction.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(not_found(error)),
     };
     if !metadata.is_file() {
@@ -1457,17 +1568,41 @@ fn read_marker_bytes(directory: &Path, name: &str) -> Result<Option<Vec<u8>>, Ca
     if metadata.len() > MAX_MARKER_BYTES as u64 {
         return Err(invalid_record("marker is oversized"));
     }
-    let mut bytes = Vec::new();
-    match File::open(&path) {
-        Ok(file) => {
-            file.take(MAX_MARKER_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(not_found)?;
-        }
+    Ok(true)
+}
+
+fn read_bounded_marker(path: &Path) -> Result<Option<Vec<u8>>, CacheError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(not_found(error)),
-    }
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_MARKER_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(not_found)?;
     Ok(Some(bytes))
+}
+
+/// Durably write `bytes` beside `destination` and publish them there unless
+/// something already occupies it. Returns false when an earlier publication
+/// won, so the caller can check that it holds the same content.
+fn publish_once(directory: &Path, destination: &Path, bytes: &[u8]) -> Result<bool, CacheError> {
+    let mut temp = pending_file(directory)?;
+    write_durable(&mut temp, bytes)?;
+    match temp.persist_noclobber(destination) {
+        Ok(_) => Ok(true),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.error.into()),
+    }
+}
+
+/// Content found at a content address must be exactly what was published.
+fn same_bytes(existing: &[u8], bytes: &[u8], conflict: CacheError) -> Result<(), CacheError> {
+    if existing != bytes {
+        return Err(conflict);
+    }
+    Ok(())
 }
 
 fn read_object(directory: &Path, digest: &RevisionId, limit: usize) -> Result<Vec<u8>, CacheError> {
@@ -1516,4 +1651,200 @@ fn revision_id(digest: &[u8]) -> RevisionId {
     }
     // 32 bytes of hex always satisfy the revision identifier contract.
     RevisionId::new(hex).expect("sha-256 hex is a valid revision identifier")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contracts::ContractErrorCode;
+
+    #[test]
+    fn every_cache_error_message_is_pinned() {
+        let cases = [
+            (
+                CacheError::InvalidHandle,
+                "invalid or unsupported cache run id",
+            ),
+            (CacheError::NotFound, "cache artifact not found"),
+            (
+                CacheError::ScopeMismatch,
+                "cache artifact belongs to another session",
+            ),
+            (
+                CacheError::Conflict("two answers".to_string()),
+                "cache history conflict: two answers",
+            ),
+            (
+                CacheError::InvalidInput("empty id".to_string()),
+                "invalid cache input: empty id",
+            ),
+            (CacheError::Busy, "cache artifact is being advanced"),
+            (
+                CacheError::InvalidRecord("digest".to_string()),
+                "invalid cache record: digest",
+            ),
+            (
+                CacheError::Contract(Box::new(ContractError::new(
+                    ContractErrorCode::Malformed,
+                    "$.plan",
+                    "bad",
+                ))),
+                "invalid cache contract: Malformed at $.plan: bad",
+            ),
+            (
+                CacheError::Storage("disk full".to_string()),
+                "cache storage: disk full",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+
+    fn name() -> String {
+        "a".repeat(RUN_ID_LENGTH)
+    }
+
+    fn record(detail: &str) -> CacheError {
+        invalid_record(detail)
+    }
+
+    #[test]
+    fn an_encoding_may_fill_its_bound_but_not_exceed_it() {
+        // "aaaaaaaa" encodes as ten bytes, quotes included.
+        let value = "a".repeat(8);
+        assert_eq!(
+            encode_bounded(&value, "text", 10, "text is oversized"),
+            Ok(b"\"aaaaaaaa\"".to_vec())
+        );
+        assert_eq!(
+            encode_bounded(&value, "text", 9, "text is oversized"),
+            Err(CacheError::InvalidRecord("text is oversized".to_string()))
+        );
+    }
+
+    #[test]
+    fn read_marker_bytes_reads_only_a_bounded_marker_file() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let markers = temp.path().join(MARKERS_DIRECTORY);
+        assert_eq!(
+            read_marker_bytes(&markers, "../escape"),
+            Err(CacheError::InvalidHandle)
+        );
+        assert_eq!(read_marker_bytes(&markers, &name()), Ok(None));
+        fs::create_dir(&markers).expect("markers directory");
+        fs::create_dir(markers.join(name())).expect("directory in place of a marker");
+        assert_eq!(
+            read_marker_bytes(&markers, &name()),
+            Err(record("marker entry is not a file"))
+        );
+        fs::remove_dir(markers.join(name())).expect("remove directory");
+        fs::write(markers.join(name()), vec![b'x'; MAX_MARKER_BYTES + 1]).expect("oversized");
+        assert_eq!(
+            read_marker_bytes(&markers, &name()),
+            Err(record("marker is oversized"))
+        );
+        fs::write(markers.join(name()), vec![b'x'; MAX_MARKER_BYTES]).expect("marker");
+        assert_eq!(
+            read_marker_bytes(&markers, &name()),
+            Ok(Some(vec![b'x'; MAX_MARKER_BYTES]))
+        );
+        let file = temp.path().join("file");
+        fs::write(&file, b"").expect("file in place of the markers directory");
+        assert!(matches!(
+            read_marker_bytes(&file, &name()),
+            Err(CacheError::Storage(_))
+        ));
+    }
+
+    #[test]
+    fn a_republished_marker_converges_and_a_different_one_is_damage() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let cache = FileDependencyCache::open(temp.path()).expect("open cache");
+        let marker = Marker::source(
+            &ScopeId::new("scope").expect("scope"),
+            &SourceId::new("report").expect("source"),
+            &RevisionId::new("rev-1").expect("revision"),
+        );
+        cache.publish_marker(&marker).expect("first publication");
+        cache.publish_marker(&marker).expect("repeat converges");
+        let path = cache.root.join(MARKERS_DIRECTORY).join(marker.address());
+        fs::write(&path, b"{}").expect("different marker at the address");
+        assert_eq!(
+            cache.publish_marker(&marker),
+            Err(record(
+                "a different marker occupies this retraction address"
+            ))
+        );
+        fs::remove_file(&path).expect("remove marker");
+        fs::create_dir(&path).expect("directory in place of the marker");
+        assert_eq!(
+            cache.publish_marker(&marker),
+            Err(record("marker entry is not a file"))
+        );
+    }
+
+    #[test]
+    fn a_record_is_published_once_and_never_overwritten() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let run = RunDirectory {
+            path: temp.path().to_path_buf(),
+        };
+        assert_eq!(
+            run.converge_record(b"one"),
+            Err(record("published record disappeared"))
+        );
+        run.publish_record(b"one").expect("first publication");
+        assert_eq!(run.raw_record(), Ok(Some(b"one".to_vec())));
+        run.publish_record(b"one")
+            .expect("identical bytes converge");
+        assert_eq!(
+            run.publish_record(b"two"),
+            Err(CacheError::Conflict(
+                "a different record already occupies this run identity".into()
+            ))
+        );
+        run.converge_record(b"one")
+            .expect("the winner holds these bytes");
+        assert_eq!(
+            run.converge_record(b"two"),
+            Err(CacheError::Conflict(
+                "a conflicting record occupied this run identity".into()
+            ))
+        );
+        assert_eq!(run.raw_record(), Ok(Some(b"one".to_vec())));
+    }
+
+    #[test]
+    fn publish_once_leaves_an_occupied_address_alone() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let destination = temp.path().join("object");
+        assert_eq!(publish_once(temp.path(), &destination, b"one"), Ok(true));
+        assert_eq!(publish_once(temp.path(), &destination, b"two"), Ok(false));
+        assert_eq!(fs::read(&destination).expect("published"), b"one");
+        assert!(matches!(
+            publish_once(&temp.path().join("absent"), &destination, b"one"),
+            Err(CacheError::Storage(_))
+        ));
+    }
+
+    #[test]
+    fn a_republished_object_is_verified_against_its_address() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let run = RunDirectory {
+            path: temp.path().to_path_buf(),
+        };
+        let digest = run.put_object(b"receipt").expect("first publication");
+        assert_eq!(run.put_object(b"receipt"), Ok(digest.clone()));
+        let path = temp
+            .path()
+            .join("objs")
+            .join(object_name(&digest).expect("object name"));
+        fs::write(&path, b"forged!").expect("tamper with the object");
+        assert_eq!(
+            run.put_object(b"receipt"),
+            Err(record("object digest mismatch"))
+        );
+    }
 }

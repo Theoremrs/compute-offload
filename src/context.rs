@@ -252,32 +252,21 @@ fn labeled(label: &str, line: String) -> String {
 }
 
 /// Why a cited source range could not become a text fact.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(tag = "error", content = "detail", rename_all = "snake_case")]
 pub enum SourceFactError {
     /// The grant in hand does not authorize reopening the cited range; `detail`
     /// is the corpus's own reason. The store decided, so no text was read and no
     /// fact was added — a citation that does not match the live grant introduces
     /// nothing, however it was serialized.
+    #[error("grant does not authorize the cited source: {0}")]
     Denied(CorpusError),
     /// The cited range holds bytes that are not UTF-8, so no text fact can claim
     /// them. Lossy conversion would put a rendering in the prompt that the
     /// citation cannot reopen.
+    #[error("cited source range is not valid UTF-8 text")]
     NotText,
 }
-
-impl fmt::Display for SourceFactError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Denied(reason) => {
-                write!(f, "grant does not authorize the cited source: {reason}")
-            }
-            Self::NotText => write!(f, "cited source range is not valid UTF-8 text"),
-        }
-    }
-}
-
-impl std::error::Error for SourceFactError {}
 
 /// How a producer's result was obtained. Structural checks stay structural;
 /// model output stays a hypothesis until an external observation says more.
@@ -878,44 +867,28 @@ impl PromptEnvelope {
 }
 
 /// Why a strict pack could not be attempted.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case", tag = "error")]
 pub enum PackError {
     /// A material index is outside the resolved context.
+    #[error("material index {index} is outside {len} resolved facts")]
     IndexOutOfRange { index: usize, len: usize },
     /// An index is repeated within one declaration, or a relation points at
     /// itself. Separate declarations sharing a fact are not a conflict: they
     /// compose into one group.
+    #[error("material index {index} is declared more than once")]
     DuplicateIndex { index: usize },
     /// A declared label is carried by no resolved fact, so the relation it was
     /// meant to protect cannot be enforced.
+    #[error("declared label '{label}' matches no resolved fact")]
     DanglingReference { label: String },
     /// A declared label is carried by more than one resolved fact, so the
     /// relation has no single target to enforce.
+    #[error(
+        "declared label '{label}' matches {matches} resolved facts, so it names no single fact"
+    )]
     AmbiguousReference { label: String, matches: usize },
 }
-
-impl fmt::Display for PackError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::IndexOutOfRange { index, len } => {
-                write!(f, "material index {index} is outside {len} resolved facts")
-            }
-            Self::DuplicateIndex { index } => {
-                write!(f, "material index {index} is declared more than once")
-            }
-            Self::DanglingReference { label } => {
-                write!(f, "declared label '{label}' matches no resolved fact")
-            }
-            Self::AmbiguousReference { label, matches } => write!(
-                f,
-                "declared label '{label}' matches {matches} resolved facts, so it names no single fact"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PackError {}
 
 /// Which kind of relation a caller declares between a claim and its evidence.
 ///
@@ -1349,40 +1322,23 @@ pub enum UnverifiedReason {
 
 /// Why a prompt was refused admission. Every variant names what the host must
 /// change; none of them silently downgrades to an unchecked dispatch.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case", tag = "reason")]
 pub enum AdmissionRefusal {
     /// The named counter was not injected into this process. On a durable
     /// restart this is the expected signal that the host has not yet
     /// re-injected the tokenizer, not a reason to guess a count.
+    #[error("no counter injected for tokenizer '{tokenizer}'")]
     MissingCounter { tokenizer: String },
     /// The bound's condition was never attested for the target tokenizer, so it
     /// cannot carry a strict limit. Same rule as CO-CTX-02 packing.
+    #[error("a {bytes_per_token}-byte-per-token bound was not attested for the target tokenizer")]
     UnattestedBound { bytes_per_token: NonZeroU32 },
     /// The full request exceeds `limit` by `shortfall` tokens. The host must
     /// make room or raise the limit; the prompt is not trimmed to fit.
+    #[error("the request needs {shortfall} more tokens than the limit {limit} allows")]
     NeedsMoreBudget { limit: u64, shortfall: u64 },
 }
-
-impl fmt::Display for AdmissionRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingCounter { tokenizer } => {
-                write!(f, "no counter injected for tokenizer '{tokenizer}'")
-            }
-            Self::UnattestedBound { bytes_per_token } => write!(
-                f,
-                "a {bytes_per_token}-byte-per-token bound was not attested for the target tokenizer"
-            ),
-            Self::NeedsMoreBudget { limit, shortfall } => write!(
-                f,
-                "the request needs {shortfall} more tokens than the limit {limit} allows"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for AdmissionRefusal {}
 
 /// The outcome of admitting one rendered prompt against a policy.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1833,5 +1789,118 @@ impl StrictPacket {
         };
         packet.render_tokens = limits.count(&packet.render());
         packet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn three() -> NonZeroU32 {
+        NonZeroU32::new(3).expect("three is not zero")
+    }
+
+    #[test]
+    fn every_source_fact_error_message_is_pinned() {
+        let cases = [
+            (
+                SourceFactError::Denied(CorpusError::Expired),
+                "grant does not authorize the cited source: corpus grant expired",
+            ),
+            (
+                SourceFactError::NotText,
+                "cited source range is not valid UTF-8 text",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+
+    #[test]
+    fn every_pack_error_message_is_pinned() {
+        let cases = [
+            (
+                PackError::IndexOutOfRange { index: 4, len: 2 },
+                "material index 4 is outside 2 resolved facts",
+            ),
+            (
+                PackError::DuplicateIndex { index: 1 },
+                "material index 1 is declared more than once",
+            ),
+            (
+                PackError::DanglingReference {
+                    label: "claim".to_string(),
+                },
+                "declared label 'claim' matches no resolved fact",
+            ),
+            (
+                PackError::AmbiguousReference {
+                    label: "claim".to_string(),
+                    matches: 2,
+                },
+                "declared label 'claim' matches 2 resolved facts, so it names no single fact",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+
+    #[test]
+    fn every_admission_refusal_message_is_pinned() {
+        let cases = [
+            (
+                AdmissionRefusal::MissingCounter {
+                    tokenizer: "o200k".to_string(),
+                },
+                "no counter injected for tokenizer 'o200k'",
+            ),
+            (
+                AdmissionRefusal::UnattestedBound {
+                    bytes_per_token: three(),
+                },
+                "a 3-byte-per-token bound was not attested for the target tokenizer",
+            ),
+            (
+                AdmissionRefusal::NeedsMoreBudget {
+                    limit: 100,
+                    shortfall: 7,
+                },
+                "the request needs 7 more tokens than the limit 100 allows",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+
+    #[test]
+    fn limits_debug_names_every_basis_without_the_counter() {
+        let counter: TokenCounter = Arc::new(|text: &str| text.len() as u64);
+        let bound = ConservativeBound {
+            bytes_per_token: three(),
+        };
+        let cases = [
+            (
+                Limits::exact(5, "o200k", counter),
+                "Exact { limit: 5, tokenizer: \"o200k\", .. }",
+            ),
+            (
+                Limits::conservative_with(6, bound),
+                "Conservative { limit: 6, bound: ConservativeBound { bytes_per_token: 3 } }",
+            ),
+            (
+                Limits::unattested_bound_with(7, bound),
+                "Unattested { limit: 7, bound: ConservativeBound { bytes_per_token: 3 } }",
+            ),
+            (Limits::unverified(), "Unverified"),
+        ];
+        for (limits, debug) in cases {
+            assert_eq!(format!("{limits:?}"), debug);
+        }
     }
 }

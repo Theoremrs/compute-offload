@@ -1,7 +1,6 @@
 //! Filesystem continuation at synthesis frontiers. The host owns the storage
 //! directory and supplies the authenticated scope and live runtime services.
 
-use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
@@ -37,37 +36,28 @@ pub enum CheckpointStatus {
     Interrupted(Box<ExecutionRun>),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "code", content = "detail", rename_all = "snake_case")]
 pub enum CheckpointError {
+    #[error("invalid or unsupported checkpoint handle")]
     InvalidHandle,
+    #[error("checkpoint not found")]
     NotFound,
+    #[error("checkpoint belongs to another session")]
     ScopeMismatch,
+    #[error("checkpoint is being advanced")]
     Busy,
+    #[error("checkpoint revision has already been superseded")]
     Stale,
+    #[error("checkpoint was interrupted after dispatch admission")]
     Interrupted,
+    #[error("invalid checkpoint record: {0}")]
     InvalidRecord(String),
+    #[error("checkpoint storage: {0}")]
     Storage(String),
+    #[error(transparent)]
     Reply(ResumeError),
 }
-
-impl fmt::Display for CheckpointError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidHandle => f.write_str("invalid or unsupported checkpoint handle"),
-            Self::NotFound => f.write_str("checkpoint not found"),
-            Self::ScopeMismatch => f.write_str("checkpoint belongs to another session"),
-            Self::Busy => f.write_str("checkpoint is being advanced"),
-            Self::Stale => f.write_str("checkpoint revision has already been superseded"),
-            Self::Interrupted => f.write_str("checkpoint was interrupted after dispatch admission"),
-            Self::InvalidRecord(error) => write!(f, "invalid checkpoint record: {error}"),
-            Self::Storage(error) => write!(f, "checkpoint storage: {error}"),
-            Self::Reply(error) => error.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for CheckpointError {}
 
 impl From<io::Error> for CheckpointError {
     fn from(error: io::Error) -> Self {
@@ -173,18 +163,9 @@ impl FileCheckpointStore {
         directory.write(&record)?;
         let outcome = continue_execution(state, budget.as_ref(), registry, planner);
         record.revision += 1;
-        record.status = match outcome {
-            ExecutionOutcome::PendingSynthesis(pending) => {
-                CheckpointStatus::Pending(Box::new(pending))
-            }
-            terminal => CheckpointStatus::Finished(Box::new(terminal)),
-        };
+        record.status = status_after(outcome);
         directory.write(&record)?;
-        match record.into_status(token.run) {
-            CheckpointStatus::Pending(pending) => Ok(ExecutionOutcome::PendingSynthesis(*pending)),
-            CheckpointStatus::Finished(outcome) => Ok(*outcome),
-            CheckpointStatus::Interrupted(_) => unreachable!("the execution boundary was reached"),
-        }
+        Ok(outcome_of(record.into_status(token.run)))
     }
 
     /// Append one bounded fragment of pure operations to a current durable
@@ -391,9 +372,83 @@ impl RunDirectory {
     }
 }
 
+/// The durable status recording where an execution stopped.
+fn status_after(outcome: ExecutionOutcome) -> CheckpointStatus {
+    match outcome {
+        ExecutionOutcome::PendingSynthesis(pending) => CheckpointStatus::Pending(Box::new(pending)),
+        terminal => CheckpointStatus::Finished(Box::new(terminal)),
+    }
+}
+
+/// The outcome a status saved at an execution boundary reports.
+fn outcome_of(status: CheckpointStatus) -> ExecutionOutcome {
+    match status {
+        CheckpointStatus::Pending(pending) => ExecutionOutcome::PendingSynthesis(*pending),
+        CheckpointStatus::Finished(outcome) => *outcome,
+        CheckpointStatus::Interrupted(_) => unreachable!("the execution boundary was reached"),
+    }
+}
+
 fn not_found(error: io::Error) -> CheckpointError {
     match error.kind() {
         io::ErrorKind::NotFound => CheckpointError::NotFound,
         _ => error.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_checkpoint_error_message_is_pinned() {
+        let cases = [
+            (
+                CheckpointError::InvalidHandle,
+                "invalid or unsupported checkpoint handle",
+            ),
+            (CheckpointError::NotFound, "checkpoint not found"),
+            (
+                CheckpointError::ScopeMismatch,
+                "checkpoint belongs to another session",
+            ),
+            (CheckpointError::Busy, "checkpoint is being advanced"),
+            (
+                CheckpointError::Stale,
+                "checkpoint revision has already been superseded",
+            ),
+            (
+                CheckpointError::Interrupted,
+                "checkpoint was interrupted after dispatch admission",
+            ),
+            (
+                CheckpointError::InvalidRecord("oversized".to_string()),
+                "invalid checkpoint record: oversized",
+            ),
+            (
+                CheckpointError::Storage("disk full".to_string()),
+                "checkpoint storage: disk full",
+            ),
+            (
+                CheckpointError::Reply(ResumeError::IntegrityMismatch),
+                "request state integrity check failed",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_missing_file_reads_as_a_missing_checkpoint() {
+        assert_eq!(
+            not_found(io::Error::from(io::ErrorKind::NotFound)),
+            CheckpointError::NotFound
+        );
+        assert_eq!(
+            not_found(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+            CheckpointError::Storage("denied".to_string())
+        );
     }
 }
