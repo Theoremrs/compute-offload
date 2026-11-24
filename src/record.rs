@@ -1123,4 +1123,646 @@ mod tests {
         assert_eq!(cited_line("    cue.mod/module.cue:7:14"), None);
         assert_eq!(cited_line("    ./record.cue:7:not_a_column"), None);
     }
+
+    // The stdout and stderr below were recorded from `cue eval -c --out json
+    // record.cue` with CUE v0.17.1 (the tested series) over exactly the instance
+    // text each case asserts `emit` produced, so they are the backend's own words
+    // for that instance, not a hand-written guess at its format.
+
+    fn field(name: &str, kind: FieldType, required: bool, default: Option<Value>) -> Field {
+        Field {
+            name: name.into(),
+            kind,
+            required,
+            default,
+        }
+    }
+
+    fn stated(source: &str, target: &str, value: Value) -> Observation {
+        Observation {
+            source_id: source.into(),
+            statement: format!("{source} states {target}."),
+            field: target.into(),
+            content: Content::Value(value),
+        }
+    }
+
+    fn open(source: &str, target: &str, values: Vec<Value>) -> Observation {
+        Observation {
+            source_id: source.into(),
+            statement: format!("{source} leaves {target} open."),
+            field: target.into(),
+            content: Content::Alternatives(values),
+        }
+    }
+
+    fn booking() -> RecordSpec {
+        RecordSpec {
+            label: "booking".into(),
+            fields: vec![
+                field(
+                    "region",
+                    FieldType::Enumeration {
+                        of: vec!["eu".into(), "us".into(), "ap".into()],
+                    },
+                    true,
+                    Some(json!("eu")),
+                ),
+                field("cpu", FieldType::Integral { min: 1, max: 512 }, true, None),
+                field(
+                    "disk_gib",
+                    FieldType::Integral { min: 0, max: 8192 },
+                    false,
+                    None,
+                ),
+            ],
+        }
+    }
+
+    fn eligibility() -> RecordSpec {
+        RecordSpec {
+            label: "eligibility".into(),
+            fields: vec![
+                field(
+                    "dose_mg",
+                    FieldType::Float {
+                        min: 0.0,
+                        max: 500.0,
+                    },
+                    true,
+                    None,
+                ),
+                field(
+                    "cohort",
+                    FieldType::Enumeration {
+                        of: vec!["A".into(), "B".into()],
+                    },
+                    true,
+                    Some(json!("A")),
+                ),
+                field("consented", FieldType::Flag, true, None),
+                field("excluded", FieldType::Flag, false, None),
+            ],
+        }
+    }
+
+    fn fixture_backend() -> Backend {
+        Backend {
+            program: PathBuf::from("/fixture/cue"),
+            version: "cue version v0.17.1".into(),
+            series: TESTED_SERIES.into(),
+        }
+    }
+
+    /// Run the whole preparation over a recorded backend outcome, after pinning
+    /// that `emit` wrote exactly the instance the outcome was recorded against.
+    fn judged(
+        spec: &RecordSpec,
+        observations: &[Observation],
+        instance: &str,
+        outcome: (bool, &str, &str),
+    ) -> Preparation {
+        admit(spec, observations).expect("admissible");
+        let emission = emit(spec, observations);
+        assert_eq!(emission.text, instance);
+        let interpretation = interpret(spec, &emission);
+        let (success, stdout, stderr) = outcome;
+        let outcome = Outcome {
+            stderr: stderr.into(),
+            stdout: stdout.into(),
+            success,
+        };
+        verdict(
+            &fixture_backend(),
+            spec,
+            observations,
+            &emission,
+            interpretation,
+            &outcome,
+        )
+    }
+
+    fn state_of(preparation: &Preparation, name: &str) -> State {
+        preparation
+            .fields
+            .iter()
+            .find(|entry| entry.name == name)
+            .expect("a verdict per declared field")
+            .state
+    }
+
+    fn verdict_of<'a>(preparation: &'a Preparation, name: &str) -> &'a FieldVerdict {
+        preparation
+            .fields
+            .iter()
+            .find(|entry| entry.name == name)
+            .expect("a verdict per declared field")
+    }
+
+    #[test]
+    fn a_fully_stated_record_is_concrete_and_omits_an_unsourced_optional_field() {
+        let observations = [
+            stated("ops-1", "region", json!("us")),
+            stated("ops-1", "cpu", json!(8)),
+        ];
+        let preparation = judged(
+            &booking(),
+            &observations,
+            "record: {\n\tregion: \"eu\" | \"us\" | \"ap\"\n\tregion: \"us\"\n\tcpu: int\n\tcpu: >=1\n\tcpu: <=512\n\tcpu: 8\n}\n",
+            (
+                true,
+                "{\n    \"record\": {\n        \"region\": \"us\",\n        \"cpu\": 8\n    }\n}\n",
+                "",
+            ),
+        );
+        assert!(preparation.is_complete());
+        assert_eq!(preparation.status(), "concrete");
+        assert_eq!(preparation.record, Some(json!({"region": "us", "cpu": 8})));
+        assert_eq!(state_of(&preparation, "region"), State::Stated);
+        assert_eq!(state_of(&preparation, "cpu"), State::Stated);
+        assert_eq!(state_of(&preparation, "disk_gib"), State::Absent);
+        let region = verdict_of(&preparation, "region");
+        assert_eq!(region.value, Some(json!("us")));
+        assert_eq!(region.sources, vec!["ops-1".to_string()]);
+        assert_eq!(region.alternatives, None);
+        assert_eq!(region.unified, None);
+        assert_eq!(verdict_of(&preparation, "disk_gib").value, None);
+        assert!(preparation.diagnostics.is_empty());
+        assert_eq!(preparation.backend["id"], json!("cue"));
+        assert_eq!(preparation.revision(), preparation.interpretation.revision);
+        let roles: Vec<Role> = preparation
+            .interpretation
+            .lines
+            .iter()
+            .map(|line| line.role)
+            .collect();
+        assert_eq!(
+            roles,
+            vec![
+                Role::Constraint,
+                Role::Stated,
+                Role::Constraint,
+                Role::Constraint,
+                Role::Constraint,
+                Role::Stated
+            ]
+        );
+    }
+
+    #[test]
+    fn a_default_fills_an_unsourced_field_and_is_reported_as_defaulted() {
+        let observations = [stated("ops-1", "cpu", json!(8))];
+        let preparation = judged(
+            &booking(),
+            &observations,
+            "record: {\n\tregion: \"eu\" | \"us\" | \"ap\"\n\tregion: \"eu\"\n\tcpu: int\n\tcpu: >=1\n\tcpu: <=512\n\tcpu: 8\n}\n",
+            (
+                true,
+                "{\n    \"record\": {\n        \"region\": \"eu\",\n        \"cpu\": 8\n    }\n}\n",
+                "",
+            ),
+        );
+        assert!(preparation.is_complete());
+        let region = verdict_of(&preparation, "region");
+        assert_eq!(region.state, State::Defaulted);
+        assert_eq!(region.value, Some(json!("eu")));
+        assert!(region.sources.is_empty());
+        let default = &preparation.interpretation.lines[1];
+        assert_eq!(default.role, Role::Default);
+        assert_eq!(default.text, "region: \"eu\"");
+        assert_eq!(default.source_id, None);
+    }
+
+    #[test]
+    fn an_unsourced_required_field_is_missing_and_a_stated_one_is_unassessed() {
+        let observations = [stated("ops-1", "region", json!("us"))];
+        let preparation = judged(
+            &booking(),
+            &observations,
+            "record: {\n\tregion: \"eu\" | \"us\" | \"ap\"\n\tregion: \"us\"\n\tcpu: int\n\tcpu: >=1\n\tcpu: <=512\n}\n",
+            (
+                false,
+                "",
+                "record.cpu: incomplete value >=1 & <=512 & int\n",
+            ),
+        );
+        assert!(!preparation.is_complete());
+        assert_eq!(preparation.status(), "unresolved");
+        assert_eq!(preparation.record, None);
+        assert_eq!(state_of(&preparation, "cpu"), State::Missing);
+        // The record as a whole was not concrete, so the engine printed nothing
+        // for the stated field and nothing is claimed about it.
+        assert_eq!(state_of(&preparation, "region"), State::Unassessed);
+        assert_eq!(verdict_of(&preparation, "region").value, None);
+        let [diagnostic] = preparation.diagnostics.as_slice() else {
+            panic!("one report: {:?}", preparation.diagnostics);
+        };
+        assert_eq!(diagnostic.kind, "incomplete_value");
+        assert_eq!(diagnostic.field.as_deref(), Some("cpu"));
+        assert_eq!(diagnostic.message, "incomplete value >=1 & <=512 & int");
+        assert!(diagnostic.cited.is_empty());
+        assert!(!diagnostic.truncated);
+    }
+
+    #[test]
+    fn a_bound_violation_is_conflicting_and_cites_the_constraint_and_its_source() {
+        let observations = [
+            stated("ops-1", "region", json!("us")),
+            stated("ops-1", "cpu", json!(1000)),
+        ];
+        let preparation = judged(
+            &booking(),
+            &observations,
+            "record: {\n\tregion: \"eu\" | \"us\" | \"ap\"\n\tregion: \"us\"\n\tcpu: int\n\tcpu: >=1\n\tcpu: <=512\n\tcpu: 1000\n}\n",
+            (
+                false,
+                "",
+                "record.cpu: invalid value 1000 (out of bound <=512):\n    ./record.cue:6:7\n    ./record.cue:7:7\n",
+            ),
+        );
+        assert_eq!(state_of(&preparation, "cpu"), State::Conflicting);
+        assert_eq!(verdict_of(&preparation, "cpu").value, None);
+        let [diagnostic] = preparation.diagnostics.as_slice() else {
+            panic!("one report: {:?}", preparation.diagnostics);
+        };
+        assert_eq!(diagnostic.kind, "bound_violation");
+        assert_eq!(
+            diagnostic.message,
+            "invalid value 1000 (out of bound <=512)"
+        );
+        assert_eq!(diagnostic.text.len(), 3);
+        assert_eq!(
+            diagnostic.cited,
+            vec![
+                json!({
+                    "line": 6, "field": "cpu", "role": "constraint", "text": "cpu: <=512",
+                    "source_id": null, "statement": null,
+                }),
+                json!({
+                    "line": 7, "field": "cpu", "role": "stated", "text": "cpu: 1000",
+                    "source_id": "ops-1", "statement": "ops-1 states cpu.",
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_disjunction_is_one_report_joining_its_children() {
+        let observations = [
+            stated("ops-1", "region", json!("eu")),
+            stated("ops-2", "region", json!("us")),
+            stated("ops-1", "cpu", json!(8)),
+        ];
+        let preparation = judged(
+            &booking(),
+            &observations,
+            "record: {\n\tregion: \"eu\" | \"us\" | \"ap\"\n\tregion: \"eu\"\n\tregion: \"us\"\n\tcpu: int\n\tcpu: >=1\n\tcpu: <=512\n\tcpu: 8\n}\n",
+            (
+                false,
+                "",
+                "record.region: 2 errors in empty disjunction:\nrecord.region: conflicting values \"ap\" and \"eu\":\n    ./record.cue:2:24\n    ./record.cue:3:10\nrecord.region: conflicting values \"us\" and \"eu\":\n    ./record.cue:3:10\n    ./record.cue:4:10\n",
+            ),
+        );
+        assert_eq!(state_of(&preparation, "region"), State::Conflicting);
+        assert_eq!(state_of(&preparation, "cpu"), State::Unassessed);
+        let [diagnostic] = preparation.diagnostics.as_slice() else {
+            panic!("one report: {:?}", preparation.diagnostics);
+        };
+        assert_eq!(diagnostic.kind, "empty_disjunction");
+        assert_eq!(
+            diagnostic.message,
+            "2 errors in empty disjunction / conflicting values \"ap\" and \"eu\" / \
+             conflicting values \"us\" and \"eu\""
+        );
+        assert_eq!(diagnostic.text.len(), 7);
+        let lines: Vec<u64> = diagnostic
+            .cited
+            .iter()
+            .map(|cited| cited["line"].as_u64().expect("a line"))
+            .collect();
+        assert_eq!(lines, vec![2, 3, 4]);
+        let sources: Vec<&str> = diagnostic
+            .cited
+            .iter()
+            .filter_map(|cited| cited["source_id"].as_str())
+            .collect();
+        assert_eq!(sources, vec!["ops-1", "ops-2"]);
+    }
+
+    #[test]
+    fn stated_alternatives_stay_open_even_when_the_engine_prints_one_value() {
+        let observations = [
+            open("ops-1", "region", vec![json!("us"), json!("eu")]),
+            stated("ops-2", "region", json!("us")),
+            stated("ops-1", "cpu", json!(8)),
+        ];
+        let preparation = judged(
+            &booking(),
+            &observations,
+            "record: {\n\tregion: \"eu\" | \"us\" | \"ap\"\n\tregion: \"us\" | \"eu\"\n\tregion: \"us\"\n\tcpu: int\n\tcpu: >=1\n\tcpu: <=512\n\tcpu: 8\n}\n",
+            (
+                true,
+                "{\n    \"record\": {\n        \"region\": \"us\",\n        \"cpu\": 8\n    }\n}\n",
+                "",
+            ),
+        );
+        assert!(!preparation.is_complete());
+        assert_eq!(preparation.record, None);
+        let region = verdict_of(&preparation, "region");
+        assert_eq!(region.state, State::Alternatives);
+        assert_eq!(region.alternatives, Some(vec![json!("us"), json!("eu")]));
+        assert_eq!(region.unified, Some(json!("us")));
+        assert_eq!(region.value, None);
+        assert_eq!(
+            region.sources,
+            vec!["ops-1".to_string(), "ops-2".to_string()]
+        );
+        assert_eq!(state_of(&preparation, "cpu"), State::Stated);
+        assert_eq!(preparation.interpretation.lines[1].role, Role::Alternative);
+    }
+
+    #[test]
+    fn alternatives_alone_are_open_without_a_unified_value() {
+        let observations = [
+            open("ops-1", "region", vec![json!("us"), json!("eu")]),
+            open("ops-2", "region", vec![json!("eu"), json!("us")]),
+            stated("ops-1", "cpu", json!(8)),
+        ];
+        let preparation = judged(
+            &booking(),
+            &observations,
+            "record: {\n\tregion: \"eu\" | \"us\" | \"ap\"\n\tregion: \"us\" | \"eu\"\n\tregion: \"eu\" | \"us\"\n\tcpu: int\n\tcpu: >=1\n\tcpu: <=512\n\tcpu: 8\n}\n",
+            (
+                false,
+                "",
+                "record.region: incomplete value \"eu\" | \"us\"\n",
+            ),
+        );
+        let region = verdict_of(&preparation, "region");
+        assert_eq!(region.state, State::Alternatives);
+        // Alternatives repeated across sources are listed once, in first-stated order.
+        assert_eq!(region.alternatives, Some(vec![json!("us"), json!("eu")]));
+        assert_eq!(region.unified, None);
+        assert_eq!(state_of(&preparation, "cpu"), State::Unassessed);
+        assert_eq!(preparation.diagnostics[0].kind, "incomplete_value");
+    }
+
+    #[test]
+    fn a_second_domain_covers_float_flag_and_absent_optional_fields() {
+        let observations = [
+            stated("site-1", "dose_mg", json!(12.5)),
+            stated("site-1", "consented", json!(true)),
+        ];
+        let preparation = judged(
+            &eligibility(),
+            &observations,
+            "record: {\n\tdose_mg: float\n\tdose_mg: <=500.0\n\tdose_mg: >=0.0\n\tdose_mg: 12.5\n\tcohort: \"A\" | \"B\"\n\tcohort: \"A\"\n\tconsented: bool\n\tconsented: true\n}\n",
+            (
+                true,
+                "{\n    \"record\": {\n        \"dose_mg\": 12.5,\n        \"cohort\": \"A\",\n        \"consented\": true\n    }\n}\n",
+                "",
+            ),
+        );
+        assert!(preparation.is_complete());
+        assert_eq!(
+            preparation.record,
+            Some(json!({"dose_mg": 12.5, "cohort": "A", "consented": true}))
+        );
+        assert_eq!(state_of(&preparation, "dose_mg"), State::Stated);
+        assert_eq!(state_of(&preparation, "cohort"), State::Defaulted);
+        assert_eq!(state_of(&preparation, "consented"), State::Stated);
+        assert_eq!(state_of(&preparation, "excluded"), State::Absent);
+    }
+
+    #[test]
+    fn a_printed_value_that_differs_from_the_default_is_unassessed() {
+        let spec = booking();
+        let reports = parse("");
+        let printed = json!({"region": "us", "cpu": 8});
+        let fields = field_verdicts(
+            &spec,
+            &[stated("ops-1", "cpu", json!(8))],
+            &reports,
+            Some(&printed),
+        );
+        assert_eq!(fields[0].state, State::Unassessed);
+        assert_eq!(fields[0].value, None);
+    }
+
+    #[test]
+    fn an_optional_field_with_a_default_but_no_report_is_missing_when_unprinted() {
+        let spec = RecordSpec {
+            label: "booking".into(),
+            fields: vec![field(
+                "disk_gib",
+                FieldType::Integral { min: 0, max: 8192 },
+                false,
+                Some(json!(10)),
+            )],
+        };
+        let reports = parse("record.disk_gib: incomplete value >=0 & <=8192 & int\n");
+        let fields = field_verdicts(&spec, &[], &reports, None);
+        assert_eq!(fields[0].state, State::Missing);
+        let fields = field_verdicts(&spec, &[], &[], None);
+        assert_eq!(fields[0].state, State::Unassessed);
+    }
+
+    #[test]
+    fn only_a_declared_object_carrying_every_required_field_is_a_record() {
+        let spec = booking();
+        assert_eq!(printed_record("not json", &spec), None);
+        assert_eq!(printed_record("[1]", &spec), None);
+        assert_eq!(printed_record(r#"{"other": {}}"#, &spec), None);
+        assert_eq!(
+            printed_record(r#"{"record": {"region": "us", "cpu": 8}, "x": 1}"#, &spec),
+            None
+        );
+        assert_eq!(printed_record(r#"{"record": 7}"#, &spec), None);
+        assert_eq!(
+            printed_record(r#"{"record": {"region": "us", "cpu": 8, "gpu": 1}}"#, &spec),
+            None
+        );
+        assert_eq!(
+            printed_record(r#"{"record": {"region": "mars", "cpu": 8}}"#, &spec),
+            None
+        );
+        assert_eq!(
+            printed_record(r#"{"record": {"region": "us"}}"#, &spec),
+            None
+        );
+        assert_eq!(
+            printed_record(r#"  {"record": {"region": "us", "cpu": 8}}  "#, &spec),
+            Some(json!({"region": "us", "cpu": 8}))
+        );
+        assert_eq!(
+            printed_record(
+                r#"{"record": {"region": "us", "cpu": 8, "disk_gib": 4}}"#,
+                &spec
+            ),
+            Some(json!({"region": "us", "cpu": 8, "disk_gib": 4}))
+        );
+    }
+
+    #[test]
+    fn diagnostics_are_classified_by_their_leading_form_only() {
+        assert_eq!(classify("incomplete value int"), "incomplete_value");
+        assert_eq!(
+            classify("  conflicting values 1 and 2"),
+            "conflicting_values"
+        );
+        assert_eq!(
+            classify("invalid value 9 (out of bound <=3)"),
+            "bound_violation"
+        );
+        assert_eq!(
+            classify("2 errors in empty disjunction"),
+            "empty_disjunction"
+        );
+        assert_eq!(classify("something else"), "unrecognized");
+        assert!(conflicts("bound_violation") && !conflicts("incomplete_value"));
+    }
+
+    #[test]
+    fn parsing_skips_noise_and_bounds_the_retained_text() {
+        // A position before any report, a line with no `: ` and a blank line are
+        // all ignored; a repeated position is cited once.
+        let reports = parse(
+            "    ./record.cue:3:1\nnoise without separator\n\nrecord.cpu: conflicting values 1 and 2:\n    ./record.cue:4:7\n    ./record.cue:4:9\nother: unrecognized text\n",
+        );
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].lines, vec![4]);
+        assert_eq!(reports[0].field.as_deref(), Some("cpu"));
+        assert_eq!(reports[0].kind, "conflicting_values");
+        assert_eq!(reports[1].field, None);
+        assert_eq!(reports[1].kind, "unrecognized");
+
+        let long = std::iter::once("record.cpu: incomplete value int".to_string())
+            .chain((1..=40).map(|line| format!("    ./record.cue:{line}:1")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let reports = parse(&long);
+        assert_eq!(reports[0].lines.len(), 40);
+        assert_eq!(reports[0].text.len(), RETAINED_LINES);
+        let emission = emit(&booking(), &[stated("ops-1", "cpu", json!(8))]);
+        let diagnostic = diagnostic(&reports[0], &emission);
+        assert!(diagnostic.truncated);
+        // Only lines the emission holds are cited.
+        assert_eq!(diagnostic.cited.len(), emission.lines.len());
+    }
+
+    #[test]
+    fn refusals_name_their_cause() {
+        assert_eq!(
+            Refusal::Invalid("x".into()).to_string(),
+            "invalid record input: x"
+        );
+        assert_eq!(
+            Refusal::Unavailable("y".into()).to_string(),
+            "CUE backend unavailable: y"
+        );
+        assert_eq!(
+            Refusal::Unsupported("z".into()).to_string(),
+            "CUE backend outside the tested series v0.17: z"
+        );
+    }
+
+    #[test]
+    fn conjuncts_put_one_constraint_per_line() {
+        assert_eq!(
+            FieldType::Integral { min: -1, max: 3 }.conjuncts(),
+            vec!["int", ">=-1", "<=3"]
+        );
+        assert_eq!(
+            FieldType::Float { min: 0.5, max: 2.0 }.conjuncts(),
+            vec!["float", "<=2.0", ">=0.5"]
+        );
+        assert_eq!(
+            FieldType::Enumeration {
+                of: vec!["a".into(), "b\"c".into()]
+            }
+            .conjuncts(),
+            vec![r#""a" | "b\"c""#]
+        );
+        assert_eq!(FieldType::Flag.conjuncts(), vec!["bool"]);
+    }
+
+    #[test]
+    fn declared_types_refuse_inverted_or_unbounded_shapes() {
+        let valid = |kind: FieldType| kind.valid();
+        assert_eq!(
+            valid(FieldType::Integral { min: 2, max: 1 }),
+            Err("has an inverted bound".into())
+        );
+        assert_eq!(valid(FieldType::Integral { min: 1, max: 1 }), Ok(()));
+        for (min, max) in [(f64::NAN, 1.0), (0.0, f64::INFINITY), (2.0, 1.0)] {
+            assert_eq!(
+                valid(FieldType::Float { min, max }),
+                Err("requires finite ordered bounds".into())
+            );
+        }
+        assert_eq!(valid(FieldType::Float { min: 1.0, max: 1.0 }), Ok(()));
+        assert_eq!(
+            valid(FieldType::Enumeration { of: vec![] }),
+            Err("needs 1..=8 members".into())
+        );
+        assert_eq!(
+            valid(FieldType::Enumeration {
+                of: (0..9).map(|n| n.to_string()).collect()
+            }),
+            Err("needs 1..=8 members".into())
+        );
+        assert_eq!(
+            valid(FieldType::Enumeration {
+                of: vec!["x".repeat(129)]
+            }),
+            Err("has a member exceeding 128 bytes".into())
+        );
+        assert_eq!(
+            valid(FieldType::Enumeration {
+                of: vec!["x".repeat(128), "a".into(), "a".into()]
+            }),
+            Err("repeats an enumeration member".into())
+        );
+        assert_eq!(valid(FieldType::Flag), Ok(()));
+    }
+
+    #[test]
+    fn evaluation_runs_in_a_pinned_module_root_with_the_emitted_instance() {
+        // A fixture executable echoes back what `evaluate` wrote and how it was
+        // invoked, so the hermetic root and its argument list are observable.
+        let directory = tempfile::tempdir().expect("temp dir");
+        let program = directory.path().join("cue");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nprintf '%s|' \"$@\"\nprintf 'HOME=%s|' \"$HOME\"\ncat cue.mod/module.cue record.cue\nprintf 'diagnostic\\n' >&2\nexit 3\n",
+        )
+        .expect("write fixture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("make fixture executable");
+        }
+        let backend = Backend {
+            program,
+            ..fixture_backend()
+        };
+        let outcome = evaluate(&backend, "record: {\n}\n").expect("the fixture runs");
+        assert!(!outcome.success());
+        assert_eq!(outcome.stderr, "diagnostic\n");
+        let (head, files) = outcome.stdout.split_once("HOME=").expect("home printed");
+        assert_eq!(head, "eval|-c|--out|json|record.cue|");
+        let (home, files) = files.split_once('|').expect("home terminated");
+        assert!(!home.is_empty());
+        assert_eq!(files, format!("{}record: {{\n}}\n", module_root()));
+
+        let missing = Backend {
+            program: directory.path().join("absent"),
+            ..fixture_backend()
+        };
+        assert!(matches!(
+            evaluate(&missing, "record: {}\n"),
+            Err(Refusal::Unavailable(message)) if message.starts_with("spawn: ")
+        ));
+    }
 }
