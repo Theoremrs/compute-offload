@@ -171,40 +171,38 @@ impl<'a> Domain<'a> {
         task: &TemporalTask,
         problem: &TemporalProblem,
     ) -> Result<(), CpError> {
-        for id in &task.eligible_agents {
-            if !self.agents.contains_key(id.as_str()) {
-                return Err(CpError::invalid(
-                    "eligible_agents",
-                    format!("unknown agent '{id}'"),
-                ));
-            }
+        if let Some(id) = task
+            .eligible_agents
+            .iter()
+            .find(|id| !self.agents.contains_key(id.as_str()))
+        {
+            return Err(CpError::invalid(
+                "eligible_agents",
+                format!("unknown agent '{id}'"),
+            ));
         }
-        if let Some(id) = &task.pinned_agent {
-            if !task.eligible_agents.contains(id) {
-                return Err(CpError::invalid(
-                    "pinned_agent",
-                    "pinned agent is ineligible",
-                ));
-            }
+        if task
+            .pinned_agent
+            .as_ref()
+            .is_some_and(|id| !task.eligible_agents.contains(id))
+        {
+            return Err(CpError::invalid(
+                "pinned_agent",
+                "pinned agent is ineligible",
+            ));
         }
-        for dep in &task.schedule.precedences {
-            if !self.tasks.contains_key(dep.as_str()) {
-                return Err(CpError::invalid(
-                    "precedences",
-                    format!("unknown task '{dep}'"),
-                ));
-            }
+        if let Some(dep) = task
+            .schedule
+            .precedences
+            .iter()
+            .find(|dep| !self.tasks.contains_key(dep.as_str()))
+        {
+            return Err(CpError::invalid(
+                "precedences",
+                format!("unknown task '{dep}'"),
+            ));
         }
-        for (resource, demand) in &task.resources {
-            if !problem.resources.contains_key(resource) {
-                return Err(CpError::invalid(
-                    "resources",
-                    format!("unknown resource '{resource}'"),
-                ));
-            }
-            check_value(*demand, "resources", false)?;
-        }
-        Ok(())
+        validate_task_demands(task, problem)
     }
 
     #[cfg(feature = "aries")]
@@ -277,32 +275,8 @@ impl<'a> Domain<'a> {
         assignments: &Assignments,
     ) -> Result<(), CpError> {
         let schedule = &task.schedule;
-        if interval.start.checked_add(schedule.duration) != Some(interval.end)
-            || interval.end > problem.horizon
-            || interval.start < schedule.earliest_start
-            || schedule
-                .latest_start
-                .is_some_and(|latest| interval.start > latest)
-            || schedule
-                .pinned_start
-                .is_some_and(|pinned| interval.start != pinned)
-        {
-            return Err(invalid_solution(format!(
-                "invalid interval for task '{}'",
-                schedule.id
-            )));
-        }
-        if !task.eligible_agents.contains(&interval.agent_id)
-            || task
-                .pinned_agent
-                .as_ref()
-                .is_some_and(|pinned| &interval.agent_id != pinned)
-        {
-            return Err(invalid_solution(format!(
-                "invalid agent for task '{}'",
-                schedule.id
-            )));
-        }
+        validate_timing(problem, schedule, interval)?;
+        validate_agent_choice(task, interval)?;
         let agent = &problem.agents[self.agents[interval.agent_id.as_str()]];
         if !agent
             .availability
@@ -326,6 +300,65 @@ impl<'a> Domain<'a> {
         }
         Ok(())
     }
+}
+
+/// An interval lasts exactly its task's duration, ends within the horizon,
+/// and starts inside the task's declared window and at any pinned start.
+fn validate_timing(
+    problem: &TemporalProblem,
+    schedule: &ScheduleTask,
+    interval: &TemporalAssignment,
+) -> Result<(), CpError> {
+    if interval.start.checked_add(schedule.duration) != Some(interval.end)
+        || interval.end > problem.horizon
+        || interval.start < schedule.earliest_start
+        || schedule
+            .latest_start
+            .is_some_and(|latest| interval.start > latest)
+        || schedule
+            .pinned_start
+            .is_some_and(|pinned| interval.start != pinned)
+    {
+        return Err(invalid_solution(format!(
+            "invalid interval for task '{}'",
+            schedule.id
+        )));
+    }
+    Ok(())
+}
+
+/// The assigned agent is eligible and is the pinned agent when one is set.
+fn validate_agent_choice(
+    task: &TemporalTask,
+    interval: &TemporalAssignment,
+) -> Result<(), CpError> {
+    if !task.eligible_agents.contains(&interval.agent_id)
+        || task
+            .pinned_agent
+            .as_ref()
+            .is_some_and(|pinned| &interval.agent_id != pinned)
+    {
+        return Err(invalid_solution(format!(
+            "invalid agent for task '{}'",
+            task.schedule.id
+        )));
+    }
+    Ok(())
+}
+
+/// Every resource a task draws on is declared, with a demand inside the
+/// temporal integer domain.
+fn validate_task_demands(task: &TemporalTask, problem: &TemporalProblem) -> Result<(), CpError> {
+    for (resource, demand) in &task.resources {
+        if !problem.resources.contains_key(resource) {
+            return Err(CpError::invalid(
+                "resources",
+                format!("unknown resource '{resource}'"),
+            ));
+        }
+        check_value(*demand, "resources", false)?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -689,6 +722,163 @@ mod tests {
         assert_eq!(
             receipt.output["solver_fidelity"]["termination"],
             json!({"kind": "not_run", "reason": "admission_refused"})
+        );
+    }
+
+    /// Two agents, one shared resource, and a precedence: `late` follows
+    /// `early`, which only `alpha` may take.
+    fn validation_problem() -> TemporalProblem {
+        serde_json::from_value(json!({
+            "tasks": [
+                {"id": "early", "duration": 2, "eligible_agents": ["alpha"],
+                 "pinned_agent": "alpha", "resources": {"bench": 1}},
+                {"id": "late", "duration": 1, "earliest_start": 2, "latest_start": 4,
+                 "pinned_start": 3, "precedences": ["early"],
+                 "eligible_agents": ["alpha", "beta"]}
+            ],
+            "agents": [
+                {"id": "alpha", "capacity": 1, "availability": [{"start": 0, "end": 10}]},
+                {"id": "beta", "capacity": 1, "availability": [{"start": 5, "end": 10}]}
+            ],
+            "resources": {"bench": 1},
+            "horizon": 10
+        }))
+        .expect("fixture problem")
+    }
+
+    fn at(agent_id: &str, start: u64, end: u64) -> TemporalAssignment {
+        TemporalAssignment {
+            agent_id: agent_id.to_string(),
+            start,
+            end,
+        }
+    }
+
+    fn refusal(
+        problem: &TemporalProblem,
+        early: TemporalAssignment,
+        late: TemporalAssignment,
+    ) -> String {
+        let assignments =
+            BTreeMap::from([("early".to_string(), early), ("late".to_string(), late)]);
+        let makespan = assignments.values().map(|a| a.end).max().unwrap_or(0);
+        match validate_schedule(problem, &assignments, makespan) {
+            Ok(()) => "accepted".to_string(),
+            Err(error) => format!("{}: {}", error.field, error.message),
+        }
+    }
+
+    #[test]
+    fn each_interval_rule_refuses_its_own_violation() {
+        let problem = validation_problem();
+        let ok = || at("alpha", 0, 2);
+        assert_eq!(refusal(&problem, ok(), at("alpha", 3, 4)), "accepted");
+        let interval = "solution: invalid interval for task 'late'";
+        assert_eq!(
+            refusal(&problem, ok(), at("alpha", 3, 5)),
+            interval,
+            "duration"
+        );
+        let mut short = validation_problem();
+        short.horizon = 3;
+        short.agents[0].availability[0].end = 3;
+        short.agents[1].availability[0] = TimeWindow { start: 2, end: 3 };
+        short.tasks[1].schedule.latest_start = None;
+        short.tasks[1].schedule.pinned_start = None;
+        assert_eq!(
+            refusal(&short, ok(), at("alpha", 3, 4)),
+            interval,
+            "horizon"
+        );
+        let mut free = validation_problem();
+        free.tasks[1].schedule.pinned_start = None;
+        assert_eq!(refusal(&free, ok(), at("alpha", 2, 3)), "accepted");
+        free.tasks[1].schedule.earliest_start = 3;
+        assert_eq!(
+            refusal(&free, ok(), at("alpha", 2, 3)),
+            interval,
+            "earliest"
+        );
+        free.tasks[1].schedule.earliest_start = 0;
+        assert_eq!(refusal(&free, ok(), at("alpha", 4, 5)), "accepted");
+        assert_eq!(refusal(&free, ok(), at("alpha", 5, 6)), interval, "latest");
+        assert_eq!(
+            refusal(&problem, ok(), at("alpha", 4, 5)),
+            interval,
+            "pinned"
+        );
+
+        let agent = "solution: invalid agent for task 'early'";
+        assert_eq!(
+            refusal(&problem, at("beta", 5, 7), at("alpha", 3, 4)),
+            agent
+        );
+        let mut unpinned = validation_problem();
+        unpinned.tasks[0].eligible_agents.push("beta".to_string());
+        assert_eq!(
+            refusal(&unpinned, at("beta", 5, 7), at("alpha", 3, 4)),
+            agent
+        );
+        unpinned.tasks[0].pinned_agent = None;
+        unpinned.tasks[1].schedule.pinned_start = None;
+        unpinned.tasks[1].schedule.latest_start = None;
+        assert_eq!(
+            refusal(&unpinned, at("beta", 5, 7), at("alpha", 7, 8)),
+            "accepted"
+        );
+
+        assert_eq!(
+            refusal(&problem, ok(), at("beta", 3, 4)),
+            "solution: task 'late' is outside its agent's calendar"
+        );
+        assert_eq!(
+            refusal(&problem, at("alpha", 2, 4), at("alpha", 3, 4)),
+            "solution: task 'late' violates a precedence"
+        );
+    }
+
+    #[test]
+    fn each_task_reference_must_name_a_declared_entity() {
+        let refused = |change: fn(&mut TemporalProblem)| {
+            let mut problem = validation_problem();
+            change(&mut problem);
+            Domain::validate(&problem)
+                .err()
+                .map(|error| format!("{}: {}", error.field, error.message))
+        };
+        assert_eq!(refused(|_| {}), None);
+        assert_eq!(
+            refused(|problem| problem.tasks[1].eligible_agents.push("gamma".into())),
+            Some("eligible_agents: unknown agent 'gamma'".to_string())
+        );
+        assert_eq!(
+            refused(|problem| problem.tasks[0].pinned_agent = Some("beta".into())),
+            Some("pinned_agent: pinned agent is ineligible".to_string())
+        );
+        assert_eq!(
+            refused(|problem| problem.tasks[1].schedule.precedences.push("missing".into())),
+            Some("precedences: unknown task 'missing'".to_string())
+        );
+        assert_eq!(
+            refused(|problem| {
+                problem.tasks[0].resources.insert("lathe".into(), 1);
+            }),
+            Some("resources: unknown resource 'lathe'".to_string())
+        );
+        assert_eq!(
+            refused(|problem| {
+                problem.tasks[0]
+                    .resources
+                    .insert("bench".into(), LIMITS.max_integer + 1);
+            }),
+            Some("resources: outside the temporal integer domain".to_string())
+        );
+        assert_eq!(
+            refused(|problem| {
+                problem.tasks[0].resources.insert("bench".into(), 0);
+            }),
+            None,
+            "a zero demand is admitted"
         );
     }
 }
