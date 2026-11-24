@@ -333,11 +333,13 @@ fn the_report_is_one_scoped_record() {
     assert_eq!(
         report.as_object().unwrap().keys().collect::<Vec<_>>(),
         [
+            "adequacy",
             "assertions",
             "assumptions",
             "backend",
             "contract",
             "data_revision",
+            "diagnostics",
             "limits",
             "model",
             "model_identity",
@@ -352,6 +354,21 @@ fn the_report_is_one_scoped_record() {
     // `weather.example` the shared c1.
     assert_eq!(assessment.probability(), 0.75 * 0.9);
     assert_eq!(report["model"]["latents"], json!(2));
+    // The compiled number is the product of the two latents, so each latent's
+    // sensitivity is the other's prior. The sensitivity is stated; no
+    // predictive check ran, and a finished compile does not pass the gate.
+    assert_eq!(
+        report["diagnostics"]["sensitivity"]["latents"],
+        json!([
+            {"latent": "c0", "prior": 0.75, "derivative": 0.9},
+            {"latent": "c1", "prior": 0.9, "derivative": 0.75},
+        ])
+    );
+    assert_eq!(
+        report["diagnostics"]["predictive_check"]["state"],
+        "unavailable"
+    );
+    assert_eq!(report["adequacy"]["state"], "not_established");
     assert_eq!(
         report["model"]["emitted_program"],
         json!(

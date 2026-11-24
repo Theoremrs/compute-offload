@@ -7,13 +7,18 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub use super::constraint::{CpError, CpErrorCode, CpOutcome, CpStatus, ScheduleTask};
+pub use super::constraint::{
+    CertificateReport, CpError, CpErrorCode, CpOutcome, CpStatus, GapReport, NotRunReason,
+    ObjectiveUnit, ResidualReport, ScheduleTask, SolutionAvailability, SolverFidelity, SolverLimit,
+    SolverTermination,
+};
 use super::ExecutionReceipt;
 use crate::contracts::EvidenceClass;
 use crate::{CostEstimate, ExecutorKind, Operation, OperationKind};
 
 #[cfg(feature = "aries")]
 mod native;
+pub mod shadow;
 
 pub const ARIES_REVISION: &str = "fd5d0d41f66f12060156edcbb224b6c9f4d37176";
 pub const ARIES_AVAILABLE: bool = cfg!(feature = "aries");
@@ -488,6 +493,21 @@ pub(crate) fn unavailable_receipt(operation: &Operation) -> ExecutionReceipt {
     error_receipt(operation, unavailable(), None)
 }
 
+/// What the Aries arm can say about a search it ran: it re-validates the
+/// incumbent it returns, but the pinned revision supplies no per-constraint
+/// residual, no second side of a bracket, and no certificate on any path. An
+/// absent certificate is stated as such rather than inferred from a status.
+#[cfg(feature = "aries")]
+const fn temporal_fidelity(termination: SolverTermination, candidate: bool) -> SolverFidelity {
+    SolverFidelity::searched(
+        termination,
+        candidate,
+        ResidualReport::ValidationOnly,
+        CertificateReport::Absent,
+        ObjectiveUnit::RelativeTime,
+    )
+}
+
 #[cfg(feature = "cp")]
 pub(super) fn execute(operation: &Operation, time_limit_ms: u64) -> ExecutionReceipt {
     if !ARIES_AVAILABLE {
@@ -512,18 +532,15 @@ fn error_receipt(
     error: CpError,
     time_limit_ms: Option<u64>,
 ) -> ExecutionReceipt {
-    let status = match error.code {
-        CpErrorCode::BackendUnavailable => "unavailable",
-        CpErrorCode::BackendFailure => "unknown",
-        CpErrorCode::InvalidInput | CpErrorCode::NumericOverflow => "invalid",
-    };
+    let fidelity = SolverFidelity::for_error(error.code);
     ExecutionReceipt::finalize(
         operation,
         ExecutorKind::CpuAffordance,
         CostEstimate::default(),
         json!({
             "backend": {"id": "aries", "version": ARIES_REVISION},
-            "status": status,
+            "status": fidelity.status_word(),
+            "solver_fidelity": fidelity,
             "template": "temporal",
             "objective": null,
             "solution": {},
@@ -550,6 +567,7 @@ fn solved_receipt(
     let output = json!({
         "backend": {"id": "aries", "version": ARIES_REVISION},
         "status": outcome.status,
+        "solver_fidelity": outcome.fidelity,
         "template": outcome.template,
         "time_unit": "relative",
         "objective": outcome.objective,
@@ -590,8 +608,15 @@ mod tests {
         // without tying a test to how quickly Aries reaches its optimum.
         let operation = Operation::new("bounded", OperationKind::ConstraintOptimize);
         let incumbent = json!({"tasks":{"test":{"start":0,"end":1,"agent_id":"worker"}}});
+        let fidelity = temporal_fidelity(
+            SolverTermination::LimitReached {
+                limit: SolverLimit::TimeMs { value: 1 },
+            },
+            true,
+        );
         let outcome = CpOutcome {
-            status: CpStatus::Feasible,
+            status: fidelity.status(),
+            fidelity,
             template: "temporal".into(),
             objective: Some(json!({"makespan":1})),
             solution: incumbent.clone(),
@@ -605,6 +630,65 @@ mod tests {
         assert_eq!(receipt.output["solution"], json!({}));
         assert_eq!(receipt.output["incumbent"], incumbent);
         assert!(receipt.output["constraint_slack"]["optimality"].is_null());
+        // The coarse `feasible` word says an incumbent survived; the projection
+        // says what ended the search and what this backend cannot report.
+        assert_eq!(
+            receipt.output["solver_fidelity"],
+            json!({
+                "termination": {
+                    "kind": "limit_reached",
+                    "limit": {"kind": "time_ms", "value": 1},
+                },
+                "solution_availability": "available",
+                "gap": {"state": "unbracketed"},
+                "residuals": "validation_only",
+                "certificate": "absent",
+            })
+        );
         assert!(receipt.verify_hash());
+    }
+
+    /// A backend this profile needs is missing, or the host does not admit it:
+    /// neither is an answer about the problem, and neither may read as one.
+    #[test]
+    fn an_unavailable_backend_is_not_a_solver_verdict() {
+        let operation = Operation::new("absent", OperationKind::ConstraintOptimize);
+
+        let receipt = unavailable_receipt(&operation);
+
+        assert_eq!(receipt.output["status"], "unavailable");
+        assert_eq!(
+            receipt.output["solver_fidelity"]["termination"],
+            json!({"kind": "not_run", "reason": "backend_unavailable"})
+        );
+        assert_eq!(
+            receipt.output["solver_fidelity"]["solution_availability"],
+            "not_searched"
+        );
+        assert_eq!(
+            receipt.output["solver_fidelity"]["gap"],
+            json!({"state": "not_applicable"})
+        );
+        assert!(receipt.output["proof"].is_null());
+        assert_eq!(receipt.evidence, vec![EvidenceClass::Unresolved]);
+    }
+
+    /// A refusal at the adapter's own bounds is an input outcome, not a search
+    /// outcome, and is distinguished from a missing backend.
+    #[test]
+    fn a_refused_allowance_is_an_admission_outcome_not_a_search_verdict() {
+        let operation = Operation::new("over", OperationKind::ConstraintOptimize);
+
+        let receipt = error_receipt(
+            &operation,
+            CpError::invalid("time_limit_ms", "exceeds Aries search limit"),
+            Some(LIMITS.time_limit_ms + 1),
+        );
+
+        assert_eq!(receipt.output["status"], "invalid");
+        assert_eq!(
+            receipt.output["solver_fidelity"]["termination"],
+            json!({"kind": "not_run", "reason": "admission_refused"})
+        );
     }
 }

@@ -30,6 +30,87 @@ These gates need an attached Theorem checkout, its build dependencies and a
 scratch host tenant/checkpoint directory. A standalone fixture is not a
 substitute for a host lease, provider cache observation or receiver restart.
 
+## Current pin and host decisions
+
+Source inspection compared Theorem [`5db2de6`](https://github.com/Travis-Gilbert/Theorem/tree/5db2de657989e2ffc3e3f146de04d7ec3bbcaa75)
+with the retrievable standalone revision [`d72ef10`](https://github.com/Travis-Gilbert/compute-offload/tree/d72ef106d174152fdfb1ff13fd2cd5f4b7b30584).
+This is a candidate for qualification, not an adopted pin. The standalone
+default enables Pumpkin, not Aries. At that pin the dependency versions
+appear compatible by inspection, but resolution and a downstream build
+were not run. `cargo metadata --locked --no-deps --format-version 1
+--manifest-path rustyredcore_THG/Cargo.toml` confirmed that Theorem's API,
+harness runtime, receiver and context planner still use the embedded path.
+The standalone Rusty Red Datalog/egraph packages would initially coexist with
+their Theorem equivalents.
+A baseline `cargo check --locked -p theorem-harness-runtime --lib` on the
+unchanged checkout used a pooled target slot but ran out of runner time while
+building dependencies. It did not establish even the embedded build baseline.
+
+- The [joint scheduler](https://github.com/Travis-Gilbert/Theorem/blob/5db2de657989e2ffc3e3f146de04d7ec3bbcaa75/rustyredcore_THG/crates/theorem-harness-runtime/src/plan_schedule.rs#L819)
+  currently accepts the `feasible` status and reads task intervals from
+  `solution`. The candidate pin places an interrupted run's usable schedule in
+  `incumbent`. Shadow comparison should record it without dispatching it;
+  admitting it for live work needs an explicit host policy.
+- The [native environment's discovery](https://github.com/Travis-Gilbert/Theorem/blob/5db2de657989e2ffc3e3f146de04d7ec3bbcaa75/rustyredcore_THG/crates/api/src/executable_environment.rs#L16)
+  includes embedded-only `ContextQuery` and `ContextRecall` variants. Preserve
+  those capabilities through an explicitly versioned boundary rather than
+  deleting them to make the new pin compile. The
+  [context-pack route](https://github.com/Travis-Gilbert/Theorem/blob/5db2de657989e2ffc3e3f146de04d7ec3bbcaa75/rustyredcore_THG/crates/api/src/connector_gateway.rs#L2404)
+  would still run the separate host planner after a dependency substitution.
+- The [receiver loop](https://github.com/Travis-Gilbert/Theorem/blob/5db2de657989e2ffc3e3f146de04d7ec3bbcaa75/rustyredcore_THG/crates/theorem-receiver/src/offload.rs#L153)
+  has no disposition for standalone `ExecutionOutcome::Blocked` and keeps
+  pending state in the stack frame. A host restart test needs a persisted,
+  scoped pending frontier; rerunning the job from its original inputs does not
+  establish recovery. Rollback also needs an explicit engine-identity and
+  checkpoint compatibility policy.
+
+Qualify scheduling first with Aries enabled explicitly, then run the real
+receiver and context boundaries against the same pin before retiring either
+path. No host shadow run, host lockfile change, or deployment has been performed.
+
+## Read-only scheduling shadow
+
+[`temporal::shadow::compare`](../../../src/executors/temporal/shadow.rs) is the
+standalone half of the scheduling shadow. The host solves one
+`TemporalProblem` with its active (embedded) scheduler and with the standalone
+pin. Solving is pure, so neither run dispatches, leases or commits anything,
+and only the active side's schedule may be admitted. The host then passes both
+serialized receipts to `compare`. Receipts cross as JSON because the two pins'
+Rust types are distinct. A searched schedule is read from `solution.tasks`, or
+from `incumbent.tasks`, which is where the candidate pin puts a limit-stopped
+candidate.
+
+`compare` requires a temporal `constraint_optimize` receipt. The legacy
+embedded Aries error omitted the template; it is recognized as an error,
+not as a scheduling result. Offered schedules are re-validated with
+`validate_schedule`. The report distinguishes:
+
+- **Agree:** two valid schedules with the same status and makespan, even if
+  their assignments differ; or two `infeasible` verdicts. Assignment equality
+  is reported only when both have assignments. Infeasibility agreement is not
+  a certificate.
+- **Diverge:** a malformed receipt, a schedule that fails validation, or
+  comparable results with different statuses or makespans.
+- **Inconclusive:** at least one well-formed side timed out without a candidate,
+  was refused, reported no verdict, or failed. The stop reason, when known,
+  is recorded separately for each side.
+
+Latency is reported for both sides and does not determine the verdict.
+`tests/schedule_shadow.rs` checks wire cases including both incumbent layouts,
+wrong receipt kinds, and timeout versus failure. An `aries`-gated test compares
+two real runs through `execute_operations`; it does not exercise the host
+cutover.
+
+The comparison is not yet the host shadow. Theorem still has to:
+
+- call it from `schedule_promoted_plan_joint` beside the active run;
+- record the report without admitting the shadow's schedule;
+- run that against the candidate pin with `aries` enabled.
+
+Rollback over compatible checkpoint state, identifying the active
+implementation, a context-path shadow, and shim retirement conditions remain
+open under `CO-MIG-03`.
+
 ## Evidence and next gates
 
 - A read-only source audit traced the call sites above and compared the

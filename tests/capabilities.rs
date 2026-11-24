@@ -190,3 +190,22 @@ fn no_capability_claims_whole_contract_coverage() {
         );
     }
 }
+
+/// Every shipped optimization template bounds its own objective, so neither
+/// pinned backend can produce an unbounded outcome. The profile says so at the
+/// discovery surface rather than leaving a caller to infer it from the absence
+/// of a status word, and the receipt vocabulary carries no variant that could
+/// be fabricated (CO-NUM-02).
+#[test]
+fn both_solver_profiles_state_that_no_unbounded_outcome_is_producible() {
+    let report = quiet();
+    for (name, uncovered) in [
+        ("constraint.optimize", report.constraint_optimize.uncovered),
+        ("constraint.temporal", report.temporal_schedule.uncovered),
+    ] {
+        assert!(
+            uncovered.contains("unbounded"),
+            "{name} must bound the unbounded outcome its templates cannot produce"
+        );
+    }
+}

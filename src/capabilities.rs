@@ -43,11 +43,14 @@ const SYNTHESIS_UNCOVERED: &str = "registry lookup does not verify the installed
     bounded unary integer obligations.";
 
 const CP_UNCOVERED: &str = "constraints outside the typed pack/schedule/assign \
-    templates; the linked solver's version stays with the run receipt, so none is \
-    claimed here.";
+    templates; every shipped template bounds its own objective, so an unbounded \
+    outcome is not producible here and is never reported; the linked solver's \
+    version stays with the run receipt, so none is claimed here.";
 
-const TEMPORAL_UNCOVERED: &str = "schedules outside the bounds in `limits`; a build \
-    without the `aries` feature reports Unavailable rather than approximating them.";
+const TEMPORAL_UNCOVERED: &str = "schedules outside the bounds in `limits`; the \
+    required finite horizon bounds makespan, so an unbounded outcome is not \
+    producible here and is never reported; a build without the `aries` feature \
+    reports Unavailable rather than approximating them.";
 
 const EQUALITY_UNCOVERED: &str = "rewrites outside the single installed rule pack — \
     the profile name and its node/iteration bounds stay with the adapter and are not \

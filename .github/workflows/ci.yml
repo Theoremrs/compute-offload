@@ -67,6 +67,8 @@ jobs:
       - run: uv sync --locked --project workers/problog
       - run: '"$OFFLOAD_PROBLOG_PYTHON" -B -m unittest discover -s workers/problog'
       - run: cargo test --locked --no-default-features --test problog_conjunction -- --ignored
+      # Serial: the retention check reads this process's live direct children.
+      - run: cargo test --locked --no-default-features --test problog_activation -- --ignored --test-threads=1
 
   query-rewrite:
     runs-on: ubuntu-latest

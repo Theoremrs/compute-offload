@@ -63,3 +63,42 @@ JSON number is refused where the fixture schema declares exact text.
 
 The test is opt-in so the normal Rust test run needs no interpreter. It
 does not establish time-zone, non-finite, tie, or adapter-wide semantics.
+
+## Native optimization outcomes
+
+The [optimization receipt contract](../../../spec/decompose-contract.md#kinds)
+adds `solver_fidelity` to Pumpkin and Aries results, separately from the
+legacy status and objective. Hosts constructing a `CpOutcome` for a custom
+backend must supply its typed `fidelity` field. Pumpkin 0.3's linear SAT–UNSAT
+search returns `Unknown` on a timeout before its first candidate and
+`Satisfiable` on a timeout during improvement. Both are `limit_reached`; only
+the latter can publish an incumbent. Aries preserves the same distinction
+with its deadline and independently validates any candidate it publishes.
+
+At a reported optimum the objective gap is zero in the declared objective
+unit. On interruption neither backend exposes an opposite objective bound
+for the incumbent. Pumpkin reports per-constraint slack and stores unchecked
+DRCP artifacts on conclusive paths. Aries reports structural schedule
+validation but no numerical residuals or certificate. Adapter failures do not
+imply that a search never took place.
+
+The real-backend tests exercise an optimal Pumpkin receipt, a zero-time
+Pumpkin search without an incumbent, and Aries results checked against an
+exhaustive bounded oracle. A second real Pumpkin test stops improvement after
+the first feasible result with a controlled termination condition, not a timed
+wall-clock race. A separate adapter fixture checks the incumbent wire shape.
+`aries_schedule` checks the shared projection and `mcp_stdio` checks Aries
+availability and wire parity.
+The Pack, Schedule and Assign executor also checks each backend result against
+the requested template and its declared fidelity before assigning quality and
+publishing the receipt. A contradictory candidate, objective, residual, or
+proof payload becomes `adapter_failed`; this check does not prove the
+backend's result or check a certificate.
+No unbounded objective is expressible in these templates; unboundedness,
+floating-point tolerances, and checked optimization certificates still need
+evidence from a profile that produces them.
+
+The instrumented Aries checks covered 243/256 lines in `constraint.rs`; the
+highest CRAP score in that file was 8.1. Two selected mutations were killed
+(nonzero optimum gap and inverted certificate storage); this is not a
+full-file mutation score.

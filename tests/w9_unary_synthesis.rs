@@ -260,7 +260,27 @@ impl Fixture {
     }
 
     fn executor(&self) -> SynthesisExecutor {
-        SynthesisExecutor::connect(&self.capability()).expect("fixture capability")
+        Self::connect_fixture(&self.capability())
+    }
+
+    fn connect_fixture(capability: &SynthesisCapability) -> SynthesisExecutor {
+        use compute_offload::executors::sygus::{CapabilityError, SynthesisError};
+        use compute_offload::workers::TransportError;
+
+        // Like the SyGuS unit fixture, retry only the Linux fork/exec race
+        // with another test briefly retaining a writable script descriptor.
+        // This is the version probe, not a retry of a solver outcome.
+        for _ in 0..10 {
+            match SynthesisExecutor::connect(capability) {
+                Err(CapabilityError::Connect(SynthesisError::Transport(
+                    TransportError::Spawn(message),
+                ))) if cfg!(target_os = "linux") && message.contains("os error 26") => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => return result.expect("fixture capability"),
+            }
+        }
+        SynthesisExecutor::connect(capability).expect("fixture capability")
     }
 
     fn registry(&self) -> ExecutorRegistry {
@@ -597,11 +617,10 @@ fn a_pinned_backend_identity_is_checked_before_the_search_and_names_the_installe
     );
     assert!(fixture.spawned());
 
-    let replacement = SynthesisExecutor::connect(&fixture.capability_with(
+    let replacement = Fixture::connect_fixture(&fixture.capability_with(
         SOURCE,
         "sha256:3333333333333333333333333333333333333333333333333333333333333333",
-    ))
-    .unwrap();
+    ));
     assert_ne!(installed, replacement.backend_identity());
     let mut stale = request();
     stale["expected_backend_identity"] = json!(replacement.backend_identity());
@@ -786,8 +805,7 @@ fn admitted_requests_are_canonicalised_and_request_errors_never_spawn_a_search()
     // the same cvc5 deployment.
     const OTHER_SOURCE: &str =
         "sha256:4444444444444444444444444444444444444444444444444444444444444444";
-    let other =
-        SynthesisExecutor::connect(&fixture.capability_with(OTHER_SOURCE, DEPLOYMENT)).unwrap();
+    let other = Fixture::connect_fixture(&fixture.capability_with(OTHER_SOURCE, DEPLOYMENT));
     let run = execute_operations_with_registry(
         vec![operation(request())],
         None,

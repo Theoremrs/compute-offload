@@ -2023,12 +2023,23 @@
         "CO-NUM-01",
         "CO-VER-01"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "feasible-at-timeout, infeasible, unbounded, invalid and unknown remain distinguishable; a missing certificate is not synthesized from status text.",
-      "next_gate": "W12 acceptance in docs/architecture.md",
+      "status": "partial",
+      "implementation": ["src/executors/constraint.rs", "src/executors/cp.rs", "src/executors/temporal/native.rs"],
+      "acceptance_tests": [
+        "src/executors/cp.rs::zero_budget_terminates_without_claiming_optimality",
+        "src/executors/cp.rs::pumpkin_preserves_a_real_incumbent_when_improvement_times_out",
+        "src/executors/cp.rs::a_stopped_search_publishes_its_incumbent_without_a_bracket",
+        "src/executors/cp.rs::an_adapter_fault_is_not_a_solver_verdict",
+        "src/executors/cp.rs::contradictory_backend_outcomes_are_not_published_as_solver_results",
+        "tests/aries_schedule.rs::both_solver_arms_publish_one_fidelity_projection",
+        "tests/mcp_stdio.rs::temporal_schedule_has_the_same_solver_outcome_through_stdio_and_the_library"
+      ],
+      "evidence": [
+        {"class": "real_native_backend_integration", "path": "docs/plans/w12-numeric/RECORD.md#native-optimization-outcomes"},
+        {"class": "fixture_contract", "path": "docs/plans/w12-numeric/RECORD.md#native-optimization-outcomes"}
+      ],
+      "remaining": "The pinned bounded templates distinguish native termination from candidate availability, including a real Pumpkin search interrupted after its first incumbent. Aries reports structural validation only. Qualify any numerical profile that admits unbounded objectives, reports dual bounds, or checks certificates.",
+      "next_gate": "W12 unbounded or numerical optimization profile acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T29"
       ]
@@ -2144,11 +2155,17 @@
         "CO-STAT-01",
         "CO-STAT-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "process success alone does not satisfy the profile's adequacy gate; unidentified causal queries remain unresolved.",
+      "status": "partial",
+      "implementation": ["src/conjunction.rs"],
+      "acceptance_tests": [
+        "src/conjunction.rs::tests::diagnostics_state_what_this_profile_can_and_cannot_check",
+        "src/conjunction.rs::tests::process_success_never_establishes_adequacy",
+        "tests/problog_conjunction.rs::the_report_is_one_scoped_record"
+      ],
+      "evidence": [
+        {"class": "real_native_backend_integration", "path": "docs/plans/w12-statistics/RECORD.md#diagnostics-and-adequacy"}
+      ],
+      "remaining": "The ProbLog conjunction profile states each diagnostic family, supplies analytic sensitivity, never passes its adequacy gate on process success, and leaves causal queries unresolved. A predictive check against observations, and diagnostics for any sampling or fitted profile, remain open.",
       "next_gate": "W12 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T30"
@@ -2164,11 +2181,16 @@
         "CO-CAP-04",
         "CO-PERF-03"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "a general research session does not start Julia, R, Stan and every learned verifier merely because those adapters are installed.",
+      "status": "partial",
+      "implementation": ["src/conjunction.rs"],
+      "acceptance_tests": [
+        "tests/problog_activation.rs::a_refused_declaration_set_never_asks_for_a_worker",
+        "tests/problog_activation.rs::activation_is_per_call_and_retains_nothing"
+      ],
+      "evidence": [
+        {"class": "real_native_backend_integration", "path": "docs/plans/w12-statistics/RECORD.md#activation-admission-and-retained-state"}
+      ],
+      "remaining": "The opt-in ProbLog profile activates only after admission and records startup and memory observations. Multi-profile research-session admission and common startup and memory declarations remain open.",
       "next_gate": "W12 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T30",
@@ -2743,11 +2765,18 @@
         "CO-VER-03",
         "CO-EVID-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "an unsupported claim triggers revision or evidence gathering, and a failed verifier cannot be interpreted as a valid negative observation.",
+      "status": "partial",
+      "implementation": ["src/grounding.rs", "src/corpus.rs"],
+      "acceptance_tests": [
+        "tests/grounded_quotes.rs::a_source_fact_in_a_prompt_is_the_quote_the_check_compares",
+        "tests/grounded_quotes.rs::a_refused_read_gathers_evidence_and_observes_nothing",
+        "tests/grounded_quotes.rs::a_store_that_cannot_answer_is_a_fault_not_a_negative",
+        "tests/grounded_quotes.rs::the_quote_ceiling_counts_utf8_bytes_and_is_inclusive"
+      ],
+      "evidence": [
+        {"class": "filesystem_integration", "path": "docs/plans/w11-verification/RECORD.md#verbatim-citation-checking"}
+      ],
+      "remaining": "The Rust verbatim check separates citation mismatch, unavailable evidence, and verifier fault. A deployed answer repair loop, learned textual support, contradiction assessment, and retrieval sufficiency remain open.",
       "next_gate": "W11 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T28",
@@ -2998,11 +3027,15 @@
         "CO-CAP-04",
         "CO-POLY-05"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "inactive specialist profiles consume no per-user worker allocation unless explicitly provisioned.",
+      "status": "partial",
+      "implementation": ["src/conjunction.rs", "scripts/problog_activation_probe.py"],
+      "acceptance_tests": [
+        "tests/problog_activation.rs::activation_is_per_call_and_retains_nothing"
+      ],
+      "evidence": [
+        {"class": "real_native_backend_integration", "path": "docs/plans/w12-statistics/RECORD.md#activation-admission-and-retained-state"}
+      ],
+      "remaining": "The admitted ProbLog profile uses one supervised worker per call and retains no resident worker. Concurrency and memory enforcement across profiles, host-wide limits, and deployment-wide evidence remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T33"
@@ -3084,11 +3117,21 @@
         "CO-IR-01",
         "CO-OWN-02"
       ],
-      "status": "specified",
-      "implementation": [],
-      "acceptance_tests": [],
-      "evidence": [],
-      "remaining": "shadow runs compare pure/read-only work or replay recorded effects, without duplicating external actions; rollout identifies the active implementation, rollback uses compatible state, and compatibility shims have a defined retirement condition.",
+      "status": "partial",
+      "implementation": ["src/executors/temporal/shadow.rs"],
+      "acceptance_tests": [
+        "tests/schedule_shadow.rs::different_assignments_with_the_same_valid_makespan_agree",
+        "tests/schedule_shadow.rs::a_schedule_that_fails_independent_validation_never_agrees",
+        "tests/schedule_shadow.rs::a_longer_valid_schedule_is_a_makespan_divergence",
+        "tests/schedule_shadow.rs::a_receipt_that_is_not_a_schedule_receipt_is_malformed_not_a_verdict",
+        "tests/schedule_shadow.rs::status_only_json_and_an_infeasible_pack_cannot_agree",
+        "tests/schedule_shadow.rs::a_timeout_and_an_adapter_failure_remain_distinct_and_inconclusive",
+        "tests/schedule_shadow.rs::two_real_runs_of_one_problem_agree"
+      ],
+      "evidence": [
+        {"class": "fixture_contract", "path": "docs/plans/w6-theorem-cutover/INVENTORY.md#read-only-scheduling-shadow"}
+      ],
+      "remaining": "The standalone half of a scheduling shadow exists: a pure comparison that re-validates both receipts' schedules for one problem and dispatches nothing. No host shadow has run. Identifying the active implementation in rollout, rollback over compatible checkpoint state, a context-path shadow, and retirement conditions for compatibility shims remain open.",
       "next_gate": "W6 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T18"

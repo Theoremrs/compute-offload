@@ -28,6 +28,7 @@ pub mod episodes;
 pub mod executors;
 pub mod feedback;
 pub mod graph;
+pub mod grounding;
 pub mod incremental;
 pub mod numeric;
 #[cfg(feature = "query-rewrite")]

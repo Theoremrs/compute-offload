@@ -344,6 +344,8 @@ impl Backend {
                     "compile_allowance_ms": allowance.as_millis() as u64,
                     "supervision": "direct child only, not OS isolation",
                 },
+                "diagnostics": diagnostics(&model),
+                "adequacy": adequacy(),
                 "assertions": model.assertions,
                 "model": {
                     "latents": reply.latents,
@@ -654,6 +656,66 @@ fn admit(problem: &Problem) -> Result<Model, Error> {
     })
 }
 
+/// What each diagnostic family can say about this profile (CO-STAT-03). The
+/// conjunction is one compiled count over independent latents, so nothing
+/// iterates or samples (no convergence), nothing is fitted (no residuals), and
+/// the profile receives no observations to check a prediction against. What it
+/// can report is sensitivity: every latent is required by the query, so the
+/// probability is the product of the latent priors, and its derivative with
+/// respect to one prior is the product of all the others. That figure follows
+/// from the admitted structure alone; it is computed here, not by the backend.
+fn diagnostics(model: &Model) -> Value {
+    let latents: Vec<Value> = model
+        .latents
+        .iter()
+        .enumerate()
+        .map(|(index, prior)| {
+            let derivative: f64 = model
+                .latents
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, other)| other)
+                .product();
+            json!({"latent": format!("c{index}"), "prior": prior, "derivative": derivative})
+        })
+        .collect();
+    json!({
+        "convergence": {
+            "state": "not_applicable",
+            "reason": "exact knowledge compilation; nothing iterates or samples",
+        },
+        "residuals": {
+            "state": "not_applicable",
+            "reason": "no model is fitted to data",
+        },
+        "predictive_check": {
+            "state": "unavailable",
+            "reason": "the profile receives no observations to check a prediction against",
+        },
+        "sensitivity": {
+            "state": "supported",
+            "method": "first-order derivative of the conjunction with respect to each \
+                       latent prior, from the admitted structure, in binary64",
+            "latents": latents,
+        },
+    })
+}
+
+/// The profile's adequacy gate. A completed compile establishes the number the
+/// declarations imply, not that the declarations describe the world, so the
+/// gate is never passed by process success.
+fn adequacy() -> Value {
+    json!({
+        "state": "not_established",
+        "reasons": [
+            "priors are host-declared, not calibrated",
+            "no predictive check against observations was possible",
+        ],
+        "causal_queries": "unresolved",
+    })
+}
+
 /// The deterministic model identity (CO-STAT-01): profile, data revision, every
 /// source's declaration and every admitted assertion with its prior's exact bits
 /// and latent index. It is computed from the declarations alone, so two hosts
@@ -928,6 +990,58 @@ mod tests {
         );
         assert_eq!(model.sources[0]["latents"], json!(1));
         assert_eq!(model.sources[1]["latents"], json!(2));
+    }
+
+    /// Each diagnostic family says whether this profile supports it. Only the
+    /// one that can say something does: the conjunction is the product of its
+    /// latent priors, so its first-order sensitivity to one prior is the
+    /// product of all the others.
+    #[test]
+    fn diagnostics_state_what_this_profile_can_and_cannot_check() {
+        let problem = Problem {
+            sources: vec![
+                (id("b"), Dependency::IndependentPerUniqueAssertion),
+                (id("a"), Dependency::SharedLatent),
+            ],
+            assertions: vec![
+                assertion("b", "p1", 0.8),
+                assertion("a", "p1", 0.9),
+                assertion("b", "p0", 0.7),
+                assertion("a", "p0", 0.9),
+            ],
+            ..fixture(Dependency::SharedLatent)
+        };
+        let model = admit(&problem).unwrap();
+
+        let diagnostics = diagnostics(&model);
+
+        assert_eq!(diagnostics["convergence"]["state"], "not_applicable");
+        assert_eq!(diagnostics["residuals"]["state"], "not_applicable");
+        assert_eq!(diagnostics["predictive_check"]["state"], "unavailable");
+        let sensitivity = &diagnostics["sensitivity"];
+        assert_eq!(sensitivity["state"], "supported");
+        assert_eq!(
+            sensitivity["latents"],
+            json!([
+                {"latent": "c0", "prior": 0.9, "derivative": 0.7 * 0.8},
+                {"latent": "c1", "prior": 0.7, "derivative": 0.9 * 0.8},
+                {"latent": "c2", "prior": 0.8, "derivative": 0.9 * 0.7},
+            ])
+        );
+    }
+
+    /// A compile that succeeded is not an adequate model: the priors are
+    /// declared, nothing was checked against data, and no causal question is
+    /// identified by a conjunction of declared beliefs.
+    #[test]
+    fn process_success_never_establishes_adequacy() {
+        let adequacy = adequacy();
+
+        assert_eq!(adequacy["state"], "not_established");
+        assert_eq!(adequacy["causal_queries"], "unresolved");
+        assert!(adequacy["reasons"]
+            .as_array()
+            .is_some_and(|reasons| !reasons.is_empty()));
     }
 
     /// A binding and an allowance are validated before any process exists, so a

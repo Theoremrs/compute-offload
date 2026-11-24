@@ -438,6 +438,8 @@ FLINT/Arb supplies ball arithmetic: a midpoint and radius enclosing the result u
 
 **CO-NUM-02 Solver-result fidelity.** Optimization results MUST retain termination and solution availability, objective and validation residuals for available candidates, bounds/gap where defined, and explicit unavailable or not-applicable states otherwise. Acceptance: feasible-at-timeout, infeasible, unbounded, invalid and unknown remain distinguishable; a missing certificate is not synthesized from status text.
 
+The bounded [Pumpkin and Aries optimization profiles](plans/w12-numeric/RECORD.md#native-optimization-outcomes) report these axes separately. Neither profile admits unbounded objectives; interruption can retain a validated candidate without a second objective bound. Solver-reported optimality is not a checked certificate.
+
 **CO-NUM-03 Validated enclosures.** An adapter claiming rigorous numerical containment MUST preserve its bounds through canonical serialization and all supported transformations. Acceptance: a round trip contains the original interval; an enclosure crossing zero cannot establish strict positivity.
 
 **CO-NUM-04 Model and approximation limits.** Symbolic and numerical outcomes MUST retain unresolved conditions and error semantics. Acceptance: a partial symbolic solution is not labeled complete, and ordinary numerical tolerances are not promoted to a global mathematical error bound.
