@@ -1233,4 +1233,231 @@ mod tests {
             );
         }
     }
+
+    /// A pinned backend whose "interpreter" is a shell script: it reads the one
+    /// request frame, keeps a copy beside itself, then runs `then`.
+    fn worker(then: &str) -> (tempfile::TempDir, Backend) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let script = directory.path().join("worker");
+        let request = directory.path().join("request.json");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nIFS= read -r request\nprintf '%s' \"$request\" > '{}'\n{then}\n",
+                request.display()
+            ),
+        )
+        .expect("write the worker");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make the worker executable");
+        let backend = Backend::pinned(script.clone(), script, [9u8; 32]).expect("pinned");
+        (directory, backend)
+    }
+
+    fn replying(reply: &Value) -> String {
+        format!("printf '%s\\n' '{reply}'")
+    }
+
+    fn ok_reply() -> Value {
+        json!({
+            "protocol": CONTRACT,
+            "status": "ok",
+            "probability": 0.9,
+            "probability_bits": format!("{:016x}", 0.9f64.to_bits()),
+            "versions": {"problog": "2.2.6"},
+            "latents": 1,
+            "sdd_variables": 1,
+            "sdd_nodes": 3,
+        })
+    }
+
+    #[test]
+    fn an_ok_reply_becomes_the_probability_and_the_report_it_stands_on() {
+        let (directory, backend) = worker(&replying(&ok_reply()));
+        let problem = fixture(Dependency::SharedLatent);
+        let assessment = backend
+            .assess(&problem, Duration::from_secs(30))
+            .expect("assessed");
+        let model = admit(&problem).unwrap();
+
+        let request: Value = serde_json::from_slice(
+            &std::fs::read(directory.path().join("request.json")).expect("request kept"),
+        )
+        .expect("request is JSON");
+        assert_eq!(
+            request,
+            json!({
+                "protocol": CONTRACT,
+                "program": model.program,
+                "latents": ["9e-1"],
+                "assignments": [0, 0],
+            })
+        );
+
+        assert_eq!(assessment.probability(), 0.9);
+        assert_eq!(assessment.model_identity(), ident(&problem));
+        let report = assessment.report();
+        assert_eq!(report["probability"], json!(0.9));
+        assert_eq!(report["probability_bits"], ok_reply()["probability_bits"]);
+        assert_eq!(report["data_revision"], json!(revision(DATA).unwrap()));
+        assert_eq!(report["backend"]["versions"], json!({"problog": "2.2.6"}));
+        assert_eq!(
+            report["backend"]["backend_identity"],
+            json!(backend.backend_identity())
+        );
+        assert_eq!(report["limits"]["compile_allowance_ms"], json!(30_000));
+        assert_eq!(
+            report["model"],
+            json!({
+                "latents": 1,
+                "emitted_bytes": model.program.len(),
+                "emitted_program": model.program,
+                "sdd_variables": 1,
+                "sdd_nodes": 3,
+            })
+        );
+    }
+
+    #[test]
+    fn declarations_are_refused_before_a_worker_is_asked() {
+        // The worker would fail loudly, so each refusal below is the admission's.
+        let (_directory, backend) = worker("exit 9");
+        let refuse = |problem: &Problem, allowance: Duration| {
+            backend
+                .assess(problem, allowance)
+                .expect_err("refused")
+                .to_string()
+        };
+        let problem = fixture(Dependency::SharedLatent);
+        assert_eq!(
+            refuse(&problem, Duration::ZERO),
+            "invalid declaration set: the compile allowance must be in 1..=30000 ms, got 0 ms"
+        );
+        assert_eq!(
+            refuse(&problem, Duration::from_millis(30_001)),
+            "invalid declaration set: the compile allowance must be in 1..=30000 ms, got \
+             30001 ms"
+        );
+        let correlated = Problem {
+            independent_across_sources: false,
+            ..problem.clone()
+        };
+        assert!(refuse(&correlated, Duration::from_secs(1))
+            .starts_with("unsupported semantics: correlated sources are outside this profile"));
+        let unset = Problem {
+            data_revision: [0; 32],
+            ..problem.clone()
+        };
+        assert_eq!(
+            refuse(&unset, Duration::from_secs(1)),
+            format!("invalid declaration set: the data revision {UNSET_REVISION}")
+        );
+        let undeclared = Problem {
+            sources: Vec::new(),
+            ..problem
+        };
+        assert_eq!(
+            backend
+                .assess(&undeclared, Duration::from_secs(1))
+                .expect_err("refused")
+                .kind(),
+            ErrorKind::InvalidDeclarationSet
+        );
+    }
+
+    #[test]
+    fn the_shortest_allowance_is_admitted_and_then_spent() {
+        let (_directory, backend) = worker("exec /bin/sleep 5");
+        let error = backend
+            .assess(&fixture(Dependency::SharedLatent), Duration::from_millis(1))
+            .expect_err("no worker answers within a millisecond");
+        assert_ne!(error.kind(), ErrorKind::InvalidDeclarationSet);
+    }
+
+    #[test]
+    fn reply_statuses_and_transport_failures_stay_typed() {
+        let reply = |fields: Value| replying(&fields);
+        let cases = [
+            (
+                reply(json!({"protocol": CONTRACT, "status": "unsupported", "detail": "no"})),
+                "unsupported semantics: no",
+                None,
+            ),
+            (
+                reply(json!({"protocol": CONTRACT, "status": "unavailable", "detail": "off pin"})),
+                "ProbLog backend unavailable: off pin",
+                None,
+            ),
+            (
+                reply(json!({"protocol": CONTRACT, "status": "odd"})),
+                "no probability assessed: worker status odd: the worker gave no reason",
+                None,
+            ),
+            (
+                reply(json!({"protocol": CONTRACT})),
+                "no probability assessed: the reply carries no status",
+                None,
+            ),
+            (
+                reply(json!({"protocol": "other/v0", "status": "ok"})),
+                "no probability assessed: the reply protocol Some(String(\"other/v0\")) is not \
+                 compute-offload.problog-conjunction/v1",
+                None,
+            ),
+            (
+                reply(json!({"status": "ok"})),
+                "no probability assessed: the reply protocol None is not \
+                 compute-offload.problog-conjunction/v1",
+                None,
+            ),
+            (
+                reply(json!({"protocol": CONTRACT, "status": "ok", "probability": 0.5})),
+                "no probability assessed: the reply is malformed",
+                None,
+            ),
+            (
+                "exit 3".to_string(),
+                "no probability assessed: the worker exchange failed",
+                Some(TransportError::Exit(Some(3))),
+            ),
+            (
+                "exec /bin/sleep 5".to_string(),
+                "no probability assessed: the worker exceeded its 300 ms allowance before \
+                 returning a value",
+                Some(TransportError::Timeout),
+            ),
+        ];
+        for (then, expected, transport) in cases {
+            let (_directory, backend) = worker(&then);
+            let error = backend
+                .assess(
+                    &fixture(Dependency::SharedLatent),
+                    Duration::from_millis(300),
+                )
+                .expect_err(expected);
+            assert!(
+                error.to_string().starts_with(expected),
+                "{error} for {then}"
+            );
+            assert_eq!(error.transport(), transport.as_ref(), "{then}");
+        }
+    }
+
+    #[test]
+    fn a_worker_that_cannot_start_is_a_deployment_matter() {
+        use std::os::unix::fs::PermissionsExt;
+        let (directory, backend) = worker("exit 0");
+        let script = directory.path().join("worker");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644))
+            .expect("drop the execute bit");
+        let error = backend
+            .assess(&fixture(Dependency::SharedLatent), Duration::from_secs(5))
+            .expect_err("cannot start");
+        assert_eq!(
+            error.to_string(),
+            "ProbLog backend unavailable: could not start the worker"
+        );
+        assert!(matches!(error.transport(), Some(TransportError::Spawn(_))));
+    }
 }
