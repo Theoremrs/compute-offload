@@ -1785,6 +1785,595 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_zero_time_limit_is_refused_before_any_process_starts() {
+        let fake = FakeSolver::new("Z3 version 4.13.3", "sat", "()", None);
+        let prepared = prepare_script("(assert true)").unwrap();
+        let error = run_dialogue(&fake.config(0, 1), &prepared).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid SMT config: time_limit_ms must be greater than zero"
+        );
+        assert!(!fake.transcript.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backend_neither_z3_nor_cvc5_is_unsupported_after_its_probe() {
+        let fake = FakeSolver::new("fake 1.0", "sat", "()", None);
+        let prepared = prepare_script("(assert true)").unwrap();
+        let error = run_dialogue(&fake.config(250, 1), &prepared).unwrap_err();
+        assert!(
+            matches!(&error, SmtError::UnsupportedBackend { version, .. } if version == "fake 1.0"),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "unsupported SMT backend {} (fake 1.0)",
+                fake.binary.display()
+            )
+        );
+        assert!(!fake.transcript.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_binary_is_a_spawn_error_with_its_source() {
+        let config = SmtBackendConfig {
+            binary: env::temp_dir().join("compute-offload-smt-no-such-solver"),
+            args: Vec::new(),
+            time_limit_ms: 250,
+            seed: 1,
+        };
+        let prepared = prepare_script("(assert true)").unwrap();
+        let error = run_dialogue(&config, &prepared).unwrap_err();
+        assert!(matches!(error, SmtError::Spawn { .. }), "{error:?}");
+        assert!(error
+            .to_string()
+            .starts_with(&format!("spawn SMT backend {}: ", config.binary.display())));
+        assert!(std::error::Error::source(&error).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn version_probe_failures_name_what_the_probe_saw() {
+        let failing = FakeSolver::new("Z3 version 4.13.3", "sat", "()", Some("version_fail"));
+        let error = probe_version(&failing.config(250, 1)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "probe SMT backend version {}: no version",
+                failing.binary.display()
+            )
+        );
+        assert!(std::error::Error::source(&error).is_none());
+
+        let silent = FakeSolver::new("", "sat", "()", None);
+        let error = probe_version(&silent.config(250, 1)).unwrap_err();
+        assert!(
+            matches!(&error, SmtError::VersionProbe { message, .. } if message == "empty version output"),
+            "{error:?}"
+        );
+
+        let padded = FakeSolver::new("  Z3 version 4.13.3  ", "sat", "()", None);
+        assert_eq!(
+            probe_version(&padded.config(250, 1)).unwrap(),
+            "Z3 version 4.13.3"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follow_up_rejections_are_attributed_invalid_replies() {
+        let model = FakeSolver::new(
+            "Z3 version 4.13.3",
+            "sat",
+            "(error \"model generation is off\")",
+            None,
+        );
+        let prepared = prepare_script("(declare-const x Bool) (assert x)").unwrap();
+        let result = run_dialogue(&model.config(250, 1), &prepared).unwrap();
+        assert_eq!(result.status, SmtStatus::Invalid);
+        assert_eq!(result.backend_version, "Z3 version 4.13.3");
+        assert!(result.model.is_none());
+        assert!(fs::read_to_string(&model.transcript)
+            .unwrap()
+            .contains("(exit)"));
+
+        let core = FakeSolver::new(
+            "Z3 version 4.13.3",
+            "unsat",
+            "  (error \"unsat core generation is off\")",
+            None,
+        );
+        let result = run_dialogue(&core.config(250, 1), &prepared).unwrap();
+        assert_eq!(result.status, SmtStatus::Invalid);
+        assert!(result.core.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn malformed_witnesses_are_protocol_faults() {
+        let prepared = prepare_claims(&[SmtClaim {
+            claim_id: "claim-a".to_string(),
+            formula: "false".to_string(),
+        }])
+        .unwrap();
+        for (payload, message) in [
+            (
+                "(claim-z)",
+                "unsat core referenced unknown assertion `claim-z`",
+            ),
+            ("((claim-a))", "unsat core contained a non-symbol value"),
+            ("claim-a", "unsat core response was not a list"),
+        ] {
+            let fake = FakeSolver::new("Z3 version 4.13.3", "unsat", payload, None);
+            let error = run_dialogue(&fake.config(250, 1), &prepared).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("invalid SMT response: {message}")
+            );
+        }
+        let quoted = FakeSolver::new("Z3 version 4.13.3", "unsat", "(|claim-a|)", None);
+        let result = run_dialogue(&quoted.config(250, 1), &prepared).unwrap();
+        assert_eq!(result.core, vec!["claim-a"]);
+
+        let fake = FakeSolver::new("Z3 version 4.13.3", "maybe", "", None);
+        let error = run_dialogue(&fake.config(250, 1), &prepared).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid SMT response: unexpected check-sat response `maybe`"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_sat_answers_map_to_their_status() {
+        let prepared = prepare_script("(assert true)").unwrap();
+        for (answer, status) in [
+            ("timeout", SmtStatus::Timeout),
+            ("unsupported", SmtStatus::Invalid),
+        ] {
+            let fake = FakeSolver::new("Z3 version 4.13.3", answer, "", None);
+            let result = run_dialogue(&fake.config(250, 1), &prepared).unwrap();
+            assert_eq!(result.status, status, "{answer}");
+            assert_eq!(result.backend, "z3");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exit_fault_follows_an_accepted_reply_but_not_a_rejection() {
+        let prepared = prepare_script("(assert true)").unwrap();
+        let accepted = FakeSolver::new("Z3 version 4.13.3", "sat", "()", Some("exit_fail"));
+        let error = run_dialogue(&accepted.config(250, 1), &prepared).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "SMT backend exited with Some(5): exit refused"
+        );
+
+        let rejected = FakeSolver::new(
+            "Z3 version 4.13.3",
+            "(error \"bad\")",
+            "",
+            Some("exit_fail"),
+        );
+        let result = run_dialogue(&rejected.config(250, 1), &prepared).unwrap();
+        assert_eq!(result.status, SmtStatus::Invalid);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unknown_whose_explanation_never_arrives_stays_unknown_until_exit() {
+        let fake = FakeSolver::new(
+            "Z3 version 4.13.3",
+            "unknown",
+            "",
+            Some("truncated_witness"),
+        );
+        let prepared = prepare_script("(assert true)").unwrap();
+        // The reason never arrives, so the verdict stands; the solver's own exit
+        // status is then the fault the dialogue reports.
+        let error = run_dialogue(&fake.config(250, 1), &prepared).unwrap_err();
+        assert!(
+            matches!(&error, SmtError::SolverExit { code: Some(7), .. }),
+            "{error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalls_after_a_verdict_are_timeouts_that_keep_the_verdict() {
+        let prepared = prepare_script("(assert true)").unwrap();
+        let exit = FakeSolver::new("Z3 version 4.13.3", "sat", "()", Some("exit_wedge"));
+        let result = run_dialogue(&exit.config(1_000, 1), &prepared).unwrap();
+        assert_eq!(result.status, SmtStatus::Sat);
+        assert!(result.model.is_some());
+
+        let witness = FakeSolver::new("Z3 version 4.13.3", "sat", "()", Some("witness_wedge"));
+        let result = run_dialogue(&witness.config(500, 1), &prepared).unwrap();
+        assert_eq!(result.status, SmtStatus::Timeout);
+        assert!(result.model.is_none());
+
+        let unknown = FakeSolver::new("Z3 version 4.13.3", "unknown", "", Some("witness_wedge"));
+        let result = run_dialogue(&unknown.config(500, 1), &prepared).unwrap();
+        assert_eq!(result.status, SmtStatus::Timeout);
+        assert_eq!(result.backend_version, "Z3 version 4.13.3");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_at_every_step_reaps_the_solver_and_reports_cancelled() {
+        let prepared = prepare_script("(assert true)").unwrap();
+        let cancelled = |result: SmtOutcome| {
+            assert_eq!(result.status, SmtStatus::Cancelled);
+            assert_eq!(result.cancellation_reason.as_deref(), Some("host stop"));
+            assert!(result.backend.is_empty() && result.backend_version.is_empty());
+        };
+
+        let fake = FakeSolver::new("Z3 version 4.13.3", "sat", "()", None);
+        let always = || Some("host stop".to_string());
+        cancelled(run_dialogue_controlled(&fake.config(5_000, 1), &prepared, &always).unwrap());
+        assert!(matches!(
+            probe_version_controlled(&fake.config(5_000, 1), &always),
+            Err(SmtError::Cancelled { ref reason }) if reason == "host stop"
+        ));
+        assert!(!fake.transcript.exists());
+
+        let probe = FakeSolver::new("Z3 version 4.13.3", "sat", "()", Some("version_wedge"));
+        let started = Instant::now();
+        let after_a_moment =
+            || (started.elapsed() > Duration::from_millis(50)).then(|| "host stop".to_string());
+        cancelled(
+            run_dialogue_controlled(&probe.config(5_000, 1), &prepared, &after_a_moment).unwrap(),
+        );
+
+        let large = PreparedScript {
+            body: "(assert true)\n".repeat(200_000),
+            assertion_ids: Vec::new(),
+            formula_hash: "sha256:large-fixture".to_string(),
+        };
+        for (behavior, status, marker, script) in [
+            ("reader_wedge", "sat", "started", &large),
+            ("wedge", "sat", "(check-sat)", &prepared),
+            ("witness_wedge", "sat", "(get-model)", &prepared),
+            ("witness_wedge", "unsat", "(get-unsat-core)", &prepared),
+            (
+                "witness_wedge",
+                "unknown",
+                "(get-info :reason-unknown)",
+                &prepared,
+            ),
+            ("exit_wedge", "sat", "(exit)", &prepared),
+        ] {
+            let fake = FakeSolver::new("Z3 version 4.13.3", status, "()", Some(behavior));
+            let parked = fake.cancel_after(marker);
+            let started = Instant::now();
+            let result = run_dialogue_controlled(&fake.config(5_000, 1), script, &parked).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(3), "{behavior}");
+            cancelled(result);
+        }
+    }
+
+    #[test]
+    fn errors_render_their_stable_receipt_messages() {
+        let io = || io::Error::other("pipe closed");
+        for (error, message) in [
+            (
+                SmtError::InvalidInput {
+                    message: "m".into(),
+                },
+                "invalid SMT input: m",
+            ),
+            (
+                SmtError::MalformedScript {
+                    message: "m".into(),
+                },
+                "malformed SMT-LIB script: m",
+            ),
+            (
+                SmtError::DisallowedCommand {
+                    command: "push".into(),
+                },
+                "disallowed SMT-LIB command: push",
+            ),
+            (
+                SmtError::InvalidAssertionId {
+                    assertion_id: "a|b".into(),
+                },
+                "invalid SMT assertion id: a|b",
+            ),
+            (
+                SmtError::DuplicateAssertionId {
+                    assertion_id: "a".into(),
+                },
+                "duplicate SMT assertion id: a",
+            ),
+            (
+                SmtError::InvalidConfig {
+                    message: "m".into(),
+                },
+                "invalid SMT config: m",
+            ),
+            (
+                SmtError::Spawn {
+                    binary: PathBuf::from("/bin/z3"),
+                    source: io(),
+                },
+                "spawn SMT backend /bin/z3: pipe closed",
+            ),
+            (
+                SmtError::Io {
+                    stage: "write exit",
+                    source: io(),
+                },
+                "SMT write exit: pipe closed",
+            ),
+            (
+                SmtError::VersionProbe {
+                    binary: PathBuf::from("/bin/z3"),
+                    message: "m".into(),
+                },
+                "probe SMT backend version /bin/z3: m",
+            ),
+            (
+                SmtError::UnsupportedBackend {
+                    binary: PathBuf::from("/bin/z3"),
+                    version: "v".into(),
+                },
+                "unsupported SMT backend /bin/z3 (v)",
+            ),
+            (
+                SmtError::Protocol {
+                    message: "m".into(),
+                },
+                "invalid SMT response: m",
+            ),
+            (
+                SmtError::SolverExit {
+                    code: None,
+                    stderr: String::new(),
+                },
+                "SMT backend exited with None",
+            ),
+            (
+                SmtError::SolverExit {
+                    code: Some(2),
+                    stderr: "boom".into(),
+                },
+                "SMT backend exited with Some(2): boom",
+            ),
+            (
+                SmtError::Cancelled { reason: "r".into() },
+                "SMT execution cancelled: r",
+            ),
+        ] {
+            assert_eq!(error.receipt_message(), message);
+            let sourced = matches!(error, SmtError::Spawn { .. } | SmtError::Io { .. });
+            assert_eq!(
+                std::error::Error::source(&error).map(ToString::to_string),
+                sourced.then(|| "pipe closed".to_string()),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn input_forms_refuse_what_is_neither_claims_nor_a_script() {
+        for (input, message) in [
+            (
+                json!(7),
+                "invalid SMT input: expected a claim array or SMT-LIB script",
+            ),
+            (
+                json!({ "other": true }),
+                "invalid SMT input: expected a claim array or an object containing `script` or `claims`",
+            ),
+            (json!([]), "invalid SMT input: claim-set form requires at least one claim"),
+            (json!({ "claims": [] }), "invalid SMT input: claim-set form requires at least one claim"),
+        ] {
+            assert_eq!(prepare_input(&input).unwrap_err().to_string(), message);
+        }
+        let error = prepare_input(&json!([{ "claim_id": "c1" }])).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("invalid SMT input: claim-set form: missing field `formula`"),
+            "{error}"
+        );
+        assert_eq!(
+            prepare_input(
+                &json!({ "script": 3, "claims": [{ "claim_id": "c1", "formula": "true" }] })
+            )
+            .unwrap(),
+            prepare_input(&json!([{ "claim_id": "c1", "formula": "true" }])).unwrap()
+        );
+    }
+
+    #[test]
+    fn script_form_refuses_each_malformed_command() {
+        for (script, message) in [
+            (
+                "",
+                "invalid SMT input: script form requires at least one command",
+            ),
+            (
+                "; only a comment\n",
+                "invalid SMT input: script form requires at least one command",
+            ),
+            (
+                "true",
+                "malformed SMT-LIB script: every top-level form must be a command list",
+            ),
+            (
+                "((assert) true)",
+                "malformed SMT-LIB script: command head must be a symbol",
+            ),
+            (
+                "()",
+                "malformed SMT-LIB script: command head must be a symbol",
+            ),
+            (
+                "(assert)",
+                "malformed SMT-LIB script: assert expects exactly one formula",
+            ),
+            (
+                "(assert true false)",
+                "malformed SMT-LIB script: assert expects exactly one formula",
+            ),
+            (
+                "(assert (! true :named a)) (assert (! false :named |a|))",
+                "duplicate SMT assertion id: a",
+            ),
+            (
+                "(assert (! true :named))",
+                "malformed SMT-LIB script: :named must be followed by a symbol",
+            ),
+            (
+                "(assert (! true :named (a)))",
+                "malformed SMT-LIB script: :named must be followed by a symbol",
+            ),
+            ("(push 1)", "disallowed SMT-LIB command: push"),
+            (
+                "(assert (! true :named a\\b))",
+                "invalid SMT assertion id: a\\b",
+            ),
+        ] {
+            assert_eq!(
+                prepare_script(script).unwrap_err().to_string(),
+                message,
+                "{script}"
+            );
+        }
+        let prepared = prepare_script(
+            "(declare-sort S 0) (define-fun t () Bool true) (declare-fun f (Int) Int)\n\
+             (assert (! t :pattern x :named |quoted id|)) (assert (! false :weight 1))",
+        )
+        .unwrap();
+        assert_eq!(prepared.assertion_ids(), &["quoted id", "assertion_0002"]);
+        assert_eq!(
+            prepared.body(),
+            "(declare-sort S 0)\n(define-fun t () Bool true)\n(declare-fun f (Int) Int)\n\
+             (assert (! t :pattern x :named |quoted id|))\n\
+             (assert (! (! false :weight 1) :named assertion_0002))\n"
+        );
+    }
+
+    #[test]
+    fn symbols_quote_only_when_they_must() {
+        assert_eq!(
+            render_assertion_symbol("plain-id.v2").unwrap(),
+            "plain-id.v2"
+        );
+        for quoted in ["true", "NUMERAL", "_", "1st", "has space"] {
+            assert_eq!(
+                render_assertion_symbol(quoted).unwrap(),
+                format!("|{quoted}|")
+            );
+        }
+        for refused in ["", "a|b", "a\\b", "tab\there"] {
+            assert!(
+                matches!(
+                    render_assertion_symbol(refused),
+                    Err(SmtError::InvalidAssertionId { .. })
+                ),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(normalize_symbol("|spaced id|").unwrap(), "spaced id");
+        assert_eq!(normalize_symbol("||").unwrap(), "");
+        assert_eq!(normalize_symbol("plain").unwrap(), "plain");
+        for refused in ["|a|b|", "|a\\b|", "|", "a\\b"] {
+            assert!(
+                matches!(normalize_symbol(refused), Err(SmtError::InvalidAssertionId { ref assertion_id }) if assertion_id == refused),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tokenizer_reads_comments_strings_and_quoted_symbols() {
+        let parsed = parse_expressions(
+            "; leading comment\n(a \"say \"\"hi\"\" (not a list)\" |q (sym)| b;tail\n)\"\"",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                SExpr::List(vec![
+                    SExpr::Atom("a".into()),
+                    SExpr::Atom("\"say \"\"hi\"\" (not a list)\"".into()),
+                    SExpr::Atom("|q (sym)|".into()),
+                    SExpr::Atom("b".into()),
+                ]),
+                SExpr::Atom("\"\"".into()),
+            ]
+        );
+        assert_eq!(parse_expressions("; only\n").unwrap(), Vec::new());
+        assert_eq!(
+            parse_expressions("x;").unwrap(),
+            vec![SExpr::Atom("x".into())]
+        );
+        for (input, message) in [
+            ("\"open", "unterminated string literal"),
+            (
+                "\"ends with escaped quote\"\"",
+                "unterminated string literal",
+            ),
+            ("|open", "unterminated quoted symbol"),
+            ("|a\\b|", "backslash is not allowed in a quoted symbol"),
+            ("(a", "unclosed parenthesis"),
+            ("a)", "unexpected closing parenthesis"),
+        ] {
+            assert_eq!(
+                parse_expressions(input).unwrap_err().to_string(),
+                format!("malformed SMT-LIB script: {message}"),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            parse_single_expression("a b").unwrap_err().to_string(),
+            "malformed SMT-LIB script: expected one expression, found 2"
+        );
+        assert!(!expression_is_complete("(a"));
+        assert!(!expression_is_complete("a b"));
+        assert!(expression_is_complete("(a)"));
+    }
+
+    #[test]
+    fn model_values_become_typed_json() {
+        let model = parse_model(
+            "(model (define-fun |odd name| () String \"a \"\"q\"\"\") \
+             (define-fun big () Int 18446744073709551615) (define-fun neg () Int -3) \
+             (define-fun r () Real 0.5) (define-fun f ((x Int)) Bool false) \
+             (define-fun s () Sym |quoted sym|) (define-fun u () U (as @u0 U)) \
+             (define-fun nan () Real NaN) (define-fun short () Int))",
+        )
+        .unwrap();
+        let bindings = &model["bindings"];
+        assert_eq!(bindings["odd name"]["value"], json!("a \"q\""));
+        assert_eq!(
+            bindings["big"]["value"],
+            json!(18_446_744_073_709_551_615_u64)
+        );
+        assert_eq!(bindings["neg"]["value"], json!(-3));
+        assert_eq!(bindings["r"]["value"], json!(0.5));
+        assert_eq!(bindings["f"]["value"], json!(false));
+        assert_eq!(bindings["f"]["arguments"], json!([["x", "Int"]]));
+        assert_eq!(bindings["f"]["sort"], json!("Bool"));
+        assert_eq!(bindings["s"]["value"], json!("quoted sym"));
+        assert_eq!(bindings["u"]["value"], json!(["as", "@u0", "U"]));
+        assert_eq!(bindings["nan"]["value"], json!("NaN"));
+        assert!(bindings.get("short").is_none());
+        assert_eq!(unquote_smt_string("\""), "\"");
+        assert_eq!(unquote_smt_string("|"), "|");
+        assert_eq!(unquote_smt_string("plain"), "plain");
+        assert_eq!(unquote_smt_string("\"\""), "");
+        assert_eq!(unquote_smt_string("||"), "");
+    }
+
     #[test]
     #[ignore = "requires a z3 binary on PATH"]
     fn real_z3_dialogue_when_installed() {
@@ -1844,59 +2433,51 @@ mod tests {
             fs::create_dir_all(&directory).unwrap();
             let binary = directory.join("fake-solver");
             let transcript = directory.join("transcript.smt2");
-            let wedge = if behavior == Some("wedge") {
-                "exec sleep 5"
-            } else {
-                ":"
-            };
-            let version_wedge = if behavior == Some("version_wedge") {
-                "exec sleep 5"
-            } else {
-                ":"
-            };
-            let reader_wedge = if behavior == Some("reader_wedge") {
-                "exec sleep 5"
-            } else {
-                ":"
+            let hook = |name: &str, script: &'static str| {
+                if behavior == Some(name) {
+                    script
+                } else {
+                    ":"
+                }
             };
             // A solver that closes stdout instead of answering `check-sat`: it
             // either exits quietly or crashes with a diagnostic, so the exit is
-            // the fixture's own and not one we forced.
-            let no_answer = match behavior {
-                Some("no_answer") => "exit 0",
-                Some("crash") => "printf 'fake solver crashed' >&2 ; exit 3",
-                _ => ":",
-            };
-            // A solver that dies part-way through a witness reply instead of
-            // waiting for `(exit)`.
-            let truncated_witness = if behavior == Some("truncated_witness") {
-                "exit 7"
-            } else {
-                ":"
-            };
+            // the fixture's own and not one we forced. A solver that dies
+            // part-way through a witness reply instead of waiting for `(exit)`.
+            // A solver that stalls a reply or its own exit, so a dialogue parks
+            // in one step for a cancellation to find.
             let shell = format!(
                 "#!/bin/sh\n\
                  if [ \"${{1:-}}\" = \"--version\" ]; then\n\
-                   {}\n\
-                   printf '%s\\n' {}\n\
+                   {version_wedge}\n\
+                   {version_fail}\n\
+                   printf '%s\\n' {version}\n\
                    exit 0\n\
                  fi\n\
-                 {}\n\
+                 printf 'started\\n' >> {transcript}\n\
+                 {reader_wedge}\n\
                  while IFS= read -r line; do\n\
-                   printf '%s\\n' \"$line\" >> {}\n\
+                   printf '%s\\n' \"$line\" >> {transcript}\n\
                    case \"$line\" in\n\
-                     '(check-sat)') {} ; {no_answer} ; printf '%s\\n' {} ;;\n\
-                     '(get-model)'|'(get-unsat-core)'|'(get-info :reason-unknown)') printf '%s\\n' {} ; {truncated_witness} ;;\n\
-                     '(exit)') exit 0 ;;\n\
+                     '(check-sat)') {wedge} ; {no_answer} ; {crash} ; printf '%s\\n' {status} ;;\n\
+                     '(get-model)'|'(get-unsat-core)'|'(get-info :reason-unknown)') {witness_wedge} ; printf '%s\\n' {payload} ; {truncated_witness} ;;\n\
+                     '(exit)') {exit_wedge} ; {exit_fail} ; exit 0 ;;\n\
                    esac\n\
                  done\n",
-                version_wedge,
-                shell_quote(version),
-                reader_wedge,
-                shell_quote(&transcript.to_string_lossy()),
-                wedge,
-                shell_quote(status),
-                shell_quote(payload),
+                version_wedge = hook("version_wedge", "exec sleep 5"),
+                version_fail = hook("version_fail", "printf 'no version' >&2 ; exit 4"),
+                version = shell_quote(version),
+                transcript = shell_quote(&transcript.to_string_lossy()),
+                reader_wedge = hook("reader_wedge", "exec sleep 5"),
+                wedge = hook("wedge", "exec sleep 5"),
+                no_answer = hook("no_answer", "exit 0"),
+                crash = hook("crash", "printf 'fake solver crashed' >&2 ; exit 3"),
+                status = shell_quote(status),
+                witness_wedge = hook("witness_wedge", "exec sleep 5"),
+                payload = shell_quote(payload),
+                truncated_witness = hook("truncated_witness", "exit 7"),
+                exit_wedge = hook("exit_wedge", "exec sleep 5"),
+                exit_fail = hook("exit_fail", "printf 'exit refused' >&2 ; exit 5"),
             );
             // Keep the executable's writer out of the test process. On
             // Linux a parallel fork can inherit its descriptor until exec.
@@ -1918,6 +2499,25 @@ mod tests {
                 directory,
                 binary,
                 transcript,
+            }
+        }
+
+        /// A cancellation that fires once the fixture has logged `marker` and
+        /// a moment has passed since it was first seen, so the dialogue is
+        /// parked in the step after that line rather than racing the write
+        /// that produced it.
+        fn cancel_after(&self, marker: &'static str) -> impl Fn() -> Option<String> {
+            let transcript = self.transcript.clone();
+            let seen = std::cell::Cell::new(None::<Instant>);
+            move || {
+                let logged = fs::read_to_string(&transcript)
+                    .is_ok_and(|text| text.lines().any(|line| line == marker));
+                if logged && seen.get().is_none() {
+                    seen.set(Some(Instant::now()));
+                }
+                seen.get()
+                    .filter(|at| at.elapsed() > Duration::from_millis(50))
+                    .map(|_| "host stop".to_string())
             }
         }
 
