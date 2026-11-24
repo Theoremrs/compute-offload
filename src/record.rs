@@ -153,20 +153,23 @@ impl FieldType {
             Self::Float { min, max } if !min.is_finite() || !max.is_finite() || max < min => {
                 Err("requires finite ordered bounds".into())
             }
-            Self::Enumeration { of } if of.is_empty() || of.len() > MAX_MEMBERS => {
-                Err(format!("needs 1..={MAX_MEMBERS} members"))
-            }
-            Self::Enumeration { of } if of.iter().any(|member| member.len() > MAX_MEMBER_BYTES) => {
-                Err(format!("has a member exceeding {MAX_MEMBER_BYTES} bytes"))
-            }
-            Self::Enumeration { of }
-                if of.iter().collect::<std::collections::BTreeSet<_>>().len() != of.len() =>
-            {
-                Err("repeats an enumeration member".into())
-            }
+            Self::Enumeration { of } => valid_members(of),
             _ => Ok(()),
         }
     }
+}
+
+fn valid_members(of: &[String]) -> Result<(), String> {
+    if of.is_empty() || of.len() > MAX_MEMBERS {
+        return Err(format!("needs 1..={MAX_MEMBERS} members"));
+    }
+    if of.iter().any(|member| member.len() > MAX_MEMBER_BYTES) {
+        return Err(format!("has a member exceeding {MAX_MEMBER_BYTES} bytes"));
+    }
+    if of.iter().collect::<std::collections::BTreeSet<_>>().len() != of.len() {
+        return Err("repeats an enumeration member".into());
+    }
+    Ok(())
 }
 
 /// Serialize a float in CUE literal form. `serde_json` always keeps a decimal
@@ -274,7 +277,22 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn admit(spec: &RecordSpec, observations: &[Observation]) -> Result<(), Refusal> {
-    let bad = |field: &str, reason: String| Refusal::Invalid(format!("field `{field}` {reason}"));
+    admit_spec(spec)?;
+    if observations.len() > MAX_OBSERVATIONS {
+        return Err(Refusal::Invalid(format!(
+            "at most {MAX_OBSERVATIONS} observations"
+        )));
+    }
+    observations
+        .iter()
+        .try_for_each(|observation| admit_observation(spec, observation))
+}
+
+fn bad(field: &str, reason: String) -> Refusal {
+    Refusal::Invalid(format!("field `{field}` {reason}"))
+}
+
+fn admit_spec(spec: &RecordSpec) -> Result<(), Refusal> {
     if !valid_name(&spec.label) {
         return Err(Refusal::Invalid(
             "the record label must be an identifier".into(),
@@ -293,71 +311,74 @@ fn admit(spec: &RecordSpec, observations: &[Observation]) -> Result<(), Refusal>
         if !names.insert(&field.name) {
             return Err(bad(&field.name, "is declared twice".into()));
         }
+        admit_declaration(field)?;
+    }
+    Ok(())
+}
+
+fn admit_declaration(field: &Field) -> Result<(), Refusal> {
+    field
+        .kind
+        .valid()
+        .map_err(|reason| bad(&field.name, reason))?;
+    if let Some(default) = &field.default {
         field
             .kind
-            .valid()
-            .map_err(|reason| bad(&field.name, reason))?;
-        if let Some(default) = &field.default {
-            field
-                .kind
-                .literal(default)
-                .map_err(|reason| bad(&field.name, format!("default {reason}")))?;
-        }
+            .literal(default)
+            .map_err(|reason| bad(&field.name, format!("default {reason}")))?;
     }
-    if observations.len() > MAX_OBSERVATIONS {
+    Ok(())
+}
+
+fn admit_observation(spec: &RecordSpec, observation: &Observation) -> Result<(), Refusal> {
+    if observation.source_id.len() > 128
+        || crate::contracts::SourceId::new(observation.source_id.as_str()).is_err()
+    {
+        return Err(Refusal::Invalid(
+            "every observation needs a bounded source id".into(),
+        ));
+    }
+    if observation.statement.trim().is_empty() || observation.statement.len() > 512 {
         return Err(Refusal::Invalid(format!(
-            "at most {MAX_OBSERVATIONS} observations"
+            "observation from `{}` needs 1..=512 bytes of source text",
+            observation.source_id
         )));
     }
-    for observation in observations {
-        if observation.source_id.len() > 128
-            || crate::contracts::SourceId::new(observation.source_id.as_str()).is_err()
-        {
-            return Err(Refusal::Invalid(
-                "every observation needs a bounded source id".into(),
-            ));
+    let Some(field) = spec
+        .fields
+        .iter()
+        .find(|field| field.name == observation.field)
+    else {
+        return Err(Refusal::Invalid(format!(
+            "`{}` is not a declared field; preparation cannot invent an undeclared fact",
+            observation.field
+        )));
+    };
+    match &observation.content {
+        Content::Value(value) => field
+            .kind
+            .literal(value)
+            .map(|_| ())
+            .map_err(|reason| bad(&field.name, format!("stated value {reason}"))),
+        Content::Alternatives(values) => admit_alternatives(field, values),
+    }
+}
+
+fn admit_alternatives(field: &Field, values: &[Value]) -> Result<(), Refusal> {
+    if values.len() < 2 || values.len() > MAX_MEMBERS {
+        return Err(bad(
+            &field.name,
+            format!("must leave 2..={MAX_MEMBERS} values open"),
+        ));
+    }
+    for (index, value) in values.iter().enumerate() {
+        if values[..index].contains(value) {
+            return Err(bad(&field.name, "repeats an alternative".into()));
         }
-        if observation.statement.trim().is_empty() || observation.statement.len() > 512 {
-            return Err(Refusal::Invalid(format!(
-                "observation from `{}` needs 1..=512 bytes of source text",
-                observation.source_id
-            )));
-        }
-        let Some(field) = spec
-            .fields
-            .iter()
-            .find(|field| field.name == observation.field)
-        else {
-            return Err(Refusal::Invalid(format!(
-                "`{}` is not a declared field; preparation cannot invent an undeclared fact",
-                observation.field
-            )));
-        };
-        match &observation.content {
-            Content::Value(value) => {
-                field
-                    .kind
-                    .literal(value)
-                    .map_err(|reason| bad(&field.name, format!("stated value {reason}")))?;
-            }
-            Content::Alternatives(values) => {
-                if values.len() < 2 || values.len() > MAX_MEMBERS {
-                    return Err(bad(
-                        &field.name,
-                        format!("must leave 2..={MAX_MEMBERS} values open"),
-                    ));
-                }
-                for (index, value) in values.iter().enumerate() {
-                    if values[..index].contains(value) {
-                        return Err(bad(&field.name, "repeats an alternative".into()));
-                    }
-                    field
-                        .kind
-                        .literal(value)
-                        .map_err(|reason| bad(&field.name, format!("alternative {reason}")))?;
-                }
-            }
-        }
+        field
+            .kind
+            .literal(value)
+            .map_err(|reason| bad(&field.name, format!("alternative {reason}")))?;
     }
     Ok(())
 }
@@ -393,48 +414,11 @@ struct Emission {
 /// then each observation on its own line. One conjunct per line is what lets a cited
 /// line resolve to exactly one constraint and therefore one source.
 fn emit(spec: &RecordSpec, observations: &[Observation]) -> Emission {
-    let mut rows: Vec<(&str, Role, String, Option<&Observation>)> = Vec::new();
-    for field in &spec.fields {
-        let sourced: Vec<&Observation> = observations
-            .iter()
-            .filter(|observation| observation.field == field.name)
-            .collect();
-        let stated = sourced
-            .iter()
-            .any(|item| matches!(item.content, Content::Value(_)));
-        let open = sourced
-            .iter()
-            .any(|item| matches!(item.content, Content::Alternatives(_)));
-        if !field.required && field.default.is_none() && sourced.is_empty() {
-            continue;
-        }
-        for conjunct in field.kind.conjuncts() {
-            rows.push((&field.name, Role::Constraint, conjunct, None));
-        }
-        // A default is suppressed whenever a source stated a value or left
-        // alternatives open, so it cannot silently resolve stated uncertainty.
-        if let (Some(default), false, false) = (&field.default, stated, open) {
-            if let Ok(literal) = field.kind.literal(default) {
-                rows.push((&field.name, Role::Default, literal, None));
-            }
-        }
-        for item in sourced {
-            let (body, role) = match &item.content {
-                Content::Value(value) => {
-                    (field.kind.literal(value).unwrap_or_default(), Role::Stated)
-                }
-                Content::Alternatives(values) => (
-                    values
-                        .iter()
-                        .map(|value| field.kind.literal(value).unwrap_or_default())
-                        .collect::<Vec<_>>()
-                        .join(" | "),
-                    Role::Alternative,
-                ),
-            };
-            rows.push((&field.name, role, body, Some(item)));
-        }
-    }
+    let rows: Vec<Row<'_>> = spec
+        .fields
+        .iter()
+        .flat_map(|field| field_rows(field, observations))
+        .collect();
     let mut text = format!("{WRAPPER}: {{\n");
     let lines = rows
         .into_iter()
@@ -455,6 +439,54 @@ fn emit(spec: &RecordSpec, observations: &[Observation]) -> Emission {
         .collect();
     text.push_str("}\n");
     Emission { text, lines }
+}
+
+/// One emitted line before numbering: field, role, expression and its source.
+type Row<'a> = (&'a str, Role, String, Option<&'a Observation>);
+
+/// One field's lines: its constraints, then a default for an unsourced field,
+/// then each observation. An optional, unsourced field without a default emits
+/// nothing.
+fn field_rows<'a>(field: &'a Field, observations: &'a [Observation]) -> Vec<Row<'a>> {
+    let sourced: Vec<&Observation> = observations
+        .iter()
+        .filter(|observation| observation.field == field.name)
+        .collect();
+    if !field.required && field.default.is_none() && sourced.is_empty() {
+        return Vec::new();
+    }
+    let mut rows: Vec<Row<'a>> = field
+        .kind
+        .conjuncts()
+        .into_iter()
+        .map(|conjunct| (field.name.as_str(), Role::Constraint, conjunct, None))
+        .collect();
+    // A default is suppressed whenever a source stated a value or left
+    // alternatives open, so it cannot silently resolve stated uncertainty.
+    if let (Some(default), true) = (&field.default, sourced.is_empty()) {
+        if let Ok(literal) = field.kind.literal(default) {
+            rows.push((&field.name, Role::Default, literal, None));
+        }
+    }
+    for item in sourced {
+        let (body, role) = observed_row(field, &item.content);
+        rows.push((&field.name, role, body, Some(item)));
+    }
+    rows
+}
+
+fn observed_row(field: &Field, content: &Content) -> (String, Role) {
+    match content {
+        Content::Value(value) => (field.kind.literal(value).unwrap_or_default(), Role::Stated),
+        Content::Alternatives(values) => (
+            values
+                .iter()
+                .map(|value| field.kind.literal(value).unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(" | "),
+            Role::Alternative,
+        ),
+    }
 }
 
 /// The caller's input, resolved against the declared shape. The versioned
@@ -1016,11 +1048,7 @@ fn verdict(
 /// every required one. A shape this profile did not ask for is not reconstructed
 /// into a record.
 fn printed_record(stdout: &str, spec: &RecordSpec) -> Option<Value> {
-    let mut root = serde_json::from_str::<Value>(stdout.trim()).ok()?;
-    let record = root.as_object_mut()?.remove(WRAPPER)?;
-    if !root.as_object()?.is_empty() {
-        return None;
-    }
+    let record = wrapped_record(stdout)?;
     for (name, value) in record.as_object()? {
         let field = spec.fields.iter().find(|field| field.name == *name)?;
         if field.kind.literal(value).is_err() {
@@ -1032,6 +1060,13 @@ fn printed_record(stdout: &str, spec: &RecordSpec) -> Option<Value> {
         .filter(|field| field.required)
         .all(|field| record.get(&field.name).is_some())
         .then_some(record)
+}
+
+/// The value under the wrapper key, when the printed object holds nothing else.
+fn wrapped_record(stdout: &str) -> Option<Value> {
+    let mut root = serde_json::from_str::<Value>(stdout.trim()).ok()?;
+    let record = root.as_object_mut()?.remove(WRAPPER)?;
+    root.as_object()?.is_empty().then_some(record)
 }
 
 /// One entry per declared field. Order matters: a source's own stated uncertainty
@@ -1049,47 +1084,13 @@ fn field_verdicts(
                 .iter()
                 .filter(|observation| observation.field == field.name)
                 .collect();
-            let mut open = Vec::new();
-            for item in &mine {
-                if let Content::Alternatives(values) = &item.content {
-                    for value in values {
-                        if !open.contains(value) {
-                            open.push(value.clone());
-                        }
-                    }
-                }
-            }
+            let open = open_values(&mine);
             let value = printed.and_then(|record| record.get(&field.name)).cloned();
             let field_reports: Vec<&Report> = reports
                 .iter()
                 .filter(|report| report.field.as_deref() == Some(field.name.as_str()))
                 .collect();
-            // Mirrors the omission rule in `emit`, so a field absent from the
-            // record is Absent rather than Missing or Unassessed.
-            let absent = !field.required && mine.is_empty() && field.default.is_none();
-            let state = if absent {
-                State::Absent
-            } else if field_reports.iter().any(|report| conflicts(report.kind)) {
-                State::Conflicting
-            } else if !open.is_empty() {
-                State::Alternatives
-            } else if mine
-                .iter()
-                .any(|item| matches!(item.content, Content::Value(_)))
-                && value.is_some()
-            {
-                State::Stated
-            } else if (mine.is_empty() && field.default.is_none())
-                || field_reports
-                    .iter()
-                    .any(|report| report.kind == "incomplete_value")
-            {
-                State::Missing
-            } else if field.default.is_some() && field.default == value {
-                State::Defaulted
-            } else {
-                State::Unassessed
-            };
+            let state = field_state(field, &mine, &open, value.as_ref(), &field_reports);
             FieldVerdict {
                 alternatives: (!open.is_empty()).then_some(open),
                 name: field.name.clone(),
@@ -1104,6 +1105,67 @@ fn field_verdicts(
             }
         })
         .collect()
+}
+
+/// Every value the field's sources left open, once each, in first-stated order.
+fn open_values(mine: &[&Observation]) -> Vec<Value> {
+    let mut open = Vec::new();
+    for item in mine {
+        if let Content::Alternatives(values) = &item.content {
+            for value in values {
+                if !open.contains(value) {
+                    open.push(value.clone());
+                }
+            }
+        }
+    }
+    open
+}
+
+fn field_state(
+    field: &Field,
+    mine: &[&Observation],
+    open: &[Value],
+    value: Option<&Value>,
+    reports: &[&Report],
+) -> State {
+    // Mirrors the omission rule in `emit`, so a field absent from the record is
+    // Absent rather than Missing or Unassessed.
+    if !field.required && mine.is_empty() && field.default.is_none() {
+        State::Absent
+    } else if reports.iter().any(|report| conflicts(report.kind)) {
+        State::Conflicting
+    } else if !open.is_empty() {
+        State::Alternatives
+    } else if value.is_some()
+        && mine
+            .iter()
+            .any(|item| matches!(item.content, Content::Value(_)))
+    {
+        State::Stated
+    } else {
+        unstated_state(field, mine, value, reports)
+    }
+}
+
+/// A field no source resolved: missing, filled by its default, or unassessed.
+fn unstated_state(
+    field: &Field,
+    mine: &[&Observation],
+    value: Option<&Value>,
+    reports: &[&Report],
+) -> State {
+    if (mine.is_empty() && field.default.is_none())
+        || reports
+            .iter()
+            .any(|report| report.kind == "incomplete_value")
+    {
+        State::Missing
+    } else if field.default.is_some() && field.default.as_ref() == value {
+        State::Defaulted
+    } else {
+        State::Unassessed
+    }
 }
 
 #[cfg(test)]
