@@ -30,6 +30,44 @@ These gates need an attached Theorem checkout, its build dependencies and a
 scratch host tenant/checkpoint directory. A standalone fixture is not a
 substitute for a host lease, provider cache observation or receiver restart.
 
+## Current pin and host decisions
+
+Source inspection compared Theorem [`5db2de6`](https://github.com/Travis-Gilbert/Theorem/tree/5db2de657989e2ffc3e3f146de04d7ec3bbcaa75)
+with the retrievable standalone revision [`d72ef10`](https://github.com/Travis-Gilbert/compute-offload/tree/d72ef106d174152fdfb1ff13fd2cd5f4b7b30584).
+This is a candidate for qualification, not an adopted pin. The standalone
+default enables Pumpkin, not Aries. At that pin the dependency versions
+appear compatible by inspection, but resolution and a downstream build
+were not run. `cargo metadata --locked --no-deps --format-version 1
+--manifest-path rustyredcore_THG/Cargo.toml` confirmed that Theorem's API,
+harness runtime, receiver and context planner still use the embedded path.
+The standalone Rusty Red Datalog/egraph packages would initially coexist with
+their Theorem equivalents.
+A baseline `cargo check --locked -p theorem-harness-runtime --lib` on the
+unchanged checkout used a pooled target slot but ran out of runner time while
+building dependencies. It did not establish even the embedded build baseline.
+
+- The [joint scheduler](https://github.com/Travis-Gilbert/Theorem/blob/5db2de657989e2ffc3e3f146de04d7ec3bbcaa75/rustyredcore_THG/crates/theorem-harness-runtime/src/plan_schedule.rs#L819)
+  currently accepts the `feasible` status and reads task intervals from
+  `solution`. The candidate pin places an interrupted run's usable schedule in
+  `incumbent`. Shadow comparison should record it without dispatching it;
+  admitting it for live work needs an explicit host policy.
+- The [native environment's discovery](https://github.com/Travis-Gilbert/Theorem/blob/5db2de657989e2ffc3e3f146de04d7ec3bbcaa75/rustyredcore_THG/crates/api/src/executable_environment.rs#L16)
+  includes embedded-only `ContextQuery` and `ContextRecall` variants. Preserve
+  those capabilities through an explicitly versioned boundary rather than
+  deleting them to make the new pin compile. The
+  [context-pack route](https://github.com/Travis-Gilbert/Theorem/blob/5db2de657989e2ffc3e3f146de04d7ec3bbcaa75/rustyredcore_THG/crates/api/src/connector_gateway.rs#L2404)
+  would still run the separate host planner after a dependency substitution.
+- The [receiver loop](https://github.com/Travis-Gilbert/Theorem/blob/5db2de657989e2ffc3e3f146de04d7ec3bbcaa75/rustyredcore_THG/crates/theorem-receiver/src/offload.rs#L153)
+  has no disposition for standalone `ExecutionOutcome::Blocked` and keeps
+  pending state in the stack frame. A host restart test needs a persisted,
+  scoped pending frontier; rerunning the job from its original inputs does not
+  establish recovery. Rollback also needs an explicit engine-identity and
+  checkpoint compatibility policy.
+
+Qualify scheduling first with Aries enabled explicitly, then run the real
+receiver and context boundaries against the same pin before retiring either
+path. No shadow run, host lockfile change, or deployment has been performed.
+
 ## Evidence and next gates
 
 - A read-only source audit traced the call sites above and compared the
