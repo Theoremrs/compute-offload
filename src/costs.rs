@@ -53,13 +53,7 @@ impl CostObservation {
         frontier_binding: Option<crate::FrontierBindingKey>,
         dollars: f64,
     ) -> Result<Self, LedgerError> {
-        let lane = match &receipt.executor {
-            ExecutorKind::Learned { .. } => "learned",
-            ExecutorKind::CheapModel | ExecutorKind::ExpensiveModel => "frontier",
-            ExecutorKind::Verification => "verification",
-            _ => "exact",
-        }
-        .into();
+        let lane = lane_for(&receipt.executor).into();
         let mut value = Self {
             tenant: tenant.into(),
             graph_version,
@@ -84,8 +78,13 @@ impl CostObservation {
         self.observation_hash = crate::graph::stable_hash(value);
     }
     pub fn validate(&self) -> Result<(), LedgerError> {
-        let mut expected = self.clone();
-        expected.rehash();
+        self.check_identity()?;
+        self.check_content()?;
+        self.check_learned_receipt()?;
+        self.check_frontier_binding()
+    }
+
+    fn check_identity(&self) -> Result<(), LedgerError> {
         if self.tenant.trim().is_empty() || self.task_id.trim().is_empty() {
             return Err(LedgerError::new(
                 "missing_identity",
@@ -102,26 +101,16 @@ impl CostObservation {
                 "invocation identity must be nonempty when supplied",
             ));
         }
-        let expected_lane = match &self.receipt.executor {
-            ExecutorKind::Learned { .. } => "learned",
-            ExecutorKind::CheapModel | ExecutorKind::ExpensiveModel => "frontier",
-            ExecutorKind::Verification => "verification",
-            _ => "exact",
-        };
-        let cost = self.receipt.cost;
-        let valid_cost = [
-            cost.prompt_tokens,
-            cost.completion_tokens,
-            cost.gpu_seconds,
-            cost.cpu_ms,
-            cost.latency_ms,
-            cost.quality,
-        ]
-        .iter()
-        .all(|value| value.is_finite() && *value >= 0.0)
-            && cost.quality <= 1.0;
-        if self.lane != expected_lane
-            || !valid_cost
+        Ok(())
+    }
+
+    /// The lane matches the executor, the cost and dollars are measurable,
+    /// and both the observation and its receipt hash to their content.
+    fn check_content(&self) -> Result<(), LedgerError> {
+        let mut expected = self.clone();
+        expected.rehash();
+        if self.lane != lane_for(&self.receipt.executor)
+            || !valid_cost(self.receipt.cost)
             || !self.dollars.is_finite()
             || self.dollars < 0.0
             || expected.observation_hash != self.observation_hash
@@ -132,26 +121,30 @@ impl CostObservation {
                 "observation lane, cost, or content hash is invalid",
             ));
         }
-        if let ExecutorKind::Learned {
+        Ok(())
+    }
+
+    fn check_learned_receipt(&self) -> Result<(), LedgerError> {
+        let ExecutorKind::Learned {
             executor_id,
             version,
         } = &self.receipt.executor
+        else {
+            return Ok(());
+        };
+        if self.receipt.executor_id.as_ref() != Some(executor_id)
+            || self.receipt.executor_version.as_ref() != Some(version)
+            || (!is_uncalibrated_speech(&self.receipt) && lacks_calibrated_fitness(&self.receipt))
         {
-            if self.receipt.executor_id.as_ref() != Some(executor_id)
-                || self.receipt.executor_version.as_ref() != Some(version)
-                || (!is_uncalibrated_speech(&self.receipt)
-                    && self.receipt.fitness.is_none_or(|fitness| {
-                        !fitness.is_finite()
-                            || !(0.0..=1.0).contains(&fitness)
-                            || fitness != self.receipt.cost.quality
-                    }))
-            {
-                return Err(LedgerError::new(
-                    "invalid_learned_receipt",
-                    "learned receipt identity or calibrated fitness is inconsistent",
-                ));
-            }
+            return Err(LedgerError::new(
+                "invalid_learned_receipt",
+                "learned receipt identity or calibrated fitness is inconsistent",
+            ));
         }
+        Ok(())
+    }
+
+    fn check_frontier_binding(&self) -> Result<(), LedgerError> {
         if self.lane == "frontier"
             && self
                 .frontier_binding
@@ -165,6 +158,39 @@ impl CostObservation {
         }
         Ok(())
     }
+}
+
+/// The ledger lane an executor's costs are recorded on.
+fn lane_for(executor: &ExecutorKind) -> &'static str {
+    match executor {
+        ExecutorKind::Learned { .. } => "learned",
+        ExecutorKind::CheapModel | ExecutorKind::ExpensiveModel => "frontier",
+        ExecutorKind::Verification => "verification",
+        _ => "exact",
+    }
+}
+
+/// Every cost weight is finite and nonnegative, and quality is at most one.
+fn valid_cost(cost: CostEstimate) -> bool {
+    [
+        cost.prompt_tokens,
+        cost.completion_tokens,
+        cost.gpu_seconds,
+        cost.cpu_ms,
+        cost.latency_ms,
+        cost.quality,
+    ]
+    .iter()
+    .all(|value| value.is_finite() && *value >= 0.0)
+        && cost.quality <= 1.0
+}
+
+/// A learned receipt's fitness is absent, out of range, or disagrees with
+/// the quality it reports.
+fn lacks_calibrated_fitness(receipt: &ExecutionReceipt) -> bool {
+    receipt.fitness.is_none_or(|fitness| {
+        !fitness.is_finite() || !(0.0..=1.0).contains(&fitness) || fitness != receipt.cost.quality
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -863,5 +889,238 @@ mod tests {
         assert!(
             CostObservation::new("fixture-tenant", 0, "speech-fixture", forged, None, 0.0).is_err()
         );
+    }
+
+    fn binding(model: &str, provider: &str) -> crate::FrontierBindingKey {
+        crate::FrontierBindingKey {
+            model: model.into(),
+            provider: provider.into(),
+            precision: Default::default(),
+        }
+    }
+
+    fn learned_receipt(fitness: f64, quality: f64) -> ExecutionReceipt {
+        let op = Operation::new("learned", OperationKind::NeuralSynthesis);
+        ExecutionReceipt::finalize_learned(
+            &op,
+            "classifier",
+            "v1",
+            CostEstimate {
+                quality,
+                ..CostEstimate::default()
+            },
+            json!({}),
+            fitness,
+        )
+    }
+
+    fn reseal(mut receipt: ExecutionReceipt) -> ExecutionReceipt {
+        receipt.receipt_hash = receipt.computed_hash();
+        receipt
+    }
+
+    /// Builds an observation without validating it, so each refusal is reachable.
+    fn observation(
+        receipt: ExecutionReceipt,
+        frontier_binding: Option<crate::FrontierBindingKey>,
+    ) -> CostObservation {
+        let lane = lane_for(&receipt.executor);
+        let mut value = CostObservation {
+            tenant: "tenant".into(),
+            graph_version: 0,
+            lane: lane.into(),
+            task_id: "task".into(),
+            invocation_id: None,
+            receipt,
+            frontier_binding,
+            dollars: 0.0,
+            observation_hash: String::new(),
+        };
+        value.rehash();
+        value
+    }
+
+    fn refusal(mut value: CostObservation) -> (String, String) {
+        value.rehash();
+        let error = value.validate().expect_err("observation is refused");
+        (error.code, error.message)
+    }
+
+    fn frontier() -> CostObservation {
+        observation(
+            model_receipt(CostEstimate::default()),
+            Some(binding("cheap-model", "fixture")),
+        )
+    }
+
+    const INVALID: &str = "observation lane, cost, or content hash is invalid";
+
+    #[test]
+    fn every_executor_is_recorded_on_its_lane() {
+        let op = Operation::new("exact", OperationKind::NeuralSynthesis);
+        let lanes = [
+            (ExecutorKind::Cache, "exact", None),
+            (ExecutorKind::CpuAffordance, "exact", None),
+            (ExecutorKind::Verification, "verification", None),
+            (
+                ExecutorKind::CheapModel,
+                "frontier",
+                Some(binding("m", "p")),
+            ),
+            (
+                ExecutorKind::ExpensiveModel,
+                "frontier",
+                Some(binding("m", "p")),
+            ),
+        ];
+        for (executor, lane, key) in lanes {
+            let receipt = ExecutionReceipt::finalize_with_model(
+                &op,
+                executor,
+                None,
+                CostEstimate::default(),
+                json!({}),
+            );
+            let value = CostObservation::new("tenant", 0, "task", receipt, key, 0.0)
+                .expect("observation is admitted");
+            assert_eq!(value.lane, lane);
+        }
+        let value = CostObservation::new("tenant", 0, "task", learned_receipt(0.5, 0.5), None, 0.0)
+            .expect("calibrated learned receipt is admitted");
+        assert_eq!(value.lane, "learned");
+    }
+
+    #[test]
+    fn observations_require_tenant_task_and_nonempty_invocation_identity() {
+        let missing = (
+            "missing_identity".to_string(),
+            "cost observations require tenant and task identity".to_string(),
+        );
+        let mut value = frontier();
+        value.tenant = " ".into();
+        // Identity is checked before the lane, cost and hash.
+        value.lane = "exact".into();
+        assert_eq!(refusal(value), missing);
+        let mut value = frontier();
+        value.task_id = "\t".into();
+        assert_eq!(refusal(value), missing);
+        let mut value = frontier();
+        value.invocation_id = Some("  ".into());
+        assert_eq!(
+            refusal(value),
+            (
+                "missing_identity".to_string(),
+                "invocation identity must be nonempty when supplied".to_string()
+            )
+        );
+        let mut value = frontier();
+        value.invocation_id = Some("call-1".into());
+        value.rehash();
+        value.validate().expect("a named invocation is admitted");
+    }
+
+    #[test]
+    fn observations_refuse_a_wrong_lane_bad_cost_or_dollars_or_a_stale_hash() {
+        let invalid = ("invalid_observation".to_string(), INVALID.to_string());
+        let mut value = frontier();
+        value.lane = "exact".into();
+        assert_eq!(refusal(value), invalid);
+        for field in 0..6 {
+            for bad in [f64::NAN, f64::INFINITY, -1.0] {
+                let mut receipt = model_receipt(CostEstimate::default());
+                let cost = &mut receipt.cost;
+                *[
+                    &mut cost.prompt_tokens,
+                    &mut cost.completion_tokens,
+                    &mut cost.gpu_seconds,
+                    &mut cost.cpu_ms,
+                    &mut cost.latency_ms,
+                    &mut cost.quality,
+                ][field] = bad;
+                let value = observation(reseal(receipt), Some(binding("m", "p")));
+                assert_eq!(refusal(value), invalid, "cost field {field} = {bad}");
+            }
+        }
+        let mut receipt = model_receipt(CostEstimate::default());
+        receipt.cost.quality = 1.5;
+        assert_eq!(
+            refusal(observation(reseal(receipt), Some(binding("m", "p")))),
+            invalid
+        );
+        let mut receipt = model_receipt(CostEstimate::default());
+        receipt.cost.quality = 1.0;
+        observation(reseal(receipt), Some(binding("m", "p")))
+            .validate()
+            .expect("full quality is admitted");
+        for dollars in [f64::NAN, f64::INFINITY, -0.01] {
+            let mut value = frontier();
+            value.dollars = dollars;
+            assert_eq!(refusal(value), invalid, "dollars = {dollars}");
+        }
+        let mut value = frontier();
+        value.dollars = 2.5;
+        value.rehash();
+        value.validate().expect("positive dollars are admitted");
+        let mut value = frontier();
+        value.dollars = 2.5;
+        assert_eq!(
+            value.validate().expect_err("stale hash is refused"),
+            LedgerError::new("invalid_observation", INVALID)
+        );
+        let mut value = frontier();
+        value.receipt.cost.cpu_ms = 1.0;
+        assert_eq!(refusal(value), invalid);
+    }
+
+    #[test]
+    fn learned_observations_need_matching_identity_and_calibrated_fitness() {
+        let inconsistent = (
+            "invalid_learned_receipt".to_string(),
+            "learned receipt identity or calibrated fitness is inconsistent".to_string(),
+        );
+        let mut receipt = learned_receipt(0.5, 0.5);
+        receipt.executor_id = Some("other".into());
+        assert_eq!(refusal(observation(reseal(receipt), None)), inconsistent);
+        let mut receipt = learned_receipt(0.5, 0.5);
+        receipt.executor_version = Some("v2".into());
+        assert_eq!(refusal(observation(reseal(receipt), None)), inconsistent);
+        let mut receipt = learned_receipt(0.5, 0.5);
+        receipt.fitness = None;
+        assert_eq!(refusal(observation(reseal(receipt), None)), inconsistent);
+        for (fitness, quality) in [(f64::NAN, 0.5), (1.5, 1.0), (-0.1, 0.0), (0.4, 0.5)] {
+            let value = observation(learned_receipt(fitness, quality), None);
+            assert_eq!(refusal(value), inconsistent, "fitness {fitness}");
+        }
+        for fitness in [0.0, 1.0] {
+            observation(learned_receipt(fitness, fitness), None)
+                .validate()
+                .expect("calibrated fitness at the bound is admitted");
+        }
+    }
+
+    #[test]
+    fn frontier_observations_need_a_model_and_provider_binding() {
+        let missing = (
+            "missing_binding".to_string(),
+            "frontier costs require model, provider, and precision".to_string(),
+        );
+        for key in [None, Some(binding(" ", "p")), Some(binding("m", ""))] {
+            let value = observation(model_receipt(CostEstimate::default()), key);
+            assert_eq!(refusal(value), missing);
+        }
+        frontier()
+            .validate()
+            .expect("a bound frontier cost is admitted");
+        let op = Operation::new("check", OperationKind::NeuralSynthesis);
+        let receipt = ExecutionReceipt::finalize_with_model(
+            &op,
+            ExecutorKind::Verification,
+            None,
+            CostEstimate::default(),
+            json!({}),
+        );
+        observation(receipt, None)
+            .validate()
+            .expect("other lanes need no binding");
     }
 }
