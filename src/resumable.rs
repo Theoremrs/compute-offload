@@ -722,23 +722,17 @@ fn dispatch_ready(
         .map(|index| (index, None))
         .collect();
     if synthesis_ready.is_empty() {
-        for index in ready {
-            if state.plan.steps[index].blocked.is_some() {
-                continue;
-            }
-            match run_ready_step(
-                state,
-                index,
-                receipts_by_id,
-                registry,
-                context,
-                planner,
-                budget,
-            ) {
-                Ok(Some(operation)) => synthesis_ready.push((index, Some(operation))),
-                Ok(None) => (),
-                Err(failure) => return ReadyOutcome::Blocked(failure),
-            }
+        match run_local_ready(
+            state,
+            ready,
+            receipts_by_id,
+            registry,
+            context,
+            planner,
+            budget,
+        ) {
+            Ok(fallbacks) => synthesis_ready = fallbacks,
+            Err(failure) => return ReadyOutcome::Blocked(failure),
         }
     }
     match pend_synthesis(
@@ -752,6 +746,38 @@ fn dispatch_ready(
         Ok(None) => ReadyOutcome::Continue,
         Err(failure) => ReadyOutcome::Blocked(failure),
     }
+}
+
+/// Run every unblocked ready step locally, collecting the external fallbacks
+/// the learned routes select. The first refusal ends the frontier.
+fn run_local_ready(
+    state: &mut ResumeState,
+    ready: Vec<usize>,
+    receipts_by_id: &BTreeMap<String, ExecutionReceipt>,
+    registry: &ExecutorRegistry,
+    context: &ExecutionContext,
+    planner: &OperationPlanner,
+    budget: Option<&BudgetLedger>,
+) -> Result<Vec<(usize, Option<Operation>)>, Box<ExecutionFailure>> {
+    let mut fallbacks = Vec::new();
+    for index in ready {
+        if state.plan.steps[index].blocked.is_some() {
+            continue;
+        }
+        let fallback = run_ready_step(
+            state,
+            index,
+            receipts_by_id,
+            registry,
+            context,
+            planner,
+            budget,
+        )?;
+        if let Some(operation) = fallback {
+            fallbacks.push((index, Some(operation)));
+        }
+    }
+    Ok(fallbacks)
 }
 
 impl ResumeState {
@@ -1016,54 +1042,12 @@ fn pend_synthesis(
         if step.blocked.is_some() {
             continue;
         }
-        let operation = match resolved {
-            Some(operation) => operation,
-            None => {
-                match prepare_operation_input(&step, receipts_by_id, &state.config, &mut ledger) {
-                    Ok(operation) => operation,
-                    Err(error) => {
-                        record_binding_failure(state, &step, error);
-                        ledger.record_measured(
-                            state.receipts.last().expect("binding failure recorded"),
-                        );
-                        continue;
-                    }
-                }
-            }
+        let Some(operation) = bind_pending(state, &step, resolved, receipts_by_id, &mut ledger)
+        else {
+            continue;
         };
-        if let Some(refusal) = crate::executors::admit_synthesis_prompt(
-            &operation,
-            &step,
-            &state.config.prompt_policy,
-            counters,
-        ) {
-            // Refused before this operation's hold, so release every reservation
-            // this frontier already took, exactly as a budget refusal does.
-            release_undispatched(budget, &reservations);
-            return Err(Box::new(prompt_refusal_failure(
-                state,
-                &operation,
-                step.selected.executor.clone(),
-                refusal,
-                budget,
-            )));
-        }
-        let reservation = match reserve_for(budget, &operation, &step) {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                release_undispatched(budget, &reservations);
-                return Err(Box::new(budget_failure(
-                    state,
-                    &operation,
-                    step.selected.executor.clone(),
-                    error,
-                    budget,
-                )));
-            }
-        };
-        if let Some(reservation) = reservation {
-            reservations.push(reservation);
-        }
+        let reservation = admit_pending(state, &operation, &step, budget, counters, &reservations)?;
+        reservations.extend(reservation);
         let request = synthesis_request(&operation, &step, &state.config.prompt_policy);
         inputs.insert(operation.operation_id, operation.input_key);
         requests.push(request);
@@ -1073,6 +1057,77 @@ fn pend_synthesis(
     }
     state.ledger = ledger;
     state.resolved_inputs.extend(inputs);
+    Ok(Some(commit_pending(state, requests, reservations, budget)))
+}
+
+/// The bound operation for a pending step: already resolved by a learned
+/// fallback, or bound now. A binding failure is recorded and yields `None`.
+fn bind_pending(
+    state: &mut ResumeState,
+    step: &crate::PlannedOperation,
+    resolved: Option<Operation>,
+    receipts_by_id: &BTreeMap<String, ExecutionReceipt>,
+    ledger: &mut OffloadLedger,
+) -> Option<Operation> {
+    if resolved.is_some() {
+        return resolved;
+    }
+    match prepare_operation_input(step, receipts_by_id, &state.config, ledger) {
+        Ok(operation) => Some(operation),
+        Err(error) => {
+            record_binding_failure(state, step, error);
+            ledger.record_measured(state.receipts.last().expect("binding failure recorded"));
+            None
+        }
+    }
+}
+
+/// Admit one pending prompt and take its hold. A refusal releases every hold
+/// this frontier already took (`held`) and ends the frontier.
+fn admit_pending(
+    state: &mut ResumeState,
+    operation: &Operation,
+    step: &crate::PlannedOperation,
+    budget: Option<&BudgetLedger>,
+    counters: &crate::context::TokenCounters,
+    held: &[Reservation],
+) -> Result<Option<Reservation>, Box<ExecutionFailure>> {
+    if let Some(refusal) = crate::executors::admit_synthesis_prompt(
+        operation,
+        step,
+        &state.config.prompt_policy,
+        counters,
+    ) {
+        // Refused before this operation's hold, so release every reservation
+        // this frontier already took, exactly as a budget refusal does.
+        release_undispatched(budget, held);
+        return Err(Box::new(prompt_refusal_failure(
+            state,
+            operation,
+            step.selected.executor.clone(),
+            refusal,
+            budget,
+        )));
+    }
+    reserve_for(budget, operation, step).map_err(|error| {
+        release_undispatched(budget, held);
+        Box::new(budget_failure(
+            state,
+            operation,
+            step.selected.executor.clone(),
+            error,
+            budget,
+        ))
+    })
+}
+
+/// Record the admitted requests as the run's pending frontier and encode it.
+fn commit_pending(
+    state: &mut ResumeState,
+    requests: Vec<SynthesisRequest>,
+    reservations: Vec<Reservation>,
+    budget: Option<&BudgetLedger>,
+) -> PendingSynthesis {
     state.pending_operation_ids = requests
         .iter()
         .map(|request| request.operation_id.clone())
@@ -1089,10 +1144,10 @@ fn pend_synthesis(
     state.pending_reservations = reservations;
     state.budget = budget.map(BudgetLedger::snapshot);
     let request_state = encode_state(state);
-    Ok(Some(PendingSynthesis {
+    PendingSynthesis {
         requests,
         request_state,
-    }))
+    }
 }
 
 fn release_undispatched(budget: Option<&BudgetLedger>, reservations: &[Reservation]) {
@@ -1210,40 +1265,15 @@ fn dispatch_ready_step(
         };
     let mut planner = Cow::Borrowed(planner);
     let receipt = loop {
-        if let Some(block) = &step.blocked {
-            break ExecutionReceipt::blocked(&operation, step.selected.executor.clone(), block);
-        }
-        if let Some(receipt) = crate::executors::pre_dispatch_refusal(&operation, &step, registry)
-            .or_else(|| crate::executors::replay_selected_cache(&operation, &step, &planner))
-        {
+        if let Some(receipt) = settled_before_dispatch(&operation, &step, registry, &planner) {
             break receipt;
         }
         if is_external_synthesis(&step) {
             state.select_external_fallback(index, step);
             return Ok(Some(operation));
         }
-        if let Some(refusal) = crate::executors::admit_synthesis_prompt(
-            &operation,
-            &step,
-            &state.config.prompt_policy,
-            &planner.runtime.counters,
-        ) {
-            return Err(Box::new(StepRefusal::Prompt {
-                operation,
-                executor: step.selected.executor,
-                refusal,
-            }));
-        }
-        let reservation = match reserve_for(budget, &operation, &step) {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                return Err(Box::new(StepRefusal::Budget {
-                    operation,
-                    executor: step.selected.executor,
-                    error,
-                }));
-            }
-        };
+        let reservation;
+        (operation, reservation) = admit_step(operation, &step, state, &planner, budget)?;
         if !matches!(step.selected.executor, ExecutorKind::Learned { .. }) {
             let receipt = execute_ready_step(&operation, &step, registry, context);
             break crate::executors::account_dispatch(
@@ -1266,22 +1296,8 @@ fn dispatch_ready_step(
         match dispatch {
             LearnedDispatch::Terminal(receipt) => break receipt,
             LearnedDispatch::Retry(handoff) => {
-                if let Some(receipt) = handoff {
-                    state
-                        .handoffs
-                        .entry(operation.operation_id.clone())
-                        .or_default()
-                        .push(receipt);
-                }
-                operation = operation.normalized();
-                // Synthesis preserves its input row estimate, including any
-                // online replan. Other kinds use the declared cardinality.
-                let rows = if operation.kind == OperationKind::NeuralSynthesis {
-                    step.output_rows_estimate
-                } else {
-                    operation.estimated_rows
-                };
-                step = planner.plan_step(operation.clone(), rows);
+                (operation, step) =
+                    replan_after_handoff(state, operation, &step, &planner, handoff);
             }
         }
     };
@@ -1290,6 +1306,84 @@ fn dispatch_ready_step(
         .insert(operation.operation_id, operation.input_key);
     state.record_terminal(receipt);
     Ok(None)
+}
+
+/// A receipt that settles the step without dispatching it: a quality block,
+/// a pre-dispatch refusal, or a replayed cache entry.
+fn settled_before_dispatch(
+    operation: &Operation,
+    step: &crate::PlannedOperation,
+    registry: &ExecutorRegistry,
+    planner: &OperationPlanner,
+) -> Option<ExecutionReceipt> {
+    if let Some(block) = &step.blocked {
+        return Some(ExecutionReceipt::blocked(
+            operation,
+            step.selected.executor.clone(),
+            block,
+        ));
+    }
+    crate::executors::pre_dispatch_refusal(operation, step, registry)
+        .or_else(|| crate::executors::replay_selected_cache(operation, step, planner))
+}
+
+/// Admit the step's prompt and take its budget hold. A refusal hands the
+/// operation back inside the refusal, leaving the step unchanged.
+fn admit_step(
+    operation: Operation,
+    step: &crate::PlannedOperation,
+    state: &ResumeState,
+    planner: &OperationPlanner,
+    budget: Option<&BudgetLedger>,
+) -> Result<(Operation, Option<Reservation>), Box<StepRefusal>> {
+    if let Some(refusal) = crate::executors::admit_synthesis_prompt(
+        &operation,
+        step,
+        &state.config.prompt_policy,
+        &planner.runtime.counters,
+    ) {
+        return Err(Box::new(StepRefusal::Prompt {
+            operation,
+            executor: step.selected.executor.clone(),
+            refusal,
+        }));
+    }
+    match reserve_for(budget, &operation, step) {
+        Ok(reservation) => Ok((operation, reservation)),
+        Err(error) => Err(Box::new(StepRefusal::Budget {
+            operation,
+            executor: step.selected.executor.clone(),
+            error,
+        })),
+    }
+}
+
+/// Keep a learned attempt's handoff receipt and replan the normalized
+/// operation for the next attempt.
+fn replan_after_handoff(
+    state: &mut ResumeState,
+    operation: Operation,
+    step: &crate::PlannedOperation,
+    planner: &OperationPlanner,
+    handoff: Option<ExecutionReceipt>,
+) -> (Operation, crate::PlannedOperation) {
+    if let Some(receipt) = handoff {
+        state
+            .handoffs
+            .entry(operation.operation_id.clone())
+            .or_default()
+            .push(receipt);
+    }
+    let operation = operation.normalized();
+    // Synthesis preserves its input row estimate, including any online
+    // replan. Other kinds use the declared cardinality.
+    let rows = if operation.kind == OperationKind::NeuralSynthesis {
+        step.output_rows_estimate
+    } else {
+        operation.estimated_rows
+    };
+    let step = planner.plan_step(operation.clone(), rows);
+    (operation, step)
 }
 
 /// Dispatch a registered non-learned route; local affordances may use an override.
