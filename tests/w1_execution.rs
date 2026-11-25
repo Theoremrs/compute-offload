@@ -970,6 +970,7 @@ fn t10_an_invalid_executor_receipt_keeps_exposure_in_both_runtimes() {
                 ExecutorKind::CpuAffordance,
                 None,
                 CostEstimate {
+                    prompt_tokens: 100.0,
                     cpu_ms: -1.0,
                     ..CostEstimate::default()
                 },
@@ -1006,9 +1007,18 @@ fn t10_an_invalid_executor_receipt_keeps_exposure_in_both_runtimes() {
         let receipt = &run.receipts[0];
         assert!(receipt.output.get("error").is_some(), "{receipt:?}");
         assert_eq!(receipt.evidence, [EvidenceClass::Unresolved]);
+        assert!(receipt.verify_hash());
+        assert_eq!(receipt.cost.prompt_tokens, 0.0);
         let reservation = &run.budget.unwrap().reservations[0];
         assert_eq!(reservation.state, ReservationState::CancelledUnresolved);
         assert!(reservation.receipt_hash.is_none());
+        let evidence = &receipt.output["accounting_evidence"];
+        assert_eq!(
+            evidence["reservation_id"],
+            reservation.reservation.reservation_id
+        );
+        assert_eq!(evidence["reported_cost"]["prompt_tokens"], 100.0);
+        assert!(receipt.output.get("kept").is_none());
     }
 }
 

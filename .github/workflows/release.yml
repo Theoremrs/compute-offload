@@ -1,0 +1,176 @@
+name: Versioned release builds
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/package_release.py"
+      - "docs/releasing.md"
+  workflow_dispatch:
+    inputs:
+      publish_draft:
+        description: "Attach successful builds to a draft prerelease (select an existing v tag)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "2"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Require a tag for release publication
+        env:
+          PUBLISH_DRAFT: ${{ inputs.publish_draft }}
+        run: |
+          if [[ "$PUBLISH_DRAFT" == "true" && "$GITHUB_REF_TYPE" != "tag" ]]; then
+            echo "::error::Select an existing version tag to publish a draft release."
+            exit 1
+          fi
+      - name: Check the existing release scope reporter
+        run: python3 -B -m unittest discover -s scripts -p 'test_release_scope.py'
+      - name: Package the pinned source and scope report
+        run: python3 -B scripts/package_release.py --source
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-source
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  binary:
+    name: offload-mcp / ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-24
+        with:
+          toolchain: "1.96.1"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          key: release-${{ matrix.target }}
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Build the default cp profile from the lockfile
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
+          cargo build --locked --release --target "$TARGET" --bin offload-mcp
+      - name: Package the built executable
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          python3 -B scripts/package_release.py \
+            --binary "target/$TARGET/release/offload-mcp" --target "$TARGET"
+      - name: Exercise the executable extracted from the archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          archives=(dist/*-"$TARGET".tar.gz)
+          test "${#archives[@]}" -eq 1
+          mkdir -p "$RUNNER_TEMP/packaged-offload"
+          tar -xzf "${archives[0]}" -C "$RUNNER_TEMP/packaged-offload" --strip-components=1
+          python3 -B examples/domain_packs/run_domain_packs.py "$RUNNER_TEMP/packaged-offload/offload-mcp"
+          cd dist
+          shasum -a 256 -c ./*.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  draft-release:
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish_draft)
+    needs: [source, binary]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Verify all assets
+        run: |
+          cd dist
+          shasum -a 256 -c ./*.sha256
+      - name: Create or update a draft prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          Development release of Compute Offload.
+
+          Assets include the default cp-profile offload-mcp executable for Linux
+          x86_64 and macOS ARM64, plus a pinned source archive. Each archive carries
+          a source manifest and the requirements release-scope report. Checksum
+          sidecars cover the archive and its external manifest.
+
+          Optional Aries, relational, and query-rewrite features, external semantic
+          workers, and native solver runtimes are not bundled. The source snapshot
+          retains pinned Git dependencies. This is not a crates.io publication,
+          a benchmark result, or a claim that the full architecture is qualified.
+
+          The binary smoke check runs the existing domain-pack protocol checks
+          against the executable extracted from each archive. Review the workflow
+          result and bundled scope report before publishing this draft.
+          NOTES
+          if gh release view "$RELEASE_TAG" --json isDraft > "$RUNNER_TEMP/release.json" 2>/dev/null; then
+            jq -e '.isDraft == true' "$RUNNER_TEMP/release.json" >/dev/null || {
+              echo "::error::Refusing to replace assets of an already published release."
+              exit 1
+            }
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --draft --prerelease \
+              --latest=false --title "Compute Offload $RELEASE_TAG" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+          gh release upload "$RELEASE_TAG" dist/* --clobber

@@ -1964,6 +1964,11 @@ fn a_keyed_server_refuses_a_portable_request_state_it_did_not_sign() {
     for (token, why) in [
         (format!("offload-signed:1:{mac}:{}", edit(inner)), "edited"),
         (inner.to_string(), "unsigned"),
+        (
+            signed.replace(mac, &format!("０{}", "0".repeat(61))),
+            "non-ASCII tag",
+        ),
+        (signed.replace(mac, &"g".repeat(64)), "non-hex tag"),
         (signed.replace(mac, &"0".repeat(64)), "wrong signature"),
     ] {
         let refused = resume(Some(KEY), &token);
@@ -1980,4 +1985,42 @@ fn a_keyed_server_refuses_a_portable_request_state_it_did_not_sign() {
     let weak = keyed_call(Some("short"), execute);
     assert_eq!(weak["isError"], true, "{weak}");
     assert!(weak.to_string().contains("at least 32 bytes"), "{weak}");
+}
+
+#[test]
+fn portable_resume_returns_structured_evidence_for_rejected_metering() {
+    use serde_json::json;
+
+    let pending = keyed_call(
+        None,
+        json!({"name": "execute_plan", "arguments": {
+            "operations": [{"operation_id": "write", "kind": "neural_synthesis"}],
+            "budget": {"max_calls": 1}
+        }}),
+    );
+    let token = pending["structuredContent"]["request_state"]
+        .as_str()
+        .unwrap();
+    let state: Value = serde_json::from_str(token).unwrap();
+    let refused = keyed_call(
+        None,
+        json!({"name": "resume_plan", "arguments": {
+            "request_state": token,
+            "results": [{
+                "operation_id": "write",
+                "output": "not an accepted result",
+                "cost": {"prompt_tokens": 100, "cpu_ms": -1}
+            }]
+        }}),
+    );
+    assert_eq!(refused["isError"], true);
+    let error = &refused["structuredContent"]["error"];
+    assert_eq!(error["error"], "rejected_metering");
+    let evidence = &error["detail"]["accounting_evidence"];
+    assert_eq!(
+        evidence["reservation_id"],
+        state["state"]["pending_reservations"][0]["reservation_id"]
+    );
+    assert_eq!(evidence["reported_cost"]["prompt_tokens"], 100.0);
+    assert!(!refused.to_string().contains("not an accepted result"));
 }

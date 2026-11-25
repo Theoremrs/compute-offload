@@ -85,7 +85,7 @@ use crate::{ExecutorKind, OperationKind, OperationPlanner, QualityBlock};
 
 use super::{
     decode_state, dispatch_ready_step, encode_state, ready_steps, receipts_by_id, restore_budget,
-    ResumeError, ResumeState,
+    ResumeError, ResumeState, StepRefusal,
 };
 
 /// Why [`FileCheckpointStore::advance_ready_cpu`](crate::resumable::checkpoint::FileCheckpointStore::advance_ready_cpu) refused.
@@ -262,13 +262,20 @@ pub(crate) fn advance(
             // A binding failure or pre-dispatch refusal records a receipt
             // without running anything, and so does a dispatch: either way the
             // step is settled and the durable record says so.
-            Ok(()) => receipts.extend(state.receipts[committed..].iter().cloned()),
-            Err(refusal) => deferred.push(DeferredWork {
-                operation_id: refusal.operation.operation_id,
-                reason: DeferredReason::BudgetRefused {
-                    error: refusal.error,
-                },
-            }),
+            Ok(None) => receipts.extend(state.receipts[committed..].iter().cloned()),
+            Ok(Some(_)) => unreachable!("only shipped recomputation routes overlap"),
+            Err(refusal) => {
+                let StepRefusal::Budget {
+                    operation, error, ..
+                } = *refusal
+                else {
+                    unreachable!("shipped recomputation routes do not admit prompts");
+                };
+                deferred.push(DeferredWork {
+                    operation_id: operation.operation_id,
+                    reason: DeferredReason::BudgetRefused { error },
+                });
+            }
         }
     }
     Ok(commit_progress(state, budget.as_ref(), receipts, deferred))
