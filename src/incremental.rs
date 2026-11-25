@@ -1511,55 +1511,74 @@ impl IncrementalView {
         while let Some(event) = queue.pop_front() {
             delta.charge(self.budgets.max_work_per_revision)?;
             match event {
-                Event::Edge(fact, (src, dst)) => {
-                    self.add_support(
-                        (src.clone(), dst.clone()),
-                        Support::Fact { fact: fact.clone() },
-                        delta,
-                        queue,
-                    )?;
-                    let targets: Vec<NodeId> = self
-                        .state
-                        .paths_out_of
-                        .get(&dst)
-                        .into_iter()
-                        .flatten()
-                        .cloned()
-                        .collect();
-                    for target in targets {
-                        self.add_support(
-                            (src.clone(), target),
-                            Support::Join {
-                                via: dst.clone(),
-                                edge: fact.clone(),
-                            },
-                            delta,
-                            queue,
-                        )?;
-                    }
-                }
-                Event::Path((src, dst)) => {
-                    let origins: Vec<(NodeId, FactId)> = self
-                        .state
-                        .edges_into
-                        .get(&src)
-                        .into_iter()
-                        .flatten()
-                        .cloned()
-                        .collect();
-                    for (origin, fact) in origins {
-                        self.add_support(
-                            (origin, dst.clone()),
-                            Support::Join {
-                                via: src.clone(),
-                                edge: fact,
-                            },
-                            delta,
-                            queue,
-                        )?;
-                    }
-                }
+                Event::Edge(fact, pair) => self.on_edge(fact, pair, delta, queue)?,
+                Event::Path(pair) => self.on_path(pair, delta, queue)?,
             }
+        }
+        Ok(())
+    }
+
+    /// A new base edge supports its own path and joins onto every path out of its head.
+    fn on_edge(
+        &mut self,
+        fact: FactId,
+        (src, dst): Pair,
+        delta: &mut Delta,
+        queue: &mut VecDeque<Event>,
+    ) -> Result<(), Attempt> {
+        self.add_support(
+            (src.clone(), dst.clone()),
+            Support::Fact { fact: fact.clone() },
+            delta,
+            queue,
+        )?;
+        let targets: Vec<NodeId> = self
+            .state
+            .paths_out_of
+            .get(&dst)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        for target in targets {
+            self.add_support(
+                (src.clone(), target),
+                Support::Join {
+                    via: dst.clone(),
+                    edge: fact.clone(),
+                },
+                delta,
+                queue,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A new path joins every base edge into its tail.
+    fn on_path(
+        &mut self,
+        (src, dst): Pair,
+        delta: &mut Delta,
+        queue: &mut VecDeque<Event>,
+    ) -> Result<(), Attempt> {
+        let origins: Vec<(NodeId, FactId)> = self
+            .state
+            .edges_into
+            .get(&src)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        for (origin, fact) in origins {
+            self.add_support(
+                (origin, dst.clone()),
+                Support::Join {
+                    via: src.clone(),
+                    edge: fact,
+                },
+                delta,
+                queue,
+            )?;
         }
         Ok(())
     }

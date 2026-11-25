@@ -395,6 +395,17 @@ impl EpisodeBundle {
     }
 }
 
+/// Every run's id, refusing an export that names the same run twice.
+fn distinct_run_ids(runs: &[RunSource<'_>]) -> Result<BTreeSet<String>, ExportError> {
+    let mut run_ids: BTreeSet<String> = BTreeSet::new();
+    for source in runs {
+        let run_id = source.identity.as_str().to_string();
+        if !run_ids.insert(run_id.clone()) {
+            return Err(ExportError::DuplicateRunId { run_id });
+        }
+    }
+    Ok(run_ids)
+}
 /// Export neutral episodes for every accepted receipt in `runs`, attaching only
 /// the observations in `observations` that name an exact episode.
 ///
@@ -405,13 +416,7 @@ pub fn export_episodes(
     runs: &[RunSource<'_>],
     observations: &[ExternalObservation],
 ) -> Result<EpisodeBundle, ExportError> {
-    let mut run_ids: BTreeSet<String> = BTreeSet::new();
-    for source in runs {
-        let run_id = source.identity.as_str().to_string();
-        if !run_ids.insert(run_id.clone()) {
-            return Err(ExportError::DuplicateRunId { run_id });
-        }
-    }
+    let run_ids = distinct_run_ids(runs)?;
 
     let mut episodes: Vec<Episode> = Vec::new();
     let mut refused_receipts: Vec<RefusedReceipt> = Vec::new();

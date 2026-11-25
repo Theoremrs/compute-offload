@@ -339,8 +339,10 @@ fn validate_binding(object: &serde_json::Map<String, Value>) -> Result<(), &'sta
     Ok(())
 }
 
-/// Kahn topological pass used only for cycle detection.
-fn detect_cycle(operations: &[Operation]) -> Result<(), DecomposeError> {
+/// Each operation's count of dependency edges, and each dependency's dependents.
+type DependencyGraph<'a> = (BTreeMap<&'a str, usize>, BTreeMap<&'a str, Vec<&'a str>>);
+
+fn dependency_graph(operations: &[Operation]) -> DependencyGraph<'_> {
     let mut indegree: BTreeMap<&str, usize> = operations
         .iter()
         .map(|op| (op.operation_id.as_str(), 0usize))
@@ -357,7 +359,12 @@ fn detect_cycle(operations: &[Operation]) -> Result<(), DecomposeError> {
             }
         }
     }
+    (indegree, successors)
+}
 
+/// Kahn topological pass used only for cycle detection.
+fn detect_cycle(operations: &[Operation]) -> Result<(), DecomposeError> {
+    let (mut indegree, successors) = dependency_graph(operations);
     let mut ready: Vec<&str> = indegree
         .iter()
         .filter(|(_, &degree)| degree == 0)
