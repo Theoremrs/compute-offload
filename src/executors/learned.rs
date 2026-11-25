@@ -300,3 +300,73 @@ pub fn was_handed_off(op: &Operation, id: &str, version: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Stub(&'static str);
+
+    impl LearnedExecutor for Stub {
+        fn id(&self) -> &str {
+            self.0
+        }
+        fn version(&self) -> &str {
+            "v1"
+        }
+        fn accepts(&self, _op: &Operation) -> bool {
+            true
+        }
+        fn run(&self, _op: &Operation, _inputs: &BoundInputs) -> LearnedOutput {
+            LearnedOutput {
+                value: Value::Null,
+                raw_confidence: 0.0,
+            }
+        }
+        fn parameter_count(&self) -> u64 {
+            1
+        }
+    }
+
+    fn transport(id: &str) -> LearnedTransport {
+        LearnedTransport {
+            id: id.to_string(),
+            version: "v1".to_string(),
+            domain: LearnedDomain::General,
+            parameter_count: 1,
+            transport: "fixture".to_string(),
+        }
+    }
+
+    #[test]
+    fn registries_are_equal_only_when_they_hold_the_same_executors_and_transports() {
+        let shared: Arc<dyn LearnedExecutor> = Arc::new(Stub("shared"));
+        let mut left = LearnedRegistry::default();
+        left.register(shared.clone()).unwrap();
+        let right = left.clone();
+        assert_eq!(left, right, "a clone shares every executor");
+
+        let mut same_id = LearnedRegistry::default();
+        same_id.register(Arc::new(Stub("shared"))).unwrap();
+        assert_ne!(left, same_id, "an equal id is not the same executor");
+
+        let mut renamed = LearnedRegistry::default();
+        renamed.register(Arc::new(Stub("other"))).unwrap();
+        assert_ne!(left, renamed, "a different id at the same count");
+
+        let mut larger = left.clone();
+        larger.register(Arc::new(Stub("extra"))).unwrap();
+        assert_ne!(left, larger);
+        assert_ne!(larger, left);
+
+        let mut hosted = left.clone();
+        hosted.register_transport(transport("remote")).unwrap();
+        assert_ne!(left, hosted, "transports take part in equality");
+        let mut hosted_again = left.clone();
+        hosted_again
+            .register_transport(transport("remote"))
+            .unwrap();
+        assert_eq!(hosted, hosted_again);
+        assert_eq!(LearnedRegistry::default(), LearnedRegistry::default());
+    }
+}

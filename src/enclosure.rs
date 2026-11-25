@@ -67,8 +67,8 @@ use std::fmt;
 use serde::{de, ser, Deserialize, Serialize};
 
 use crate::numeric::{
-    axes_note, compose_units, domain, invalid, overflow, unit_scale, BinaryOp, Rational, Refusal,
-    UnitDecl,
+    axes_note, compose_units, domain, invalid, overflow, unit_scale, BinaryOp, Dimension, Rational,
+    Refusal, UnitDecl,
 };
 
 /// A rigorous enclosure of one quantity in a declared unit: the quantity lies
@@ -146,10 +146,32 @@ impl Enclosure {
     /// composed exponent past the declared bound — is refused before any value
     /// is computed.
     pub fn transform(&self, operation: BinaryOp, other: &Self) -> Result<Self, Rejection> {
-        let (lhs_scale, lhs_dimension) = unit_scale(&self.unit.0)?;
+        let lhs = unit_scale(&self.unit.0)?;
         let (rhs_scale, rhs_dimension) = unit_scale(&other.unit.0)?;
-        let divide = operation == BinaryOp::Divide;
-        let (report_unit, report_scale) = if operation.additive() {
+        let (report_unit, report_scale) = self.report_unit(operation, other, lhs, rhs_dimension)?;
+        let (low, high) = self.hull(operation, lhs.0, rhs_scale, other)?;
+        let breach = || overflow("the unit conversion");
+        Ok(Self {
+            // `report_scale` is a positive exact ratio, so dividing by it keeps
+            // the endpoints in order and the containment intact.
+            low: low.div(report_scale).ok_or_else(breach)?,
+            high: high.div(report_scale).ok_or_else(breach)?,
+            unit: report_unit,
+        })
+    }
+
+    /// The unit a result reports in, with its scale: the left operand's own for
+    /// an additive pair of one dimension, the composed unit otherwise. Refuses a
+    /// pair that cannot name one, and a divisor enclosing zero, before any value
+    /// is computed.
+    fn report_unit(
+        &self,
+        operation: BinaryOp,
+        other: &Self,
+        (lhs_scale, lhs_dimension): (Rational, Dimension),
+        rhs_dimension: Dimension,
+    ) -> Result<(UnitDecl, Rational), Rejection> {
+        if operation.additive() {
             let differing = axes_note(lhs_dimension, rhs_dimension);
             if !differing.is_empty() {
                 return Err((
@@ -162,28 +184,19 @@ impl Enclosure {
                 )
                     .into());
             }
-            (self.unit.clone(), lhs_scale)
-        } else {
-            if divide && other.position() == Position::EnclosesZero {
-                return Err(domain(
-                    "division by an enclosure that contains zero has no bounded reciprocal; the \
-                     profile refuses rather than stating a bound it cannot derive",
-                )
-                .into());
-            }
-            let composed = UnitDecl(compose_units(&self.unit.0, &other.unit.0, divide)?);
-            let scale = unit_scale(&composed.0)?.0;
-            (composed, scale)
-        };
-        let (low, high) = self.hull(operation, lhs_scale, rhs_scale, other)?;
-        let breach = || overflow("the unit conversion");
-        Ok(Self {
-            // `report_scale` is a positive exact ratio, so dividing by it keeps
-            // the endpoints in order and the containment intact.
-            low: low.div(report_scale).ok_or_else(breach)?,
-            high: high.div(report_scale).ok_or_else(breach)?,
-            unit: report_unit,
-        })
+            return Ok((self.unit.clone(), lhs_scale));
+        }
+        let divide = operation == BinaryOp::Divide;
+        if divide && other.position() == Position::EnclosesZero {
+            return Err(domain(
+                "division by an enclosure that contains zero has no bounded reciprocal; the \
+                 profile refuses rather than stating a bound it cannot derive",
+            )
+            .into());
+        }
+        let composed = UnitDecl(compose_units(&self.unit.0, &other.unit.0, divide)?);
+        let scale = unit_scale(&composed.0)?.0;
+        Ok((composed, scale))
     }
 
     /// The hull of the operation in template base units. Both endpoints of the
@@ -196,41 +209,21 @@ impl Enclosure {
         rhs_scale: Rational,
         other: &Self,
     ) -> Result<(Rational, Rational), Rejection> {
-        let breach = || overflow(operation.verb());
-        let (a_low, a_high) = self.to_base(lhs_scale)?;
+        let a = self.to_base(lhs_scale)?;
         let (b_low, b_high) = other.to_base(rhs_scale)?;
         let endpoints = match operation {
             // Monotone in each argument, so the extremes pair up directly.
-            BinaryOp::Add => (
-                a_low.add(b_low).ok_or_else(breach)?,
-                a_high.add(b_high).ok_or_else(breach)?,
-            ),
-            BinaryOp::Subtract => (
-                a_low.sub(b_high).ok_or_else(breach)?,
-                a_high.sub(b_low).ok_or_else(breach)?,
-            ),
-            BinaryOp::Multiply => envelope([
-                a_low.mul(b_low).ok_or_else(breach)?,
-                a_low.mul(b_high).ok_or_else(breach)?,
-                a_high.mul(b_low).ok_or_else(breach)?,
-                a_high.mul(b_high).ok_or_else(breach)?,
-            ]),
-            BinaryOp::Divide => {
-                // The divisor excludes zero here, so its reciprocal is bounded
-                // and the hull of the reciprocals reverses the endpoints.
-                let inverted = (
-                    b_high.flip().ok_or_else(breach)?,
-                    b_low.flip().ok_or_else(breach)?,
-                );
-                envelope([
-                    a_low.mul(inverted.0).ok_or_else(breach)?,
-                    a_low.mul(inverted.1).ok_or_else(breach)?,
-                    a_high.mul(inverted.0).ok_or_else(breach)?,
-                    a_high.mul(inverted.1).ok_or_else(breach)?,
-                ])
-            }
+            BinaryOp::Add => a.0.add(b_low).zip(a.1.add(b_high)),
+            BinaryOp::Subtract => a.0.sub(b_high).zip(a.1.sub(b_low)),
+            BinaryOp::Multiply => product_hull(a, (b_low, b_high)),
+            // The divisor excludes zero here, so its reciprocal is bounded and
+            // the hull of the reciprocals reverses the endpoints.
+            BinaryOp::Divide => b_high
+                .flip()
+                .zip(b_low.flip())
+                .and_then(|inverted| product_hull(a, inverted)),
         };
-        Ok(endpoints)
+        endpoints.ok_or_else(|| overflow(operation.verb()).into())
     }
 
     /// Both endpoints in template base units, under the same checked product the
@@ -313,6 +306,20 @@ impl<'de> de::Deserialize<'de> for Enclosure {
         // template.
         Self::new(&record.low, &record.high, &record.unit).map_err(de::Error::custom)
     }
+}
+
+/// The hull of a product: the envelope of its four corner products, or `None`
+/// when one leaves the domain.
+fn product_hull(
+    (a_low, a_high): (Rational, Rational),
+    (b_low, b_high): (Rational, Rational),
+) -> Option<(Rational, Rational)> {
+    Some(envelope([
+        a_low.mul(b_low)?,
+        a_low.mul(b_high)?,
+        a_high.mul(b_low)?,
+        a_high.mul(b_high)?,
+    ]))
 }
 
 /// The tightest enclosure of four corner values.

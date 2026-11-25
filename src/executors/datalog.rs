@@ -101,74 +101,92 @@ fn derive(input: DatalogInput) -> Result<(DerivationReceipt, Option<usize>), Str
         .as_deref()
         .is_some_and(|id| DATALOG_RULE_IDS.contains(&id));
     if known {
-        if input.rules.is_some() || input.edges.is_some() {
-            return Err(
-                "fixed rule IDs cannot be combined with Runtime rules or legacy edges".into(),
-            );
-        }
-        if !input.facts.is_empty() && !input.relations.is_empty() {
-            return Err("choose fixed-rule facts or normalized relations, not both".into());
-        }
-        let facts = if input.facts.is_empty() {
-            FactPack::new(input.relations)
-        } else {
-            ::datalog::fact_pack_from_legacy_rows(&input.facts)
-                .map_err(|error| error.to_string())?
-        };
-        return Ok((
-            Compiled::new(vec![input.rule_id.expect("known rule ID")]).derive(&facts),
-            None,
-        ));
+        return derive_fixed(input).map(|derivation| (derivation, None));
     }
     if !input.facts.is_empty() {
         return Err("Runtime facts must be supplied as named scalar relations".into());
     }
-    let (rules, relations, legacy_edges) = match input.rules {
-        Some(rules) => {
-            if input.edges.is_some() {
-                return Err(
-                    "Runtime rules use named relations; legacy edges select the reachability pack"
-                        .into(),
-                );
-            }
-            (rules, input.relations, None)
-        }
-        None => {
-            if input.rule_id.is_some() || !input.relations.is_empty() {
-                return Err(
-                    "a non-fixed rule ID or named Runtime relations require rules text".into(),
-                );
-            }
-            let edges = input.edges.unwrap_or_default();
-            let count = edges.len();
-            let mut rows = Vec::with_capacity(count);
-            for edge in edges {
-                // Existing filter bindings may carry payload columns after the
-                // first two endpoints. Preserve that established projection.
-                if edge.len() < 2 || !edge[0].is_string() || !edge[1].is_string() {
-                    return Err("each reachability edge requires two string endpoints".into());
-                }
-                rows.push(vec![edge[0].clone(), edge[1].clone()]);
-            }
-            (
-                REACHABILITY_RULES.into(),
-                BTreeMap::from([("edge".into(), rows)]),
-                Some(count),
-            )
-        }
+    let (max_iterations, max_work) = (input.max_iterations, input.max_work);
+    let (rules, relations, legacy_edges) = runtime_program(input)?;
+    let engine = runtime(rules, max_iterations, max_work)?;
+    Ok((engine.derive(&FactPack::new(relations)), legacy_edges))
+}
+
+/// A fixed substrate rule over its facts, given either as legacy rows or as
+/// normalized relations but never both.
+fn derive_fixed(input: DatalogInput) -> Result<DerivationReceipt, String> {
+    if input.rules.is_some() || input.edges.is_some() {
+        return Err("fixed rule IDs cannot be combined with Runtime rules or legacy edges".into());
+    }
+    if !input.facts.is_empty() && !input.relations.is_empty() {
+        return Err("choose fixed-rule facts or normalized relations, not both".into());
+    }
+    let facts = if input.facts.is_empty() {
+        FactPack::new(input.relations)
+    } else {
+        ::datalog::fact_pack_from_legacy_rows(&input.facts).map_err(|error| error.to_string())?
     };
+    Ok(Compiled::new(vec![input.rule_id.expect("known rule ID")]).derive(&facts))
+}
+
+/// Runtime rules text with its relations, and the legacy edge count when the
+/// request selects the reachability pack.
+type Program = (String, BTreeMap<String, Vec<Vec<Value>>>, Option<usize>);
+
+/// The Runtime program a request names: its own rules over named relations,
+/// or the reachability pack over legacy edges.
+fn runtime_program(input: DatalogInput) -> Result<Program, String> {
+    match input.rules {
+        Some(_) if input.edges.is_some() => Err(
+            "Runtime rules use named relations; legacy edges select the reachability pack".into(),
+        ),
+        Some(rules) => Ok((rules, input.relations, None)),
+        None if input.rule_id.is_some() || !input.relations.is_empty() => {
+            Err("a non-fixed rule ID or named Runtime relations require rules text".into())
+        }
+        None => reachability_program(input.edges.unwrap_or_default()),
+    }
+}
+
+/// The reachability pack over legacy edges. Existing filter bindings may carry
+/// payload columns after the first two endpoints; that established projection
+/// is preserved.
+fn reachability_program(edges: Vec<Vec<Value>>) -> Result<Program, String> {
+    let count = edges.len();
+    let rows = edges
+        .iter()
+        .map(|edge| match edge.as_slice() {
+            [from @ Value::String(_), to @ Value::String(_), ..] => {
+                Ok(vec![from.clone(), to.clone()])
+            }
+            _ => Err("each reachability edge requires two string endpoints".to_string()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((
+        REACHABILITY_RULES.into(),
+        BTreeMap::from([("edge".into(), rows)]),
+        Some(count),
+    ))
+}
+
+/// A Runtime over `rules` with the request's iteration and work limits.
+fn runtime(
+    rules: String,
+    max_iterations: Option<usize>,
+    max_work: Option<u64>,
+) -> Result<Runtime, String> {
     let mut engine = Runtime::new(rules).map_err(|error| error.to_string())?;
-    if let Some(limit) = input.max_iterations {
+    if let Some(limit) = max_iterations {
         engine = engine
             .with_iteration_limit(limit)
             .map_err(|error| error.to_string())?;
     }
-    if let Some(limit) = input.max_work {
+    if let Some(limit) = max_work {
         engine = engine
             .with_work_limit(limit)
             .map_err(|error| error.to_string())?;
     }
-    Ok((engine.derive(&FactPack::new(relations)), legacy_edges))
+    Ok(engine)
 }
 
 fn refused(
@@ -324,6 +342,85 @@ mod tests {
         assert_eq!(within.cost.quality, 1.0, "{}", within.output);
         assert_eq!(within.output["derived_count"], 6);
     }
+    #[test]
+    fn each_misshapen_program_is_refused_with_its_own_reason() {
+        let claim = json!({"relation":"claim","entity_id":"C1","attributes":{"status":"proposed"},"source_ref":"fixture","fact_id":"claim:1"});
+        let cases = [
+            (
+                json!({"rule_id":"unsupported_claim","rules":"(relation P (i64))"}),
+                "fixed rule IDs cannot be combined with Runtime rules or legacy edges",
+            ),
+            (
+                json!({"rule_id":"unsupported_claim","edges":[["a","b"]]}),
+                "fixed rule IDs cannot be combined with Runtime rules or legacy edges",
+            ),
+            (
+                json!({"rule_id":"unsupported_claim","facts":[claim],"relations":{"claim":[["C1"]]}}),
+                "choose fixed-rule facts or normalized relations, not both",
+            ),
+            (
+                json!({"facts":[claim]}),
+                "Runtime facts must be supplied as named scalar relations",
+            ),
+            (
+                json!({"rules":"(relation P (i64))","edges":[["a","b"]]}),
+                "Runtime rules use named relations; legacy edges select the reachability pack",
+            ),
+            (
+                json!({"rule_id":"custom"}),
+                "a non-fixed rule ID or named Runtime relations require rules text",
+            ),
+            (
+                json!({"relations":{"edge":[["a","b"]]}}),
+                "a non-fixed rule ID or named Runtime relations require rules text",
+            ),
+            (
+                json!({"edges":[["a","b"],["c"]]}),
+                "each reachability edge requires two string endpoints",
+            ),
+            (
+                json!({"edges":[["a",1]]}),
+                "each reachability edge requires two string endpoints",
+            ),
+            (
+                json!({"edges":[[1,"b"]]}),
+                "each reachability edge requires two string endpoints",
+            ),
+        ];
+        for (input, reason) in cases {
+            let receipt = run(input.clone());
+            assert_eq!(receipt.cost.quality, 0.0, "{input}");
+            assert_eq!(receipt.output["error"], reason, "{input}");
+            assert!(
+                receipt.output.get("derivation_receipt").is_none(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fixed_rule_reads_normalized_relations_and_refuses_malformed_legacy_rows() {
+        let receipt = run(json!({"rule_id":"unsupported_claim","relations":{}}));
+        assert_eq!(receipt.cost.quality, 1.0, "{}", receipt.output);
+        assert_eq!(embedded(&receipt).backend, Backend::Compiled);
+        assert!(receipt.output.get("closure").is_none());
+
+        let refused = run(json!({"rule_id":"unsupported_claim","facts":[42]}));
+        assert_eq!(refused.cost.quality, 0.0);
+        assert!(refused.output["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()));
+    }
+
+    #[test]
+    fn an_empty_reachability_request_derives_nothing_and_counts_no_edges() {
+        let receipt = run(json!({}));
+        assert_eq!(receipt.cost.quality, 1.0, "{}", receipt.output);
+        assert_eq!(receipt.output["base_count"], 0);
+        assert_eq!(receipt.output["derived_count"], 0);
+        assert_eq!(receipt.output["closure"], json!([]));
+    }
+
     #[test]
     fn observed_latency_bits_survive_the_existing_receipt_hash_contract() {
         // Captured from the real evaluator run that failed before enabling the

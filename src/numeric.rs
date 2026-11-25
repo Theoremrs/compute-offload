@@ -848,86 +848,15 @@ impl Rational {
     /// Resolves canonical exact text. A shape defect is the request's fault; a
     /// value that fits the shape but not the domain is a domain breach.
     pub(crate) fn admit(text: &str) -> Outcome<Self> {
-        let (negative, body) = match text.strip_prefix('-') {
-            Some(rest) => (true, rest),
-            None => (false, text),
-        };
-        let (integer, fractional, denominator) = match body.split_once('.') {
-            Some((integer, fraction)) if !fraction.is_empty() => {
-                if fraction.bytes().any(|byte| !byte.is_ascii_digit()) || integer.is_empty() {
-                    return Err(invalid(canonical_message(text)));
-                }
-                (integer, Some(fraction), None)
-            }
-            None => match body.split_once('/') {
-                Some((numerator, divisor)) => {
-                    if divisor.is_empty() || divisor.starts_with('0') || numerator.is_empty() {
-                        return Err(invalid(canonical_message(text)));
-                    }
-                    (numerator, None, Some(divisor))
-                }
-                None => (body, None, None),
-            },
-            Some(_) => return Err(invalid(canonical_message(text))),
-        };
-        if integer.is_empty() || integer.bytes().any(|byte| !byte.is_ascii_digit()) {
-            return Err(invalid(canonical_message(text)));
-        }
-        // Trailing fractional zeros state no value, so they are dropped before any
-        // digit run is assembled. Keeping them would push a long all-zero fraction
-        // past the domain check even though its canonical form fits comfortably.
-        let fractional = fractional
-            .map(|fraction| fraction.trim_end_matches('0'))
-            .filter(|fraction| !fraction.is_empty());
-        // Canonical form carries one spelling per value: no leading zeros and no
-        // signed zero. A fixed-scale zero such as `0.00` stays admissible because
-        // that is precisely what a bounded-decimal report emits; `-0.00` is not.
-        if integer.len() > 1 && integer.starts_with('0') {
-            return Err(invalid(canonical_message(text)));
-        }
-        let zero_value =
-            all_zero(integer) && fractional.is_none_or(all_zero) && denominator.is_none();
-        if zero_value && negative {
-            return Err(invalid(canonical_message(text)));
-        }
-        // A zero ratio merely repeats the plain zero.
-        if denominator.is_some() && all_zero(integer) {
-            return Err(invalid(canonical_message(text)));
-        }
-
-        let digits = match (fractional, denominator) {
-            (Some(fraction), None) => format!("{integer}{fraction}"),
-            (_, Some(divisor)) => {
-                if divisor.bytes().any(|byte| !byte.is_ascii_digit()) {
-                    return Err(invalid(canonical_message(text)));
-                }
-                integer.to_string()
-            }
-            (None, None) => integer.to_string(),
-        };
-        let mut numer = negate(magnitude_of(&digits)?, negative)?;
-        let denom = match (fractional, denominator) {
-            (Some(fraction), None) => power_of_ten(fraction.len() as u32).ok_or_else(|| {
-                domain(format!(
-                    "{text:?} needs a decimal scale the i128 domain cannot hold"
-                ))
-            })?,
-            (_, Some(divisor)) => magnitude_of(divisor)?,
-            (None, None) => 1,
-        };
-        let denom = match i128::try_from(denom) {
-            Ok(value) if value > 0 => value,
-            _ => return Err(domain(format!("{text:?} leaves the declared i128 domain"))),
-        };
-        if numer != 0 {
-            let shared = gcd(numer, denom);
-            numer /= shared;
-            return Ok(Self {
-                numer,
-                denom: denom / shared,
-            });
-        }
-        Ok(Self::ZERO)
+        let (negative, body) = text
+            .strip_prefix('-')
+            .map_or((false, text), |rest| (true, rest));
+        let spelling = Spelling::parse(body)
+            .filter(|spelling| spelling.canonical(negative))
+            .ok_or_else(|| invalid(canonical_message(text)))?;
+        let numer = negate(magnitude_of(&spelling.digits())?, negative)?;
+        let denom = spelling.denominator(text)?;
+        Ok(Self { numer, denom }.reduced())
     }
 
     pub(crate) fn is_zero(self) -> bool {
@@ -1081,6 +1010,95 @@ fn gcd(value: i128, bound: i128) -> i128 {
     divisor
 }
 
+/// The unsigned shape of exact text, split before any digit run is read.
+enum Spelling<'a> {
+    /// `int`, including an `int.frac` whose fraction is all zeros.
+    Integer(&'a str),
+    /// `int.frac`, the fraction carrying no trailing zeros.
+    Decimal(&'a str, &'a str),
+    /// `int/int`.
+    Ratio(&'a str, &'a str),
+}
+
+impl<'a> Spelling<'a> {
+    /// The shape of unsigned text, or `None` when it has none: a fraction or a
+    /// divisor must be a non-empty digit run, and a divisor has no leading zero.
+    fn parse(body: &'a str) -> Option<Self> {
+        match (body.split_once('.'), body.split_once('/')) {
+            (Some((integer, fraction)), _) => Self::decimal(integer, fraction),
+            (None, Some((numerator, divisor))) => (digit_run(divisor) && !divisor.starts_with('0'))
+                .then_some(Self::Ratio(numerator, divisor)),
+            (None, None) => Some(Self::Integer(body)),
+        }
+    }
+
+    /// Trailing fractional zeros state no value, so they are dropped before any
+    /// digit run is assembled. Keeping them would push a long all-zero fraction
+    /// past the domain check even though its canonical form fits comfortably.
+    fn decimal(integer: &'a str, fraction: &'a str) -> Option<Self> {
+        if !digit_run(fraction) {
+            return None;
+        }
+        Some(match fraction.trim_end_matches('0') {
+            "" => Self::Integer(integer),
+            significant => Self::Decimal(integer, significant),
+        })
+    }
+
+    fn integer(&self) -> &'a str {
+        match self {
+            Self::Integer(integer) | Self::Decimal(integer, _) | Self::Ratio(integer, _) => integer,
+        }
+    }
+
+    /// Canonical form carries one spelling per value: a digit run with no
+    /// leading zeros and no signed zero. A fixed-scale zero such as `0.00` stays
+    /// admissible because that is precisely what a bounded-decimal report emits;
+    /// `-0.00` is not. A zero ratio merely repeats the plain zero.
+    fn canonical(&self, negative: bool) -> bool {
+        let integer = self.integer();
+        let zero = all_zero(integer);
+        let unpadded = !(integer.len() > 1 && integer.starts_with('0'));
+        digit_run(integer)
+            && unpadded
+            && match self {
+                Self::Integer(_) => !(zero && negative),
+                Self::Decimal(..) => true,
+                Self::Ratio(..) => !zero,
+            }
+    }
+
+    /// The digits of the numerator's magnitude.
+    fn digits(&self) -> String {
+        match self {
+            Self::Decimal(integer, fraction) => format!("{integer}{fraction}"),
+            Self::Integer(integer) | Self::Ratio(integer, _) => integer.to_string(),
+        }
+    }
+
+    /// The positive denominator the spelling states.
+    fn denominator(&self, text: &str) -> Outcome<i128> {
+        let denom = match self {
+            Self::Integer(_) => 1,
+            Self::Decimal(_, fraction) => power_of_ten(fraction.len() as u32).ok_or_else(|| {
+                domain(format!(
+                    "{text:?} needs a decimal scale the i128 domain cannot hold"
+                ))
+            })?,
+            Self::Ratio(_, divisor) => magnitude_of(divisor)?,
+        };
+        // Every spelling states a denominator of at least one, so only the
+        // signed domain can refuse it.
+        i128::try_from(denom)
+            .map_err(|_| domain(format!("{text:?} leaves the declared i128 domain")))
+    }
+}
+
+/// True for a non-empty run of ASCII digits.
+fn digit_run(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// The one spelling the profile uses for an admitted value.
 fn canonical_message(text: &str) -> String {
     format!(
@@ -1124,11 +1142,7 @@ impl Admitted<'_> {
     fn compute(&self, identity: &Identity) -> Outcome<Evaluated> {
         let lhs = Sized::resolve(&self.lhs, "left")?;
         let rhs = Sized::resolve(&self.rhs, "right")?;
-        let combined = if self.operation.additive() {
-            self.additive(&lhs, &rhs)?
-        } else {
-            self.multiplicative(&lhs, &rhs)?
-        };
+        let combined = self.combine(&lhs, &rhs)?;
         let (scale, dimension) = unit_scale(&combined.report_unit)?;
         if dimension != combined.dimension {
             return Err((
@@ -1145,24 +1159,7 @@ impl Admitted<'_> {
             .base
             .div(scale)
             .ok_or_else(|| overflow("unit conversion"))?;
-        let reported = match self.representation {
-            Representation::Exact => None,
-            Representation::BoundedDecimal { scale, rounding } => {
-                Some(bounded(value, scale, rounding)?)
-            }
-            Representation::Floating | Representation::Interval => {
-                // `evaluate` refuses these before computing; repeating the refusal
-                // here keeps a future caller from getting a silent exact coercion.
-                return Err((
-                    Refusal::UnsupportedRepresentation,
-                    format!(
-                        "no implementation is installed for {}; this template installs exact and \
-                         bounded_decimal",
-                        portable(self.representation)
-                    ),
-                ));
-            }
-        };
+        let reported = self.report(value)?;
         Ok(Evaluated {
             identity: identity.clone(),
             operation: self.operation,
@@ -1175,6 +1172,37 @@ impl Admitted<'_> {
             // the kept value, so this is a computation rather than an estimate.
             evidence: EvidenceClass::ExactComputation,
         })
+    }
+
+    /// Combines the resolved operands under the declared operation.
+    fn combine(&self, lhs: &Sized<'_>, rhs: &Sized<'_>) -> Outcome<Combined> {
+        if self.operation.additive() {
+            self.additive(lhs, rhs)
+        } else {
+            self.multiplicative(lhs, rhs)
+        }
+    }
+
+    /// The bounded-decimal report the representation asks for, if any.
+    fn report(&self, value: Rational) -> Outcome<Option<Reported>> {
+        match self.representation {
+            Representation::Exact => Ok(None),
+            Representation::BoundedDecimal { scale, rounding } => {
+                bounded(value, scale, rounding).map(Some)
+            }
+            Representation::Floating | Representation::Interval => {
+                // `evaluate` refuses these before computing; repeating the refusal
+                // here keeps a future caller from getting a silent exact coercion.
+                Err((
+                    Refusal::UnsupportedRepresentation,
+                    format!(
+                        "no implementation is installed for {}; this template installs exact and \
+                         bounded_decimal",
+                        portable(self.representation)
+                    ),
+                ))
+            }
+        }
     }
 
     /// The unit a result is reported in: the declared one when the request
@@ -1393,48 +1421,12 @@ fn bounded(value: Rational, scale: u32, rounding: Rounding) -> Outcome<Reported>
     // `0..denom` without negating any intermediate out of the domain.
     let floor = numer.div_euclid(denom);
     let rest = numer.rem_euclid(denom);
-    let beyond = denom - rest;
-    let away_from_zero = rest > beyond || (rest == beyond && numer > 0);
-    let digits = match rounding {
-        Rounding::Down => floor,
-        // Ceil: any remainder moves up the number line.
-        Rounding::Up => {
-            if rest == 0 {
-                floor
-            } else {
-                floor
-                    .checked_add(1)
-                    .ok_or_else(|| overflow("the decimal rounding"))?
-            }
-        }
-        // Truncate: a negative floor moves back toward zero.
-        Rounding::TowardZero => {
-            if rest != 0 && numer < 0 {
-                floor
-                    .checked_add(1)
-                    .ok_or_else(|| overflow("the decimal rounding"))?
-            } else {
-                floor
-            }
-        }
-        Rounding::HalfUp => {
-            if away_from_zero {
-                floor
-                    .checked_add(1)
-                    .ok_or_else(|| overflow("the decimal rounding"))?
-            } else {
-                floor
-            }
-        }
-        Rounding::HalfEven => {
-            if rest > beyond || (rest == beyond && floor % 2 != 0) {
-                floor
-                    .checked_add(1)
-                    .ok_or_else(|| overflow("the decimal rounding"))?
-            } else {
-                floor
-            }
-        }
+    let digits = if rounds_up(rounding, numer, floor, rest, denom - rest) {
+        floor
+            .checked_add(1)
+            .ok_or_else(|| overflow("the decimal rounding"))?
+    } else {
+        floor
     };
     let reported = Rational {
         numer: digits,
@@ -1450,6 +1442,25 @@ fn bounded(value: Rational, scale: u32, rounding: Rounding) -> Outcome<Reported>
         decimal: decimal_text(digits, scale),
         residual: residual.text(),
     })
+}
+
+/// Whether `rounding` moves the floor of `numer / denom` up by one, given the
+/// remainder `rest` and the distance `beyond` from it to the next multiple.
+fn rounds_up(rounding: Rounding, numer: i128, floor: i128, rest: i128, beyond: i128) -> bool {
+    match rounding {
+        Rounding::Down => false,
+        // Ceil: any remainder moves up the number line.
+        Rounding::Up => rest != 0,
+        // Truncate: a negative floor moves back toward zero.
+        Rounding::TowardZero => rest != 0 && numer.is_negative(),
+        Rounding::HalfUp => past_half(rest, beyond, numer.is_positive()),
+        Rounding::HalfEven => past_half(rest, beyond, floor % 2 != 0),
+    }
+}
+
+/// Past the midpoint, or on it when the tie breaks upward.
+fn past_half(rest: i128, beyond: i128, tie_up: bool) -> bool {
+    rest > beyond || (rest == beyond && tie_up)
 }
 
 /// Fixed-scale decimal text of a scaled integer, with exactly `scale` fractional
@@ -1483,4 +1494,38 @@ fn canonical_unit(unit: &BTreeMap<String, i8>) -> Value {
             .map(|(symbol, exponent)| (symbol.clone(), json!(i32::from(*exponent))))
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_text_states_its_denominator_or_says_why_it_cannot() {
+        let rational = |numer, denom| Ok(Rational { numer, denom });
+        assert_eq!(Rational::admit("7"), rational(7, 1));
+        assert_eq!(Rational::admit("1"), rational(1, 1));
+        assert_eq!(Rational::admit("-0.50"), rational(-1, 2));
+        assert_eq!(Rational::admit("3.000"), rational(3, 1));
+        assert_eq!(Rational::admit("1/1"), rational(1, 1));
+        assert_eq!(Rational::admit("6/4"), rational(3, 2));
+        let widest = format!("0.{}1", "0".repeat(37));
+        assert_eq!(Rational::admit(&widest), rational(1, 10i128.pow(38)));
+        let too_fine = format!("0.{}1", "0".repeat(38));
+        assert_eq!(
+            Rational::admit(&too_fine),
+            Err(domain(format!(
+                "{too_fine:?} needs a decimal scale the i128 domain cannot hold"
+            )))
+        );
+        let wide_divisor = format!("1/{}", 1u128 << 127);
+        assert_eq!(
+            Rational::admit(&wide_divisor),
+            Err(domain(format!(
+                "{wide_divisor:?} leaves the declared i128 domain"
+            )))
+        );
+        let largest_divisor = format!("1/{}", i128::MAX);
+        assert_eq!(Rational::admit(&largest_divisor), rational(1, i128::MAX));
+    }
 }

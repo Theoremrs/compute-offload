@@ -53,39 +53,17 @@ pub(super) fn solve(
         |objective, solution| best = Some((objective, solution.clone())),
         SearchLimit::Deadline(deadline),
     );
-    // Classified from the result this revision actually reports, never from
-    // whether an incumbent happens to exist: `Ok(Some)` arrives only after the
-    // improvement assumption could not be satisfied, which is the backend's own
-    // conclusion of optimality, and `Ok(None)` only after the search space was
-    // exhausted. `Err` is the single interrupt this revision signals, and a
-    // deadline is the only limit this adapter installs, so the stop reason is
-    // known even when the incumbent is not.
-    let (termination, incumbent) = match outcome {
-        Ok(Some(solution)) => (SolverTermination::Optimal, Some(solution)),
-        Ok(None) => (SolverTermination::Infeasible, None),
-        Err(_) => (
-            SolverTermination::LimitReached {
-                limit: SolverLimit::TimeMs {
-                    value: time_limit_ms,
-                },
-            },
-            best,
-        ),
-    };
+    let (termination, incumbent) = classify(outcome, best, time_limit_ms);
     let best = incumbent
         .map(|(objective, solution)| {
-            let decoded = decode(problem, &starts, &choices, &solution)?;
-            // The callback objective is an upper bound on an incumbent's
-            // last task end. At optimality the bound must be exact.
-            if termination == SolverTermination::Optimal
-                && u64::try_from(objective).ok() != Some(decoded.0)
-            {
-                return Err(CpError::backend(
-                    "solution",
-                    "optimal objective does not match the assigned task ends",
-                ));
-            }
-            Ok(decoded)
+            decode_incumbent(
+                problem,
+                &starts,
+                &choices,
+                &termination,
+                objective,
+                &solution,
+            )
         })
         .transpose()?;
     finish(
@@ -96,6 +74,54 @@ pub(super) fn solve(
         solver.stats.num_decisions,
         time_limit_ms,
     )
+}
+
+/// Classified from the result this revision actually reports, never from
+/// whether an incumbent happens to exist: `Ok(Some)` arrives only after the
+/// improvement assumption could not be satisfied, which is the backend's own
+/// conclusion of optimality, and `Ok(None)` only after the search space was
+/// exhausted. `Err` is the single interrupt this revision signals, and a
+/// deadline is the only limit this adapter installs, so the stop reason is
+/// known even when the incumbent is not.
+fn classify<T, E>(
+    outcome: Result<Option<T>, E>,
+    best: Option<T>,
+    time_limit_ms: u64,
+) -> (SolverTermination, Option<T>) {
+    match outcome {
+        Ok(Some(solution)) => (SolverTermination::Optimal, Some(solution)),
+        Ok(None) => (SolverTermination::Infeasible, None),
+        Err(_) => (
+            SolverTermination::LimitReached {
+                limit: SolverLimit::TimeMs {
+                    value: time_limit_ms,
+                },
+            },
+            best,
+        ),
+    }
+}
+
+/// Decodes an incumbent. The callback objective is an upper bound on an
+/// incumbent's last task end; at optimality the bound must be exact.
+fn decode_incumbent(
+    problem: &TemporalProblem,
+    starts: &[Var],
+    choices: &Choices<'_>,
+    termination: &SolverTermination,
+    objective: IntCst,
+    solution: &Solution,
+) -> Result<(u64, Assignments), CpError> {
+    let decoded = decode(problem, starts, choices, solution)?;
+    if *termination == SolverTermination::Optimal
+        && u64::try_from(objective).ok() != Some(decoded.0)
+    {
+        return Err(CpError::backend(
+            "solution",
+            "optimal objective does not match the assigned task ends",
+        ));
+    }
+    Ok(decoded)
 }
 
 fn decode(
@@ -201,54 +227,100 @@ fn lower<'a>(problem: &'a TemporalProblem, domain: &Domain<'_>) -> SolverModel<'
     // that agent's calendar and cumulative occupancy in the SAME solver.
     let mut choices = Vec::new();
     for (i, t) in problem.tasks.iter().enumerate() {
-        let end = starts[i] + int(t.schedule.duration);
-        model.enforce(leq(end, makespan));
-        model.enforce(geq(starts[i], int(t.schedule.earliest_start)));
-        if let Some(x) = t.schedule.latest_start {
-            model.enforce(leq(starts[i], int(x)));
-        }
-        if let Some(x) = t.schedule.pinned_start {
-            model.enforce(eq(starts[i], int(x)));
-        }
-        for dep in &t.schedule.precedences {
-            let j = domain.tasks[dep.as_str()];
-            model.enforce(leq(
-                starts[j] + int(problem.tasks[j].schedule.duration),
-                starts[i],
-            ));
-        }
-        let mut row = BTreeMap::new();
-        for id in t.eligible_agents.iter().collect::<BTreeSet<_>>() {
-            let present = model
-                .new_ivar(0, 1, format!("assign:{}:{id}", t.schedule.id))
-                .geq(1);
-            let a = &problem.agents[domain.agents[id.as_str()]];
-            let windows: Vec<_> = a
-                .availability
-                .iter()
-                .map(|w| {
-                    and([
-                        geq(starts[i], w.start as IntCst).reified(&mut model),
-                        leq(end, w.end as IntCst).reified(&mut model),
-                    ])
-                    .reified(&mut model)
-                })
-                .collect();
-            model.enforce_if(present, or(windows));
-            if t.pinned_agent.as_ref() == Some(id) {
-                model.enforce(present);
-            }
-            row.insert(id.as_str(), present);
-        }
-        let literals: Vec<_> = row.values().copied().collect();
-        model.enforce(or(literals.clone()));
-        for j in 0..literals.len() {
-            for k in j + 1..literals.len() {
-                model.enforce(or([!literals[j], !literals[k]]));
-            }
-        }
-        choices.push(row);
+        post_task_timing(&mut model, problem, domain, &starts, i, makespan);
+        choices.push(post_agent_choice(&mut model, problem, domain, starts[i], t));
     }
+    post_agent_capacities(&mut model, problem, &starts, &choices);
+    post_resource_capacities(&mut model, problem, &starts);
+    post_disjunctive_groups(&mut model, problem, &starts);
+    SolverModel {
+        model,
+        makespan,
+        starts,
+        choices,
+    }
+}
+
+/// Task `i` ends by the makespan, starts inside its declared window and at any
+/// pinned start, and starts after each predecessor ends.
+fn post_task_timing(
+    model: &mut Model,
+    problem: &TemporalProblem,
+    domain: &Domain<'_>,
+    starts: &[Var],
+    i: usize,
+    makespan: Var,
+) {
+    let t = &problem.tasks[i];
+    let end = starts[i] + int(t.schedule.duration);
+    model.enforce(leq(end, makespan));
+    model.enforce(geq(starts[i], int(t.schedule.earliest_start)));
+    if let Some(x) = t.schedule.latest_start {
+        model.enforce(leq(starts[i], int(x)));
+    }
+    if let Some(x) = t.schedule.pinned_start {
+        model.enforce(eq(starts[i], int(x)));
+    }
+    for dep in &t.schedule.precedences {
+        let j = domain.tasks[dep.as_str()];
+        model.enforce(leq(
+            starts[j] + int(problem.tasks[j].schedule.duration),
+            starts[i],
+        ));
+    }
+}
+
+/// Exactly one eligible agent takes the task, inside one of that agent's
+/// windows, and a pinned agent is the one chosen. Returns the presence
+/// literal of each eligible agent.
+fn post_agent_choice<'a>(
+    model: &mut Model,
+    problem: &TemporalProblem,
+    domain: &Domain<'_>,
+    start: Var,
+    t: &'a TemporalTask,
+) -> BTreeMap<&'a str, Lit> {
+    let end = start + int(t.schedule.duration);
+    let mut row = BTreeMap::new();
+    for id in t.eligible_agents.iter().collect::<BTreeSet<_>>() {
+        let present = model
+            .new_ivar(0, 1, format!("assign:{}:{id}", t.schedule.id))
+            .geq(1);
+        let a = &problem.agents[domain.agents[id.as_str()]];
+        let windows: Vec<_> = a
+            .availability
+            .iter()
+            .map(|w| {
+                and([
+                    geq(start, w.start as IntCst).reified(&mut *model),
+                    leq(end, w.end as IntCst).reified(&mut *model),
+                ])
+                .reified(&mut *model)
+            })
+            .collect();
+        model.enforce_if(present, or(windows));
+        if t.pinned_agent.as_ref() == Some(id) {
+            model.enforce(present);
+        }
+        row.insert(id.as_str(), present);
+    }
+    let literals: Vec<_> = row.values().copied().collect();
+    model.enforce(or(literals.clone()));
+    for j in 0..literals.len() {
+        for k in j + 1..literals.len() {
+            model.enforce(or([!literals[j], !literals[k]]));
+        }
+    }
+    row
+}
+
+/// Each agent's capacity bounds the demand of the tasks assigned to it.
+fn post_agent_capacities(
+    model: &mut Model,
+    problem: &TemporalProblem,
+    starts: &[Var],
+    choices: &Choices<'_>,
+) {
     for a in &problem.agents {
         let mut pulses = Vec::new();
         for (i, t) in problem.tasks.iter().enumerate() {
@@ -263,6 +335,10 @@ fn lower<'a>(problem: &'a TemporalProblem, domain: &Domain<'_>) -> SolverModel<'
         }
         model.enforce(Cumulative::new(int(a.capacity), pulses));
     }
+}
+
+/// Each shared resource's capacity bounds the positive demands on it.
+fn post_resource_capacities(model: &mut Model, problem: &TemporalProblem, starts: &[Var]) {
     for (resource, capacity) in &problem.resources {
         let mut pulses = Vec::new();
         for (i, t) in problem.tasks.iter().enumerate() {
@@ -279,6 +355,10 @@ fn lower<'a>(problem: &'a TemporalProblem, domain: &Domain<'_>) -> SolverModel<'
         }
         model.enforce(Cumulative::new(int(*capacity), pulses));
     }
+}
+
+/// Tasks sharing a disjunctive group never overlap.
+fn post_disjunctive_groups(model: &mut Model, problem: &TemporalProblem, starts: &[Var]) {
     let groups: BTreeSet<_> = problem
         .tasks
         .iter()
@@ -298,12 +378,6 @@ fn lower<'a>(problem: &'a TemporalProblem, domain: &Domain<'_>) -> SolverModel<'
             })
             .collect();
         model.enforce(Cumulative::new(1, pulses));
-    }
-    SolverModel {
-        model,
-        makespan,
-        starts,
-        choices,
     }
 }
 
@@ -417,6 +491,43 @@ mod tests {
             result.fidelity.solution_availability,
             SolutionAvailability::Available
         );
+        // Only a reported optimum must carry an objective equal to the
+        // assigned task ends.
+        let decoded = |termination: &SolverTermination, objective| {
+            decode_incumbent(
+                &problem,
+                &starts,
+                &choices,
+                termination,
+                objective,
+                &solution,
+            )
+            .map(|(makespan, _)| makespan)
+            .map_err(|error| format!("{}: {}", error.field, error.message))
+        };
+        let limited = SolverTermination::LimitReached {
+            limit: SolverLimit::TimeMs { value: 1 },
+        };
+        assert_eq!(decoded(&limited, objective), Ok(8));
+        assert_eq!(decoded(&SolverTermination::Optimal, 8), Ok(8));
+        assert_eq!(
+            decoded(&SolverTermination::Optimal, objective),
+            Err("solution: optimal objective does not match the assigned task ends".to_string())
+        );
+    }
+
+    #[test]
+    fn a_task_must_end_inside_the_window_of_its_agent() {
+        let mut p = problem();
+        p.tasks.truncate(1);
+        p.tasks[0].schedule.earliest_start = 2;
+        p.agents[0].availability = vec![TimeWindow { start: 0, end: 4 }];
+        assert_eq!(solve(&p, 5000).unwrap().status, CpStatus::Infeasible);
+        p.agents[0].availability[0].end = 5;
+        assert_eq!(
+            solve(&p, 5000).unwrap().objective,
+            Some(json!({"makespan":5}))
+        );
     }
 
     #[test]
@@ -508,5 +619,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn each_search_result_has_its_own_termination() {
+        assert_eq!(
+            classify::<u8, ()>(Ok(Some(1)), Some(2), 9),
+            (SolverTermination::Optimal, Some(1))
+        );
+        assert_eq!(
+            classify::<u8, ()>(Ok(None), Some(2), 9),
+            (SolverTermination::Infeasible, None)
+        );
+        assert_eq!(
+            classify::<u8, ()>(Err(()), Some(2), 9),
+            (
+                SolverTermination::LimitReached {
+                    limit: SolverLimit::TimeMs { value: 9 }
+                },
+                Some(2)
+            )
+        );
     }
 }
