@@ -30,6 +30,7 @@ pub use sygus::{CapabilityError, SynthesisCapability, SynthesisExecutor};
 pub mod temporal;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -456,60 +457,27 @@ impl SmtExecutor {
         let config = match self.config_for(op) {
             Ok(config) => config,
             Err(error) => {
-                let backend = op
-                    .input_key
-                    .get("solver")
-                    .and_then(|solver| solver.get("backend"))
-                    .and_then(Value::as_str)
-                    .or_else(|| self.backend.backend_id())
-                    .unwrap_or("unavailable");
-                return ExecutionReceipt::finalize(
-                    op,
-                    ExecutorKind::CpuAffordance,
-                    CostEstimate::default(),
-                    json!({
-                        "status": "invalid",
-                        "formula_hash": stable_hash(&op.input_key),
-                        "backend": backend,
-                        "backend_version": Value::Null,
-                        "model": Value::Null,
-                        "core": [],
-                        "error": error,
-                        "limits": {
-                            "time_limit_ms": self.backend.time_limit_ms,
-                            "seed": self.backend.seed,
-                            "threads": 1
-                        }
-                    }),
+                let output = invalid_smt_output(
+                    stable_hash(&op.input_key),
+                    json!(self.refused_backend(op)),
+                    error,
+                    &self.backend,
                 );
+                return invalid_smt_receipt(op, output);
             }
         };
         let prepared = match smt::prepare_input(&op.input_key) {
             Ok(prepared) => prepared,
             Err(error) => {
-                return ExecutionReceipt::finalize(
-                    op,
-                    ExecutorKind::CpuAffordance,
-                    CostEstimate::default(),
-                    json!({
-                        "status": "invalid",
-                        "formula_hash": stable_hash(&op.input_key),
-                        "backend": config.backend_id(),
-                        "backend_version": Value::Null,
-                        "model": Value::Null,
-                        "core": [],
-                        "error": error.receipt_message(),
-                        "limits": {
-                            "time_limit_ms": config.time_limit_ms,
-                            "seed": config.seed,
-                            "threads": 1
-                        }
-                    }),
+                let output = invalid_smt_output(
+                    stable_hash(&op.input_key),
+                    json!(config.backend_id()),
+                    error.receipt_message(),
+                    &config,
                 );
+                return invalid_smt_receipt(op, output);
             }
         };
-        let formula_hash = prepared.formula_hash().to_string();
-        let assertion_count = prepared.assertion_ids().len();
         let output = match smt::run_dialogue_controlled(&config, &prepared, cancellation) {
             Ok(outcome) if outcome.status == smt::SmtStatus::Cancelled => {
                 return cancelled_smt_receipt(
@@ -521,51 +489,99 @@ impl SmtExecutor {
             }
             Ok(outcome) => json!({
                 "status": outcome.status,
-                "formula_hash": formula_hash,
+                "formula_hash": prepared.formula_hash(),
                 "backend": outcome.backend,
                 "backend_version": outcome.backend_version,
                 "model": outcome.model,
                 "core": outcome.core,
-                "limits": {
-                    "time_limit_ms": config.time_limit_ms,
-                    "seed": config.seed,
-                    "threads": 1
-                }
+                "limits": smt_limits(&config),
             }),
-            Err(error) => json!({
-                "status": "invalid",
-                "formula_hash": formula_hash,
-                "backend": config.backend_id(),
-                "backend_version": Value::Null,
-                "model": Value::Null,
-                "core": [],
-                "error": error.receipt_message(),
-                "limits": {
-                    "time_limit_ms": config.time_limit_ms,
-                    "seed": config.seed,
-                    "threads": 1
-                }
-            }),
+            Err(error) => invalid_smt_output(
+                prepared.formula_hash().to_string(),
+                json!(config.backend_id()),
+                error.receipt_message(),
+                &config,
+            ),
         };
-        if let Some(reason) = cancellation() {
-            return cancelled_smt_receipt(op, reason);
-        }
-        let quality = matches!(
-            output.get("status").and_then(Value::as_str),
-            Some("sat" | "unsat")
-        ) as u8 as f64;
-        ExecutionReceipt::finalize(
-            op,
-            ExecutorKind::CpuAffordance,
-            CostEstimate {
-                cpu_ms: assertion_count.max(1) as f64,
-                quality,
-                ..CostEstimate::default()
-            },
-            output,
-        )
-        .with_unobserved_cpu()
+        settle_smt_receipt(op, output, prepared.assertion_ids().len(), cancellation)
     }
+
+    /// The backend a refused override is attributed to: the one it asked for,
+    /// else the one this executor holds.
+    fn refused_backend<'a>(&'a self, op: &'a Operation) -> &'a str {
+        op.input_key
+            .get("solver")
+            .and_then(|solver| solver.get("backend"))
+            .and_then(Value::as_str)
+            .or_else(|| self.backend.backend_id())
+            .unwrap_or("unavailable")
+    }
+}
+
+/// The limits an SMT receipt reports for the configuration it ran under.
+fn smt_limits(config: &smt::SmtBackendConfig) -> Value {
+    json!({
+        "time_limit_ms": config.time_limit_ms,
+        "seed": config.seed,
+        "threads": 1
+    })
+}
+
+/// An `invalid` SMT receipt body: no version, model or core, and the error.
+fn invalid_smt_output(
+    formula_hash: String,
+    backend: Value,
+    error: String,
+    config: &smt::SmtBackendConfig,
+) -> Value {
+    json!({
+        "status": "invalid",
+        "formula_hash": formula_hash,
+        "backend": backend,
+        "backend_version": Value::Null,
+        "model": Value::Null,
+        "core": [],
+        "error": error,
+        "limits": smt_limits(config),
+    })
+}
+
+/// A refusal published before any solver ran.
+fn invalid_smt_receipt(op: &Operation, output: Value) -> ExecutionReceipt {
+    ExecutionReceipt::finalize(
+        op,
+        ExecutorKind::CpuAffordance,
+        CostEstimate::default(),
+        output,
+    )
+}
+
+/// Publishes a dialogue's receipt unless the host cancelled meanwhile; only a
+/// decided `sat` or `unsat` carries quality.
+fn settle_smt_receipt(
+    op: &Operation,
+    output: Value,
+    assertion_count: usize,
+    cancellation: &dyn Fn() -> Option<String>,
+) -> ExecutionReceipt {
+    if let Some(reason) = cancellation() {
+        return cancelled_smt_receipt(op, reason);
+    }
+    let quality = matches!(
+        output.get("status").and_then(Value::as_str),
+        Some("sat" | "unsat")
+    ) as u8 as f64;
+    ExecutionReceipt::finalize(
+        op,
+        ExecutorKind::CpuAffordance,
+        CostEstimate {
+            cpu_ms: assertion_count.max(1) as f64,
+            quality,
+            ..CostEstimate::default()
+        },
+        output,
+    )
+    .with_unobserved_cpu()
 }
 
 fn cancelled_smt_receipt(op: &Operation, reason: String) -> ExecutionReceipt {
@@ -588,6 +604,23 @@ fn operation_backend_override(
     let Some(value) = op.input_key.get("solver") else {
         return Ok(fallback.cloned());
     };
+    let overrides = admitted_overrides(value)?;
+    let mut config = match requested_backend(overrides)? {
+        Some(backend) => {
+            smt::discover_backend_named(backend, DEFAULT_SMT_TIME_LIMIT_MS, DEFAULT_SMT_SEED)
+        }
+        None => fallback.cloned(),
+    };
+    let Some(config) = config.as_mut() else {
+        return Ok(None);
+    };
+    narrow_limits(config, overrides)?;
+    Ok(Some(config.clone()))
+}
+
+/// A solver override is an object naming only the backend and its limits; it
+/// never supplies an executable or process arguments.
+fn admitted_overrides(value: &Value) -> Result<&serde_json::Map<String, Value>, String> {
     let overrides = value
         .as_object()
         .ok_or_else(|| "solver override must be an object".to_string())?;
@@ -602,21 +635,28 @@ fn operation_backend_override(
     {
         return Err(format!("unsupported solver override field `{field}`"));
     }
-    let requested_backend = overrides.get("backend").map(|value| {
-        value
-            .as_str()
-            .filter(|backend| matches!(*backend, "z3" | "cvc5"))
-            .ok_or_else(|| "solver backend must be `z3` or `cvc5`".to_string())
-    });
-    let requested_backend = requested_backend.transpose()?;
-    let mut config = if let Some(backend) = requested_backend {
-        smt::discover_backend_named(backend, DEFAULT_SMT_TIME_LIMIT_MS, DEFAULT_SMT_SEED)
-    } else {
-        fallback.cloned()
-    };
-    let Some(config) = config.as_mut() else {
-        return Ok(None);
-    };
+    Ok(overrides)
+}
+
+/// The allowlisted backend an override asks for, if it names one.
+fn requested_backend(overrides: &serde_json::Map<String, Value>) -> Result<Option<&str>, String> {
+    overrides
+        .get("backend")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|backend| matches!(*backend, "z3" | "cvc5"))
+                .ok_or_else(|| "solver backend must be `z3` or `cvc5`".to_string())
+        })
+        .transpose()
+}
+
+/// Applies an override's limits: a time limit may only shorten the
+/// configured one, and a seed replaces it.
+fn narrow_limits(
+    config: &mut smt::SmtBackendConfig,
+    overrides: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
     if let Some(time_limit_ms) = overrides.get("time_limit_ms") {
         let time_limit_ms = time_limit_ms
             .as_u64()
@@ -629,7 +669,7 @@ fn operation_backend_override(
             .as_u64()
             .ok_or_else(|| "solver seed must be an unsigned integer".to_string())?;
     }
-    Ok(Some(config.clone()))
+    Ok(())
 }
 
 impl OperationExecutor for SmtExecutor {
@@ -678,23 +718,9 @@ impl OperationExecutor for PredicateExecutor {
         let kept: Vec<Value> = rows
             .iter()
             .filter(|row| {
-                let value = match field {
-                    Some(f) if f.starts_with('/') => row.pointer(f).and_then(Value::as_f64),
-                    Some(f) => row.get(f).and_then(Value::as_f64),
-                    None => row.as_f64(),
-                };
-                match (value, threshold) {
-                    (Some(x), Some(t)) => match comparator {
-                        ">" => x > t,
-                        ">=" => x >= t,
-                        "<" => x < t,
-                        "<=" => x <= t,
-                        "==" => (x - t).abs() < f64::EPSILON,
-                        "!=" => (x - t).abs() >= f64::EPSILON,
-                        _ => false,
-                    },
-                    _ => false,
-                }
+                row_number(row, field)
+                    .zip(threshold)
+                    .is_some_and(|(x, t)| compares(comparator, x, t))
             })
             .cloned()
             .collect();
@@ -713,6 +739,30 @@ impl OperationExecutor for PredicateExecutor {
         };
         ExecutionReceipt::finalize(op, ExecutorKind::CpuAffordance, cost, output)
             .with_unobserved_cpu()
+    }
+}
+
+/// The number a predicate reads from a row: a JSON pointer when the field
+/// starts with `/`, a top-level key otherwise, or the row itself.
+fn row_number(row: &Value, field: Option<&str>) -> Option<f64> {
+    match field {
+        Some(f) if f.starts_with('/') => row.pointer(f).and_then(Value::as_f64),
+        Some(f) => row.get(f).and_then(Value::as_f64),
+        None => row.as_f64(),
+    }
+}
+
+/// Whether `x` stands in `comparator` to `t`; an unknown comparator keeps
+/// nothing.
+fn compares(comparator: &str, x: f64, t: f64) -> bool {
+    match comparator {
+        ">" => x > t,
+        ">=" => x >= t,
+        "<" => x < t,
+        "<=" => x <= t,
+        "==" => (x - t).abs() < f64::EPSILON,
+        "!=" => (x - t).abs() >= f64::EPSILON,
+        _ => false,
     }
 }
 
@@ -1078,6 +1128,29 @@ pub(crate) fn with_binding_dependencies(mut operations: Vec<Operation>) -> Vec<O
     operations
 }
 
+/// The receipt that answers a resolved step without dispatch, checked in
+/// order: a pre-dispatch refusal, a cached replay, then a refused synthesis
+/// prompt.
+fn settled_before_dispatch(
+    op: &Operation,
+    step: &crate::PlannedOperation,
+    services: &RunServices<'_>,
+) -> Option<ExecutionReceipt> {
+    pre_dispatch_refusal(op, step, services.registry)
+        .or_else(|| replay_selected_cache(op, step, services.planner))
+        .or_else(|| {
+            admit_synthesis_prompt(
+                op,
+                step,
+                &services.planner.config.prompt_policy,
+                &services.planner.runtime.counters,
+            )
+            .map(|refusal| {
+                ExecutionReceipt::prompt_refused(op, step.selected.executor.clone(), &refusal)
+            })
+        })
+}
+
 /// Borrowed runtime services shared by every step of one run.
 struct RunServices<'a> {
     planner: &'a crate::OperationPlanner,
@@ -1108,62 +1181,9 @@ impl RunAccumulator {
         services: &RunServices<'_>,
         ledger: &mut OffloadLedger,
     ) {
-        if let Some(block) = &step.blocked {
-            let receipt =
-                ExecutionReceipt::blocked(&step.operation, step.selected.executor.clone(), block);
-            self.record(receipt, ledger);
-            return;
-        }
-        let op = match prepare_operation_input(
-            step,
-            &self.receipts_by_id,
-            &services.planner.config,
-            ledger,
-        ) {
-            Ok(operation) => operation,
-            Err(error) => {
-                self.resolved_inputs.insert(
-                    step.operation.operation_id.clone(),
-                    step.operation.input_key.clone(),
-                );
-                let receipt = ExecutionReceipt::binding_error(
-                    &step.operation,
-                    step.selected.executor.clone(),
-                    error,
-                );
-                self.record(receipt, ledger);
-                return;
-            }
-        };
-        self.resolved_inputs
-            .insert(op.operation_id.clone(), op.input_key.clone());
-        if let Some(receipt) = pre_dispatch_refusal(&op, step, services.registry) {
-            self.record(receipt, ledger);
-            return;
-        }
-        if let Some(receipt) = replay_selected_cache(&op, step, services.planner) {
-            self.record(receipt, ledger);
-            return;
-        }
-        if let Some(refusal) = admit_synthesis_prompt(
-            &op,
-            step,
-            &services.planner.config.prompt_policy,
-            &services.planner.runtime.counters,
-        ) {
-            let receipt =
-                ExecutionReceipt::prompt_refused(&op, step.selected.executor.clone(), &refusal);
-            self.record(receipt, ledger);
-            return;
-        }
-        let reservation = match reserve_for(services.budget, &op, step) {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                let receipt =
-                    ExecutionReceipt::budget_refused(&op, step.selected.executor.clone(), &error);
-                self.record(receipt, ledger);
-                return;
-            }
+        let (op, reservation) = match self.admit(step, services, ledger) {
+            ControlFlow::Continue(admitted) => admitted,
+            ControlFlow::Break(receipt) => return self.record(receipt, ledger),
         };
         if !op.requires_local_execution()
             && matches!(step.selected.executor, ExecutorKind::Learned { .. })
@@ -1177,6 +1197,65 @@ impl RunAccumulator {
             budget
                 .cancel(reservation)
                 .expect("reservation belongs to this ledger");
+        }
+    }
+
+    /// Settles a step before dispatch when it is blocked, its input does not
+    /// bind, a pre-dispatch check answers it, or the budget refuses it;
+    /// otherwise yields the resolved operation and its budget hold.
+    fn admit(
+        &mut self,
+        step: &crate::PlannedOperation,
+        services: &RunServices<'_>,
+        ledger: &mut OffloadLedger,
+    ) -> ControlFlow<ExecutionReceipt, (Operation, Option<Reservation>)> {
+        if let Some(block) = &step.blocked {
+            return ControlFlow::Break(ExecutionReceipt::blocked(
+                &step.operation,
+                step.selected.executor.clone(),
+                block,
+            ));
+        }
+        let op = self.resolve_input(step, services, ledger)?;
+        if let Some(receipt) = settled_before_dispatch(&op, step, services) {
+            return ControlFlow::Break(receipt);
+        }
+        match reserve_for(services.budget, &op, step) {
+            Ok(reservation) => ControlFlow::Continue((op, reservation)),
+            Err(error) => ControlFlow::Break(ExecutionReceipt::budget_refused(
+                &op,
+                step.selected.executor.clone(),
+                &error,
+            )),
+        }
+    }
+
+    /// Binds the step's input to earlier receipts, recording what it resolved
+    /// to, or the unresolved input beside a binding error.
+    fn resolve_input(
+        &mut self,
+        step: &crate::PlannedOperation,
+        services: &RunServices<'_>,
+        ledger: &mut OffloadLedger,
+    ) -> ControlFlow<ExecutionReceipt, Operation> {
+        match prepare_operation_input(step, &self.receipts_by_id, &services.planner.config, ledger)
+        {
+            Ok(op) => {
+                self.resolved_inputs
+                    .insert(op.operation_id.clone(), op.input_key.clone());
+                ControlFlow::Continue(op)
+            }
+            Err(error) => {
+                self.resolved_inputs.insert(
+                    step.operation.operation_id.clone(),
+                    step.operation.input_key.clone(),
+                );
+                ControlFlow::Break(ExecutionReceipt::binding_error(
+                    &step.operation,
+                    step.selected.executor.clone(),
+                    error,
+                ))
+            }
         }
     }
 
@@ -2186,6 +2265,401 @@ mod tests {
             execute_registered_or_operation_override(&registry, &overridden, &context).is_some()
         );
         assert!(execute_registered_or_operation_override(&registry, &sibling, &context).is_none());
+    }
+
+    fn override_of(
+        solver: Value,
+        fallback: Option<&smt::SmtBackendConfig>,
+    ) -> Result<Option<smt::SmtBackendConfig>, String> {
+        let op = op_with_input(
+            "override",
+            OperationKind::ConstraintCheck,
+            json!({ "claims": [], "solver": solver }),
+        );
+        operation_backend_override(&op, fallback)
+    }
+
+    #[test]
+    fn a_solver_override_is_refused_unless_it_names_only_known_limits() {
+        let fallback = smt::SmtBackendConfig::for_binary(PathBuf::from("z3"), 500, 7);
+        let cases = [
+            (json!("z3"), "solver override must be an object"),
+            (
+                json!({ "binary": "/bin/sh" }),
+                "solver override cannot provide an executable path or process arguments",
+            ),
+            (
+                json!({ "args": ["-x"] }),
+                "solver override cannot provide an executable path or process arguments",
+            ),
+            (
+                json!({ "threads": 4 }),
+                "unsupported solver override field `threads`",
+            ),
+            (
+                json!({ "backend": "yices" }),
+                "solver backend must be `z3` or `cvc5`",
+            ),
+            (
+                json!({ "backend": 3 }),
+                "solver backend must be `z3` or `cvc5`",
+            ),
+            (
+                json!({ "time_limit_ms": 0 }),
+                "solver time_limit_ms must be a positive integer",
+            ),
+            (
+                json!({ "time_limit_ms": "10" }),
+                "solver time_limit_ms must be a positive integer",
+            ),
+            (
+                json!({ "seed": -1 }),
+                "solver seed must be an unsigned integer",
+            ),
+        ];
+        for (solver, reason) in cases {
+            assert_eq!(
+                override_of(solver.clone(), Some(&fallback)),
+                Err(reason.to_string()),
+                "{solver}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_solver_override_only_narrows_the_fallback_it_is_given() {
+        let fallback = smt::SmtBackendConfig::for_binary(PathBuf::from("z3"), 500, 7);
+        let sibling = op_with_input("sibling", OperationKind::ConstraintCheck, json!({}));
+        assert_eq!(
+            operation_backend_override(&sibling, Some(&fallback)),
+            Ok(Some(fallback.clone()))
+        );
+        assert_eq!(operation_backend_override(&sibling, None), Ok(None));
+
+        let narrowed = override_of(json!({ "time_limit_ms": 50, "seed": 3 }), Some(&fallback))
+            .unwrap()
+            .unwrap();
+        assert_eq!((narrowed.time_limit_ms, narrowed.seed), (50, 3));
+        assert_eq!(narrowed.binary, fallback.binary);
+        let capped = override_of(json!({ "time_limit_ms": 5_000 }), Some(&fallback))
+            .unwrap()
+            .unwrap();
+        assert_eq!((capped.time_limit_ms, capped.seed), (500, 7));
+        assert_eq!(override_of(json!({ "seed": 1 }), None), Ok(None));
+        assert_eq!(override_of(json!({}), Some(&fallback)), Ok(Some(fallback)));
+    }
+
+    #[test]
+    fn an_operation_override_executor_needs_a_solver_object_it_can_resolve() {
+        let input = |solver: Option<Value>| {
+            let mut input = json!({ "claims": [{ "claim_id": "truth", "formula": "true" }] });
+            if let Some(solver) = solver {
+                input["solver"] = solver;
+            }
+            op_with_input("override", OperationKind::ConstraintCheck, input)
+        };
+        assert!(SmtExecutor::for_operation_override(&input(None)).is_none());
+        assert!(SmtExecutor::for_operation_override(&input(Some(json!({ "seed": 1 })))).is_none());
+        assert!(SmtExecutor::for_operation_override(&input(Some(json!("z3")))).is_none());
+        assert!(
+            SmtExecutor::for_operation_override(&input(Some(json!({ "backend": "yices" }))))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_unresolvable_override_is_attributed_to_the_held_backend_or_none() {
+        let claims = json!([{ "claim_id": "truth", "formula": "true" }]);
+        let receipt = |binary: &str| {
+            let backend = smt::SmtBackendConfig::for_binary(PathBuf::from(binary), 70, 9);
+            let op = op_with_input(
+                "unresolvable",
+                OperationKind::ConstraintCheck,
+                json!({ "claims": claims, "solver": "z3" }),
+            );
+            SmtExecutor::new(backend).execute(&op, &ExecutionContext::default())
+        };
+        let held = receipt("cvc5");
+        assert_eq!(
+            held.output,
+            json!({
+                "status": "invalid",
+                "formula_hash": stable_hash(json!({ "claims": claims, "solver": "z3" })),
+                "backend": "cvc5",
+                "backend_version": null,
+                "model": null,
+                "core": [],
+                "error": "solver override must be an object",
+                "limits": { "time_limit_ms": 70, "seed": 9, "threads": 1 }
+            })
+        );
+        assert_eq!(held.cost.quality, 0.0);
+        assert_eq!(receipt("solver").output["backend"], "unavailable");
+    }
+
+    #[test]
+    fn a_script_the_executor_cannot_prepare_reports_the_resolved_limits() {
+        let backend = smt::SmtBackendConfig::for_binary(PathBuf::from("z3"), 500, 0);
+        let op = op_with_input(
+            "unprepared",
+            OperationKind::ConstraintCheck,
+            json!({ "script": "(assert true) (check-sat)", "solver": { "time_limit_ms": 40, "seed": 2 } }),
+        );
+        let receipt = SmtExecutor::new(backend).execute(&op, &ExecutionContext::default());
+        assert_eq!(receipt.output["status"], "invalid");
+        assert_eq!(receipt.output["formula_hash"], stable_hash(&op.input_key));
+        assert_eq!(
+            receipt.output["limits"],
+            json!({ "time_limit_ms": 40, "seed": 2, "threads": 1 })
+        );
+    }
+
+    #[test]
+    fn a_dialogue_refusal_is_invalid_unless_the_host_cancelled_meanwhile() {
+        let backend = smt::SmtBackendConfig::for_binary(PathBuf::from("z3"), 0, 4);
+        let input = json!({ "claims": [{ "claim_id": "truth", "formula": "true" }] });
+        let op = op_with_input("refused", OperationKind::ConstraintCheck, input.clone());
+        let executor = SmtExecutor::new(backend);
+        let prepared = smt::prepare_input(&input).unwrap();
+
+        let refused = executor.execute(&op, &ExecutionContext::default());
+        assert_eq!(refused.output["status"], "invalid");
+        assert_eq!(refused.output["formula_hash"], prepared.formula_hash());
+        assert_eq!(refused.output["backend"], "z3");
+        assert!(refused.output["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("time_limit_ms")));
+        assert_eq!(
+            refused.output["limits"],
+            json!({ "time_limit_ms": 0, "seed": 4, "threads": 1 })
+        );
+        assert_eq!(refused.cost.cpu_ms, 1.0);
+
+        let calls = std::cell::Cell::new(0);
+        let late = || {
+            calls.set(calls.get() + 1);
+            (calls.get() > 1).then(|| "host stop".to_string())
+        };
+        let cancelled = executor.execute_controlled(&op, &ExecutionContext::default(), &late);
+        assert_eq!(
+            cancelled.output,
+            json!({ "status": "cancelled", "code": "cancelled", "reason": "host stop" })
+        );
+        let early = executor.execute_controlled(&op, &ExecutionContext::default(), &|| {
+            Some("before start".to_string())
+        });
+        assert_eq!(early.output["reason"], "before start");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scripted_solver_answer_becomes_the_receipt() {
+        let solver = smt::tests::FakeSolver::new("Z3 version 4.13.3", "sat", "()", None);
+        let input = json!({ "claims": [
+            { "claim_id": "a", "formula": "true" },
+            { "claim_id": "b", "formula": "true" }
+        ] });
+        let op = op_with_input("answered", OperationKind::ConstraintCheck, input.clone());
+        let executor = SmtExecutor::new(solver.config(300, 5));
+        let receipt = executor.execute(&op, &ExecutionContext::default());
+        assert_eq!(receipt.output["status"], "sat", "{}", receipt.output);
+        assert_eq!(
+            receipt.output["formula_hash"],
+            smt::prepare_input(&input).unwrap().formula_hash()
+        );
+        assert_eq!(receipt.output["backend"], "z3");
+        assert_eq!(receipt.output["backend_version"], "Z3 version 4.13.3");
+        assert_eq!(receipt.output["core"], json!([]));
+        assert_eq!(
+            receipt.output["limits"],
+            json!({ "time_limit_ms": 300, "seed": 5, "threads": 1 })
+        );
+        assert!(receipt.output.get("error").is_none());
+        assert_eq!(receipt.cost.quality, 1.0);
+        assert_eq!(receipt.cost.cpu_ms, 2.0);
+
+        let unknown = smt::tests::FakeSolver::new(
+            "Z3 version 4.13.3",
+            "unknown",
+            "(:reason-unknown \"incomplete\")",
+            None,
+        );
+        let receipt =
+            SmtExecutor::new(unknown.config(300, 5)).execute(&op, &ExecutionContext::default());
+        assert_eq!(receipt.output["status"], "unknown", "{}", receipt.output);
+        assert_eq!(receipt.cost.quality, 0.0);
+
+        let wedged = smt::tests::FakeSolver::new("Z3 version 4.13.3", "sat", "()", Some("wedge"));
+        let stop = wedged.cancel_after("(check-sat)");
+        let receipt = SmtExecutor::new(wedged.config(5_000, 5)).execute_controlled(
+            &op,
+            &ExecutionContext::default(),
+            &stop,
+        );
+        assert_eq!(
+            receipt.output,
+            json!({ "status": "cancelled", "code": "cancelled", "reason": "host stop" })
+        );
+    }
+
+    #[test]
+    fn graph_executor_needs_a_snapshot_and_a_graph_kind() {
+        let snapshot = GraphSnapshot {
+            version: 1,
+            nodes: vec![
+                NodeRecord::new("a", ["N"], json!({})),
+                NodeRecord::new("b", ["N"], json!({})),
+                NodeRecord::new("c", ["N"], json!({})),
+            ],
+            edges: vec![
+                EdgeRecord::new("ab", "a", "LINKS", "b", json!({})),
+                EdgeRecord::new("bc", "b", "LINKS", "c", json!({})),
+            ],
+        };
+        let ctx = ExecutionContext::with_snapshot(snapshot.clone());
+        let rank = Operation::new("rank", OperationKind::GraphPageRank);
+        let missing = GraphExecutor.execute(&rank, &ExecutionContext::default());
+        assert_eq!(
+            missing,
+            ExecutionReceipt::error(
+                &rank,
+                ExecutorKind::CpuAffordance,
+                "graph executor requires a snapshot in the ExecutionContext",
+            )
+        );
+        let filter = Operation::new("filter", OperationKind::PredicateFilter);
+        assert_eq!(
+            GraphExecutor.execute(&filter, &ctx),
+            ExecutionReceipt::error(
+                &filter,
+                ExecutorKind::CpuAffordance,
+                "graph executor does not support this operation kind",
+            )
+        );
+
+        let community = Operation::new("community", OperationKind::GraphCommunity);
+        let expected = GraphAffordanceEngine::run(&snapshot, GraphAffordanceRequest::Communities);
+        let receipt = GraphExecutor.execute(&community, &ctx);
+        // Community labels are arbitrary between runs; the partition is not.
+        let partition = |payload: &Value| {
+            let mut groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (node, label) in payload["communities"]
+                .as_object()
+                .expect("communities by node")
+            {
+                groups
+                    .entry(label.to_string())
+                    .or_default()
+                    .insert(node.clone());
+            }
+            groups.into_values().collect::<BTreeSet<_>>()
+        };
+        assert_eq!(partition(&receipt.output), partition(&expected.payload));
+        assert_eq!(receipt.output["modularity"], expected.payload["modularity"]);
+        assert_eq!(receipt.cost, expected.cost);
+
+        let path = op_with_input(
+            "path",
+            OperationKind::GraphShortestPath,
+            json!({ "source": "a", "target": "c", "max_depth": 1 }),
+        );
+        let expected = GraphAffordanceEngine::run(
+            &snapshot,
+            GraphAffordanceRequest::ShortestPath {
+                source: "a".to_string(),
+                target: "c".to_string(),
+                max_depth: 1,
+            },
+        );
+        assert_eq!(GraphExecutor.execute(&path, &ctx).output, expected.payload);
+        let defaults = Operation::new("path", OperationKind::GraphShortestPath);
+        let expected = GraphAffordanceEngine::run(
+            &snapshot,
+            GraphAffordanceRequest::ShortestPath {
+                source: String::new(),
+                target: String::new(),
+                max_depth: 8,
+            },
+        );
+        assert_eq!(
+            GraphExecutor.execute(&defaults, &ctx).output,
+            expected.payload
+        );
+        let expected = GraphAffordanceEngine::run(
+            &snapshot,
+            GraphAffordanceRequest::PageRank {
+                damping: 0.85,
+                max_iter: 100,
+                tolerance: 1e-6,
+            },
+        );
+        assert_eq!(GraphExecutor.execute(&rank, &ctx).output, expected.payload);
+    }
+
+    #[test]
+    fn predicate_executor_compares_the_selected_number_of_each_row() {
+        let rows = json!([
+            { "v": 1.0, "nested": { "v": 3 } },
+            { "v": 2.0, "nested": { "v": 2 } },
+            { "v": 3.0, "nested": { "v": 1 } },
+            { "v": "3", "nested": {} },
+            7
+        ]);
+        let kept = |predicate: Value| {
+            let op = op_with_input(
+                "flt",
+                OperationKind::PredicateFilter,
+                json!({ "rows": rows, "predicate": predicate }),
+            );
+            PredicateExecutor
+                .execute(&op, &ExecutionContext::default())
+                .output["kept"]
+                .clone()
+        };
+        let row = |index: usize| rows[index].clone();
+        assert_eq!(
+            kept(json!({ "op": ">", "value": 2, "field": "v" })),
+            json!([row(2)])
+        );
+        assert_eq!(
+            kept(json!({ "op": ">=", "value": 2, "field": "v" })),
+            json!([row(1), row(2)])
+        );
+        assert_eq!(
+            kept(json!({ "op": "<", "value": 2, "field": "v" })),
+            json!([row(0)])
+        );
+        assert_eq!(
+            kept(json!({ "op": "<=", "value": 2, "field": "v" })),
+            json!([row(0), row(1)])
+        );
+        assert_eq!(
+            kept(json!({ "op": "==", "value": 2, "field": "v" })),
+            json!([row(1)])
+        );
+        assert_eq!(
+            kept(json!({ "op": "!=", "value": 2, "field": "v" })),
+            json!([row(0), row(2)])
+        );
+        assert_eq!(
+            kept(json!({ "op": "~", "value": 2, "field": "v" })),
+            json!([])
+        );
+        assert_eq!(kept(json!({ "op": ">", "field": "v" })), json!([]));
+        assert_eq!(
+            kept(json!({ "op": ">", "value": 1, "field": "/nested/v" })),
+            json!([row(0), row(1)])
+        );
+        assert_eq!(kept(json!({ "op": ">", "value": 5 })), json!([row(4)]));
+        assert_eq!(kept(json!({ "value": 5 })), json!([]));
+
+        let op = op_with_input("empty", OperationKind::PredicateFilter, json!({}));
+        let receipt = PredicateExecutor.execute(&op, &ExecutionContext::default());
+        assert_eq!(
+            receipt.output,
+            json!({ "kept": [], "input_count": 0, "output_count": 0 })
+        );
+        assert_eq!(receipt.cost.quality, 1.0);
     }
 
     #[test]

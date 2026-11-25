@@ -171,51 +171,36 @@ impl CorpusAccess {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(tag = "error", content = "detail", rename_all = "snake_case")]
 pub enum CorpusError {
+    #[error("corpus grant does not authorize this run or scope")]
     ScopeDenied,
+    #[error("corpus grant expired")]
     Expired,
+    #[error("corpus snapshot does not match the grant or is absent")]
     StaleSnapshot,
+    #[error("invalid corpus handle")]
     InvalidHandle,
+    #[error("source revision is outside this corpus snapshot")]
     UnknownSource,
+    #[error("file corpus supports whole and byte locators")]
     UnsupportedLocator,
+    #[error("snapshot members must name whole source revisions")]
     SnapshotRequiresWholeSource,
+    #[error("source byte range is outside the revision")]
     InvalidRange,
+    #[error("literal search requires a phrase and source ranges")]
     EmptySearch,
+    #[error("derived source lacks resolvable source lineage")]
     MissingLineage,
+    #[error("corpus {axis} exceeds {maximum}")]
     LimitExceeded { axis: String, maximum: u64 },
+    #[error("corrupt corpus object: {reason}")]
     Corrupt { reason: String },
+    #[error("corpus {operation}: {reason}")]
     Io { operation: String, reason: String },
 }
-
-impl fmt::Display for CorpusError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ScopeDenied => write!(f, "corpus grant does not authorize this run or scope"),
-            Self::Expired => write!(f, "corpus grant expired"),
-            Self::StaleSnapshot => {
-                write!(f, "corpus snapshot does not match the grant or is absent")
-            }
-            Self::InvalidHandle => write!(f, "invalid corpus handle"),
-            Self::UnknownSource => write!(f, "source revision is outside this corpus snapshot"),
-            Self::UnsupportedLocator => write!(f, "file corpus supports whole and byte locators"),
-            Self::SnapshotRequiresWholeSource => {
-                write!(f, "snapshot members must name whole source revisions")
-            }
-            Self::InvalidRange => write!(f, "source byte range is outside the revision"),
-            Self::EmptySearch => write!(f, "literal search requires a phrase and source ranges"),
-            Self::MissingLineage => write!(f, "derived source lacks resolvable source lineage"),
-            Self::LimitExceeded { axis, maximum } => {
-                write!(f, "corpus {axis} exceeds {maximum}")
-            }
-            Self::Corrupt { reason } => write!(f, "corrupt corpus object: {reason}"),
-            Self::Io { operation, reason } => write!(f, "corpus {operation}: {reason}"),
-        }
-    }
-}
-
-impl std::error::Error for CorpusError {}
 
 impl CorpusError {
     fn corrupt(reason: impl Into<String>) -> Self {
@@ -560,27 +545,7 @@ impl FileCorpus {
         let mut matches = Vec::new();
         let mut truncated = false;
         for read in self.read_batch(access, run, handle, sources)? {
-            let origin = match read.source.locator {
-                SourceLocator::Bytes { start, .. } => start,
-                _ => 0, // read_batch only admitted byte ranges and whole sources.
-            };
-            for (offset, window) in read.bytes.windows(phrase.len()).enumerate() {
-                if window != phrase.as_bytes() {
-                    continue;
-                }
-                if matches.len() == limit.get() {
-                    truncated = true;
-                    break;
-                }
-                let start = origin + offset as u64;
-                matches.push(SourceRef {
-                    locator: SourceLocator::Bytes {
-                        start,
-                        end: start + phrase.len() as u64,
-                    },
-                    ..read.source.clone()
-                });
-            }
+            truncated = scan_literal(&read, phrase, limit.get(), &mut matches);
             if truncated {
                 break;
             }
@@ -742,6 +707,275 @@ fn revision_id(hash: impl fmt::LowerHex) -> Result<RevisionId, CorpusError> {
     RevisionId::new(format!("sha256:{hash:x}")).map_err(invalid_identity)
 }
 
+/// Cites each occurrence of `phrase` in one read, up to `limit` matches in
+/// all. Returns true when a further occurrence was left out.
+fn scan_literal(
+    read: &SourceRead,
+    phrase: &str,
+    limit: usize,
+    matches: &mut Vec<SourceRef>,
+) -> bool {
+    let origin = match read.source.locator {
+        SourceLocator::Bytes { start, .. } => start,
+        _ => 0, // read_batch only admitted byte ranges and whole sources.
+    };
+    for (offset, window) in read.bytes.windows(phrase.len()).enumerate() {
+        if window != phrase.as_bytes() {
+            continue;
+        }
+        if matches.len() == limit {
+            return true;
+        }
+        let start = origin + offset as u64;
+        matches.push(SourceRef {
+            locator: SourceLocator::Bytes {
+                start,
+                end: start + phrase.len() as u64,
+            },
+            ..read.source.clone()
+        });
+    }
+    false
+}
+
 fn invalid_identity(error: crate::contracts::ContractError) -> CorpusError {
     CorpusError::corrupt(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        corpus: FileCorpus,
+        run: RunId,
+        access: CorpusAccess,
+        source: SourceRef,
+    }
+
+    fn fixture(body: &[u8]) -> Fixture {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let corpus = FileCorpus::open(temp.path()).expect("open corpus");
+        let source = corpus
+            .publish_source(
+                PublishSource {
+                    id: SourceId::new("report").expect("source id"),
+                    schema: SchemaId::new("test.source.v1").expect("schema id"),
+                    representation: Representation::Text,
+                    extraction_version: RevisionId::new("extract-v1").expect("revision"),
+                    segmentation_version: RevisionId::new("segments-v1").expect("revision"),
+                    sources: vec![],
+                },
+                body,
+            )
+            .expect("publish source");
+        let snapshot = corpus
+            .publish_snapshot(std::slice::from_ref(&source))
+            .expect("publish snapshot");
+        let run = RunId::new("run").expect("run id");
+        let access = corpus
+            .grant(
+                run.clone(),
+                ScopeId::new("scope").expect("scope id"),
+                snapshot,
+                CorpusLimits::default(),
+            )
+            .expect("grant");
+        Fixture {
+            _temp: temp,
+            corpus,
+            run,
+            access,
+            source,
+        }
+    }
+
+    fn bytes(source: &SourceRef, start: u64, end: u64) -> SourceRef {
+        SourceRef {
+            locator: SourceLocator::Bytes { start, end },
+            ..source.clone()
+        }
+    }
+
+    fn find(
+        fixture: &Fixture,
+        sources: &[SourceRef],
+        phrase: &str,
+        limit: usize,
+    ) -> Result<LiteralMatches, CorpusError> {
+        fixture.corpus.find_literal(
+            &fixture.access,
+            &fixture.run,
+            fixture.access.handle(),
+            sources,
+            phrase,
+            NonZeroUsize::new(limit).expect("non-zero limit"),
+        )
+    }
+
+    #[test]
+    fn every_corpus_error_message_is_pinned() {
+        let cases = [
+            (
+                CorpusError::ScopeDenied,
+                "corpus grant does not authorize this run or scope",
+            ),
+            (CorpusError::Expired, "corpus grant expired"),
+            (
+                CorpusError::StaleSnapshot,
+                "corpus snapshot does not match the grant or is absent",
+            ),
+            (CorpusError::InvalidHandle, "invalid corpus handle"),
+            (
+                CorpusError::UnknownSource,
+                "source revision is outside this corpus snapshot",
+            ),
+            (
+                CorpusError::UnsupportedLocator,
+                "file corpus supports whole and byte locators",
+            ),
+            (
+                CorpusError::SnapshotRequiresWholeSource,
+                "snapshot members must name whole source revisions",
+            ),
+            (
+                CorpusError::InvalidRange,
+                "source byte range is outside the revision",
+            ),
+            (
+                CorpusError::EmptySearch,
+                "literal search requires a phrase and source ranges",
+            ),
+            (
+                CorpusError::MissingLineage,
+                "derived source lacks resolvable source lineage",
+            ),
+            (
+                CorpusError::limit("transfer_bytes", 48),
+                "corpus transfer_bytes exceeds 48",
+            ),
+            (
+                CorpusError::corrupt("object digest mismatch"),
+                "corrupt corpus object: object digest mismatch",
+            ),
+            (
+                CorpusError::io(
+                    "read object",
+                    io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+                ),
+                "corpus read object: denied",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+
+    #[test]
+    fn inspect_source_resolves_only_a_granted_whole_source() {
+        let fixture = fixture(b"alpha beta");
+        let inspect = |run: &RunId, source: &SourceRef| {
+            fixture
+                .corpus
+                .inspect_source(&fixture.access, run, fixture.access.handle(), source)
+                .cloned()
+        };
+        let metadata = inspect(&fixture.run, &fixture.source).expect("granted whole source");
+        assert_eq!(metadata.source, fixture.source);
+        assert_eq!(metadata.byte_len, 10);
+        assert_eq!(
+            inspect(&fixture.run, &bytes(&fixture.source, 0, 4)),
+            Err(CorpusError::UnsupportedLocator)
+        );
+        let unknown = SourceRef {
+            id: SourceId::new("absent").expect("source id"),
+            ..fixture.source.clone()
+        };
+        assert_eq!(
+            inspect(&fixture.run, &unknown),
+            Err(CorpusError::UnknownSource)
+        );
+        assert_eq!(
+            inspect(&RunId::new("other").expect("run id"), &fixture.source),
+            Err(CorpusError::ScopeDenied)
+        );
+    }
+
+    #[test]
+    fn find_literal_refuses_an_empty_or_oversized_search() {
+        let fixture = fixture(b"alpha beta");
+        let whole = std::slice::from_ref(&fixture.source);
+        assert_eq!(
+            find(&fixture, &[], "alpha", 1),
+            Err(CorpusError::EmptySearch)
+        );
+        assert_eq!(find(&fixture, whole, "", 1), Err(CorpusError::EmptySearch));
+        let long = "x".repeat(MAX_LITERAL_BYTES + 1);
+        assert_eq!(
+            find(&fixture, whole, &long, 1),
+            Err(CorpusError::limit(
+                "literal_bytes",
+                MAX_LITERAL_BYTES as u64
+            ))
+        );
+        assert!(find(&fixture, whole, &"x".repeat(MAX_LITERAL_BYTES), 1).is_ok());
+        assert_eq!(
+            find(&fixture, whole, "alpha", MAX_LITERAL_MATCHES + 1),
+            Err(CorpusError::limit(
+                "literal_matches",
+                MAX_LITERAL_MATCHES as u64
+            ))
+        );
+        assert!(find(&fixture, whole, "alpha", MAX_LITERAL_MATCHES).is_ok());
+    }
+
+    #[test]
+    fn find_literal_cites_offsets_within_each_requested_range() {
+        let fixture = fixture(b"ab ab ab");
+        let whole = find(&fixture, std::slice::from_ref(&fixture.source), "ab", 3)
+            .expect("whole-source search");
+        assert_eq!(
+            whole.matches,
+            [
+                bytes(&fixture.source, 0, 2),
+                bytes(&fixture.source, 3, 5),
+                bytes(&fixture.source, 6, 8),
+            ]
+        );
+        assert!(!whole.truncated, "exactly the limit is not truncation");
+
+        let ranges = [bytes(&fixture.source, 3, 8), bytes(&fixture.source, 0, 2)];
+        let ranged = find(&fixture, &ranges, "ab", 3).expect("ranged search");
+        assert_eq!(ranged.ranges, ranges);
+        assert_eq!(
+            ranged.matches,
+            [
+                bytes(&fixture.source, 3, 5),
+                bytes(&fixture.source, 6, 8),
+                bytes(&fixture.source, 0, 2),
+            ]
+        );
+        assert!(!ranged.truncated);
+    }
+
+    #[test]
+    fn find_literal_stops_every_range_at_the_match_limit() {
+        let fixture = fixture(b"ab ab ab");
+        let ranges = [bytes(&fixture.source, 0, 5), bytes(&fixture.source, 6, 8)];
+        let first = find(&fixture, &ranges, "ab", 1).expect("limited search");
+        assert_eq!(first.matches, [bytes(&fixture.source, 0, 2)]);
+        assert!(first.truncated);
+
+        let two = find(&fixture, &ranges, "ab", 2).expect("limited search");
+        assert_eq!(
+            two.matches,
+            [bytes(&fixture.source, 0, 2), bytes(&fixture.source, 3, 5)]
+        );
+        assert!(
+            two.truncated,
+            "the next range's hit is the one past the limit"
+        );
+    }
 }

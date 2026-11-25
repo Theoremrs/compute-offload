@@ -19,7 +19,6 @@ mod engine {
 }
 
 use std::collections::BTreeSet;
-use std::fmt;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -155,35 +154,27 @@ pub struct TableResult {
     pub receipt: RevisionId,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(tag = "error", content = "detail", rename_all = "snake_case")]
 pub enum TableQueryError {
+    #[error("the relational profile is unavailable")]
     Unavailable,
+    #[error("invalid table query: {reason}")]
     InvalidRequest { reason: String },
+    #[error("unsupported table schema: {reason}")]
     UnsupportedSchema { reason: String },
+    #[error("invalid or unsupported Arrow IPC file")]
     InvalidArrow,
+    #[error("table {axis} exceeds {maximum}")]
     LimitExceeded { axis: String, maximum: u64 },
+    #[error("DataFusion query failed: {reason}")]
     Backend { reason: String },
+    #[error("the engine returned an invalid table result")]
     InvalidWorkerResult,
+    // Transparent forwards `source` too; `CorpusError` has none, as before.
+    #[error(transparent)]
     Corpus(CorpusError),
 }
-
-impl fmt::Display for TableQueryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unavailable => f.write_str("the relational profile is unavailable"),
-            Self::InvalidRequest { reason } => write!(f, "invalid table query: {reason}"),
-            Self::UnsupportedSchema { reason } => write!(f, "unsupported table schema: {reason}"),
-            Self::InvalidArrow => f.write_str("invalid or unsupported Arrow IPC file"),
-            Self::LimitExceeded { axis, maximum } => write!(f, "table {axis} exceeds {maximum}"),
-            Self::Backend { reason } => write!(f, "DataFusion query failed: {reason}"),
-            Self::InvalidWorkerResult => f.write_str("the engine returned an invalid table result"),
-            Self::Corpus(error) => error.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for TableQueryError {}
 
 impl From<CorpusError> for TableQueryError {
     fn from(error: CorpusError) -> Self {
@@ -346,5 +337,56 @@ fn check_limit(axis: &str, actual: u64, limit: usize) -> Result<(), TableQueryEr
 fn invalid_request(reason: &str) -> TableQueryError {
     TableQueryError::InvalidRequest {
         reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_table_query_error_reads_as_its_fixed_message() {
+        let reason = || "why".to_string();
+        let cases = [
+            (
+                TableQueryError::Unavailable,
+                "the relational profile is unavailable",
+            ),
+            (
+                TableQueryError::InvalidRequest { reason: reason() },
+                "invalid table query: why",
+            ),
+            (
+                TableQueryError::UnsupportedSchema { reason: reason() },
+                "unsupported table schema: why",
+            ),
+            (
+                TableQueryError::InvalidArrow,
+                "invalid or unsupported Arrow IPC file",
+            ),
+            (
+                TableQueryError::LimitExceeded {
+                    axis: "input_rows".into(),
+                    maximum: 4096,
+                },
+                "table input_rows exceeds 4096",
+            ),
+            (
+                TableQueryError::Backend { reason: reason() },
+                "DataFusion query failed: why",
+            ),
+            (
+                TableQueryError::InvalidWorkerResult,
+                "the engine returned an invalid table result",
+            ),
+            (
+                TableQueryError::from(CorpusError::Expired),
+                "corpus grant expired",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
     }
 }

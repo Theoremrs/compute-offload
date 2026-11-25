@@ -99,23 +99,14 @@ use super::{
 /// both halves here are `Eq` and `Deserialize`: nothing in the overlap refusal
 /// carries a floating-point diagnostic, so the refusal stays comparable and
 /// portable the way the store's own taxonomy is.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(tag = "code", content = "detail", rename_all = "snake_case")]
 pub enum OverlapCheckpointError {
+    #[error(transparent)]
     Checkpoint(CheckpointError),
+    #[error(transparent)]
     Overlap(OverlapError),
 }
-
-impl fmt::Display for OverlapCheckpointError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Checkpoint(error) => error.fmt(f),
-            Self::Overlap(error) => error.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for OverlapCheckpointError {}
 
 impl From<CheckpointError> for OverlapCheckpointError {
     fn from(error: CheckpointError) -> Self {
@@ -232,13 +223,7 @@ pub(crate) fn advance(
     request_state: &str,
     limit: NonZeroUsize,
 ) -> Result<(Option<String>, OverlapProgress), OverlapError> {
-    let mut state = decode_state(request_state).map_err(OverlapError::State)?;
-    if state.pending_operation_ids.is_empty() || state.frontier_operations.is_empty() {
-        // A frontier recorded before overlap provenance existed cannot be told
-        // apart from a plan an append grew, so it gets no early work at all.
-        return Err(OverlapError::NotOverlappable);
-    }
-    let budget = restore_budget(&mut state).map_err(OverlapError::State)?;
+    let (mut state, budget) = overlappable_state(request_state)?;
 
     // Services belong to the run, not to the caller: no host executor, no live
     // cache, no learned runtime. The caller-supplied registry and planner never
@@ -257,25 +242,13 @@ pub(crate) fn advance(
     let mut receipts = Vec::new();
     let mut deferred = Vec::new();
     for candidate in candidates {
-        let Candidate {
-            index,
-            operation_id,
-            deferred: reason,
-        } = candidate;
-        if let Some(reason) = reason {
-            deferred.push(DeferredWork {
-                operation_id,
-                reason,
-            });
-            continue;
-        }
-        if receipts.len() == limit.get() {
-            deferred.push(DeferredWork {
-                operation_id,
-                reason: DeferredReason::LimitReached,
-            });
-            continue;
-        }
+        let index = match admitted(candidate, receipts.len(), limit) {
+            Ok(index) => index,
+            Err(work) => {
+                deferred.push(work);
+                continue;
+            }
+        };
         let committed = state.receipts.len();
         match dispatch_ready_step(
             &mut state,
@@ -305,27 +278,78 @@ pub(crate) fn advance(
             }
         }
     }
+    Ok(commit_progress(state, budget.as_ref(), receipts, deferred))
+}
 
-    let budget = budget.as_ref().map(BudgetLedger::snapshot);
+/// Decode a frontier that recorded overlap provenance, with its budget.
+fn overlappable_state(
+    request_state: &str,
+) -> Result<(ResumeState, Option<BudgetLedger>), OverlapError> {
+    let mut state = decode_state(request_state).map_err(OverlapError::State)?;
+    if state.pending_operation_ids.is_empty() || state.frontier_operations.is_empty() {
+        // A frontier recorded before overlap provenance existed cannot be told
+        // apart from a plan an append grew, so it gets no early work at all.
+        return Err(OverlapError::NotOverlappable);
+    }
+    let budget = restore_budget(&mut state).map_err(OverlapError::State)?;
+    Ok((state, budget))
+}
+
+/// The plan index of a candidate this call may still dispatch, or why it
+/// waits: its own reason, or the call's limit once `dispatched` reaches it.
+fn admitted(
+    candidate: Candidate,
+    dispatched: usize,
+    limit: NonZeroUsize,
+) -> Result<usize, DeferredWork> {
+    let Candidate {
+        index,
+        operation_id,
+        deferred,
+    } = candidate;
+    if let Some(reason) = deferred {
+        return Err(DeferredWork {
+            operation_id,
+            reason,
+        });
+    }
+    if dispatched == limit.get() {
+        return Err(DeferredWork {
+            operation_id,
+            reason: DeferredReason::LimitReached,
+        });
+    }
+    Ok(index)
+}
+
+/// What the call committed, and the state to commit when it recorded
+/// anything. The receipts, resolved inputs and ledger the loop appended are
+/// the only run state that changed, alongside the budget the holds
+/// reconciled into.
+fn commit_progress(
+    mut state: ResumeState,
+    budget: Option<&BudgetLedger>,
+    receipts: Vec<ExecutionReceipt>,
+    deferred: Vec<DeferredWork>,
+) -> (Option<String>, OverlapProgress) {
+    let budget = budget.map(BudgetLedger::snapshot);
     if receipts.is_empty() {
-        return Ok((
+        return (
             None,
             OverlapProgress {
                 budget,
                 receipts,
                 deferred,
             },
-        ));
+        );
     }
     let progress = OverlapProgress {
         budget: budget.clone(),
         receipts,
         deferred,
     };
-    // The receipts, resolved inputs and ledger the loop appended are the only
-    // run state that changed, alongside the budget the holds reconciled into.
     state.budget = budget;
-    Ok((Some(encode_state(&state)), progress))
+    (Some(encode_state(&state)), progress)
 }
 
 /// Classify every operation the frontier holds that is ready against `receipts`,
@@ -385,6 +409,24 @@ fn candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_store_wrapped_refusal_reads_as_its_source() {
+        let cases = [
+            (
+                OverlapCheckpointError::Checkpoint(CheckpointError::Stale),
+                CheckpointError::Stale.to_string(),
+            ),
+            (
+                OverlapCheckpointError::Overlap(OverlapError::NotOverlappable),
+                OverlapError::NotOverlappable.to_string(),
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
 
     /// The kinds a shipped recomputation arm must cover, and the ones it must
     /// never reach. A new operation kind that is pure in-process work has to join

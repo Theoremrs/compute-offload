@@ -222,69 +222,113 @@ impl WireReceipt {
             side,
             reason: reason.into(),
         };
-        let output = self.output;
-        // The embedded executor omitted the template on errors and used
-        // `invalid` even for adapter failures. Accept only its Aries error form.
-        let legacy_error = output.template.is_none()
-            && output.status == Status::Invalid
-            && output.solver_fidelity.is_none()
-            && output
-                .backend
-                .as_ref()
-                .is_some_and(|backend| backend.id == "aries")
-            && output.error.is_some();
-        if self.kind != OperationKind::ConstraintOptimize
-            || (output.template.as_deref() != Some("temporal") && !legacy_error)
-        {
+        if !self.is_temporal() {
             return Err(malformed("expected a temporal constraint receipt"));
         }
-        if legacy_error {
-            observation.termination = output
-                .error
-                .as_ref()
-                .map(|error| SolverFidelity::for_error(error.code).termination);
+        let output = self.output;
+        observation.termination = output.legacy_termination().or(observation.termination);
+        if !output.fidelity_matches_status() {
+            return Err(malformed(
+                "solver fidelity does not match the temporal status",
+            ));
         }
-
         let status = output.status;
-        let has_candidate = matches!(status, Status::Optimal | Status::Feasible);
-        if let Some(fidelity) = output.solver_fidelity {
-            let expected = SolverFidelity::searched(
-                fidelity.termination,
-                has_candidate,
-                fidelity.residuals,
-                fidelity.certificate,
-                ObjectiveUnit::RelativeTime,
-            );
-            if fidelity != expected || fidelity.status_word() != status.word() {
-                return Err(malformed(
-                    "solver fidelity does not match the temporal status",
-                ));
-            }
-        }
-        let incumbent = output.incumbent.and_then(|solution| solution.tasks);
-        let schedule = match (status, output.solution.tasks, incumbent, output.objective) {
-            (Status::Optimal | Status::Feasible, Some(assignments), None, Some(objective))
-            | (Status::Feasible, None, Some(assignments), Some(objective))
-                if output.error.is_none() =>
-            {
-                validate_schedule(problem, &assignments, objective.makespan)
+        let schedule = match output.offer() {
+            Offer::Schedule(schedule) => {
+                validate_schedule(problem, &schedule.assignments, schedule.makespan)
                     .map_err(|error| Divergence::Invalid { side, error })?;
-                Some(Schedule {
-                    assignments,
-                    makespan: objective.makespan,
-                })
+                Some(schedule)
             }
-            (Status::Infeasible, None, None, None) if output.error.is_none() => None,
-            (Status::Unknown | Status::Invalid | Status::Unavailable, None, None, None) => {
-                return Ok(None);
-            }
-            _ => {
+            Offer::NoSchedule => None,
+            Offer::NoVerdict => return Ok(None),
+            Offer::Contradictory => {
                 return Err(malformed(
                     "schedule payload does not match the temporal status",
                 ))
             }
         };
         Ok(Some(ComparableResult { status, schedule }))
+    }
+}
+
+impl WireReceipt {
+    /// A temporal `constraint_optimize` receipt, or the legacy embedded Aries
+    /// error, which omitted the template.
+    fn is_temporal(&self) -> bool {
+        self.kind == OperationKind::ConstraintOptimize
+            && (self.output.template.as_deref() == Some("temporal")
+                || self.output.legacy_termination().is_some())
+    }
+}
+
+/// What a well-formed receipt's payload offers for comparison.
+enum Offer {
+    /// A schedule, not yet validated against the problem.
+    Schedule(Schedule),
+    /// A verdict with no schedule: `infeasible`.
+    NoSchedule,
+    /// No verdict to compare: unresolved, refused or failed.
+    NoVerdict,
+    /// The payload contradicts the status word.
+    Contradictory,
+}
+
+impl WireOutput {
+    /// The embedded executor omitted the template on errors and used
+    /// `invalid` even for adapter failures. Accept only its Aries error form,
+    /// and report the termination its error code implies.
+    fn legacy_termination(&self) -> Option<SolverTermination> {
+        let legacy = self.template.is_none()
+            && self.status == Status::Invalid
+            && self.solver_fidelity.is_none()
+            && self
+                .backend
+                .as_ref()
+                .is_some_and(|backend| backend.id == "aries");
+        self.error
+            .as_ref()
+            .filter(|_| legacy)
+            .map(|error| SolverFidelity::for_error(error.code).termination)
+    }
+
+    /// Absent fidelity (older pins) is accepted; present fidelity must be
+    /// exactly the temporal projection of this status.
+    fn fidelity_matches_status(&self) -> bool {
+        self.solver_fidelity.is_none_or(|fidelity| {
+            let has_candidate = matches!(self.status, Status::Optimal | Status::Feasible);
+            fidelity
+                == SolverFidelity::searched(
+                    fidelity.termination,
+                    has_candidate,
+                    fidelity.residuals,
+                    fidelity.certificate,
+                    ObjectiveUnit::RelativeTime,
+                )
+                && fidelity.status_word() == self.status.word()
+        })
+    }
+
+    /// A searched schedule sits under `solution`, or, for a feasible
+    /// limit-stopped run, under `incumbent`; never both.
+    fn offer(self) -> Offer {
+        let incumbent = self.incumbent.and_then(|solution| solution.tasks);
+        let clean = self.error.is_none();
+        match (self.status, self.solution.tasks, incumbent, self.objective) {
+            (Status::Optimal | Status::Feasible, Some(assignments), None, Some(objective))
+            | (Status::Feasible, None, Some(assignments), Some(objective))
+                if clean =>
+            {
+                Offer::Schedule(Schedule {
+                    assignments,
+                    makespan: objective.makespan,
+                })
+            }
+            (Status::Infeasible, None, None, None) if clean => Offer::NoSchedule,
+            (Status::Unknown | Status::Invalid | Status::Unavailable, None, None, None) => {
+                Offer::NoVerdict
+            }
+            _ => Offer::Contradictory,
+        }
     }
 }
 

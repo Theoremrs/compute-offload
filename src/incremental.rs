@@ -170,6 +170,9 @@ impl From<NodeId> for String {
 /// A conclusion's identity is the pair itself, never a position in a collection.
 pub type Pair = (NodeId, NodeId);
 
+/// The conclusions one retraction deleted, each with the supports it held.
+type DeletedRegion = BTreeMap<Pair, BTreeSet<Support>>;
+
 /// One change to the base relation, under a stable fact identity. A row the view already
 /// holds, or already lacks, moves nothing; see [`Applied::unchanged`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -468,46 +471,31 @@ pub enum Snapshot {
     Superseded { requested: u64, frontier: u64 },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "error", content = "detail", rename_all = "snake_case")]
 pub enum ViewError {
     /// The requested program is not the pinned one, so its semantics are unadvertised.
+    #[error("unsupported semantics: {reason}")]
     UnsupportedSemantics { reason: String },
     /// The delivery asks for more than admission allows. Unlike [`UpdateOutcome::Incomplete`],
     /// nothing was attempted: the revision is refused before it can touch state and stays
     /// available for an honest retry.
+    #[error("view {axis} exceeds {maximum}")]
     LimitExceeded { axis: String, maximum: u64 },
     /// One update identity carried two payloads, two identities claimed one revision slot, or a
     /// delivery reuses a committed slot.
+    #[error("revision {slot} is already claimed by {claimed}")]
     UpdateIdentityConflict { slot: u64, claimed: UpdateId },
     /// A change names a row the view does not hold.
+    #[error("unknown base fact {fact}")]
     UnknownFact { fact: FactId },
     /// An insert reuses a live identity for different endpoints, which a `Correct` expresses.
+    #[error("base fact {fact} already holds different endpoints")]
     FactIdentityConflict { fact: FactId },
     /// A context handle named a conclusion the view does not derive.
+    #[error("no derived conclusion {src} to {dst} to cite")]
     UnknownPath { src: NodeId, dst: NodeId },
 }
-
-impl fmt::Display for ViewError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnsupportedSemantics { reason } => write!(f, "unsupported semantics: {reason}"),
-            Self::LimitExceeded { axis, maximum } => write!(f, "view {axis} exceeds {maximum}"),
-            Self::UpdateIdentityConflict { slot, claimed } => {
-                write!(f, "revision {slot} is already claimed by {claimed}")
-            }
-            Self::UnknownFact { fact } => write!(f, "unknown base fact {fact}"),
-            Self::FactIdentityConflict { fact } => {
-                write!(f, "base fact {fact} already holds different endpoints")
-            }
-            Self::UnknownPath { src, dst } => {
-                write!(f, "no derived conclusion {src} to {dst} to cite")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ViewError {}
 
 impl ViewError {
     fn limit(axis: &str, maximum: u64) -> Self {
@@ -1203,76 +1191,103 @@ impl IncrementalView {
     ) -> Result<(), Attempt> {
         match change {
             Change::Insert { fact, src, dst } => {
-                let key = (src.clone(), dst.clone());
-                delta.visited.insert(fact.clone());
-                if let Some(existing) = self.state.base.get(fact) {
-                    if *existing == key {
-                        delta.unchanged.push(fact.clone());
-                        return Ok(());
-                    }
-                    return Err(Attempt::Bad(ViewError::FactIdentityConflict {
-                        fact: fact.clone(),
-                    }));
-                }
-                if self.state.base.len() + 1 > self.budgets.max_base_facts {
-                    return Err(Attempt::Over(IncompleteReason::BaseCeiling {
-                        limit: self.budgets.max_base_facts,
-                    }));
-                }
-                self.state.base.insert(fact.clone(), key.clone());
-                self.state
-                    .edges_into
-                    .entry(dst.clone())
-                    .or_default()
-                    .insert((src.clone(), fact.clone()));
-                delta.base.push(change.clone());
-                queue.push_back(Event::Edge(fact.clone(), key));
-                Ok(())
+                self.insert_fact(change, (fact, src, dst), delta, queue)
             }
-            Change::Retract { fact } => {
-                delta.visited.insert(fact.clone());
-                let Some(key) = self.state.base.remove(fact) else {
-                    delta.unchanged.push(fact.clone());
-                    return Ok(());
-                };
-                if let Some(rows) = self.state.edges_into.get_mut(&key.1) {
-                    rows.remove(&(key.0.clone(), fact.clone()));
-                    if rows.is_empty() {
-                        self.state.edges_into.remove(&key.1);
-                    }
-                }
-                delta.base.push(change.clone());
-                let citing = self.state.by_fact.remove(fact).unwrap_or_default();
-                self.redrop_region(citing, delta)
-            }
+            Change::Retract { fact } => self.retract_fact(change, fact, delta),
             Change::Correct { fact, src, dst } => {
-                let Some(from) = self.state.base.get(fact).cloned() else {
-                    return Err(Attempt::Bad(ViewError::UnknownFact { fact: fact.clone() }));
-                };
-                delta.visited.insert(fact.clone());
-                if from == (src.clone(), dst.clone()) {
-                    // The correction restates what the row already holds, so no support is
-                    // disturbed.
-                    delta.unchanged.push(fact.clone());
-                    return Ok(());
-                }
-                self.step(&Change::Retract { fact: fact.clone() }, delta, queue)?;
-                self.step(
-                    &Change::Insert {
-                        fact: fact.clone(),
-                        src: src.clone(),
-                        dst: dst.clone(),
-                    },
-                    delta,
-                    queue,
-                )?;
-                // One move of one row, not two host-visible edits.
-                delta.base.retain(|entry| entry.fact() != fact);
-                delta.unchanged.retain(|id| id != fact);
-                delta.base.push(change.clone());
-                Ok(())
+                self.correct_fact(change, (fact, src, dst), delta, queue)
             }
         }
+    }
+
+    fn insert_fact(
+        &mut self,
+        change: &Change,
+        (fact, src, dst): (&FactId, &NodeId, &NodeId),
+        delta: &mut Delta,
+        queue: &mut VecDeque<Event>,
+    ) -> Result<(), Attempt> {
+        let key = (src.clone(), dst.clone());
+        delta.visited.insert(fact.clone());
+        if let Some(existing) = self.state.base.get(fact) {
+            if *existing == key {
+                delta.unchanged.push(fact.clone());
+                return Ok(());
+            }
+            return Err(Attempt::Bad(ViewError::FactIdentityConflict {
+                fact: fact.clone(),
+            }));
+        }
+        if self.state.base.len() + 1 > self.budgets.max_base_facts {
+            return Err(Attempt::Over(IncompleteReason::BaseCeiling {
+                limit: self.budgets.max_base_facts,
+            }));
+        }
+        self.state.base.insert(fact.clone(), key.clone());
+        self.state
+            .edges_into
+            .entry(dst.clone())
+            .or_default()
+            .insert((src.clone(), fact.clone()));
+        delta.base.push(change.clone());
+        queue.push_back(Event::Edge(fact.clone(), key));
+        Ok(())
+    }
+
+    fn retract_fact(
+        &mut self,
+        change: &Change,
+        fact: &FactId,
+        delta: &mut Delta,
+    ) -> Result<(), Attempt> {
+        delta.visited.insert(fact.clone());
+        let Some(key) = self.state.base.remove(fact) else {
+            delta.unchanged.push(fact.clone());
+            return Ok(());
+        };
+        if let Some(rows) = self.state.edges_into.get_mut(&key.1) {
+            rows.remove(&(key.0.clone(), fact.clone()));
+            if rows.is_empty() {
+                self.state.edges_into.remove(&key.1);
+            }
+        }
+        delta.base.push(change.clone());
+        let citing = self.state.by_fact.remove(fact).unwrap_or_default();
+        self.redrop_region(citing, delta)
+    }
+
+    fn correct_fact(
+        &mut self,
+        change: &Change,
+        (fact, src, dst): (&FactId, &NodeId, &NodeId),
+        delta: &mut Delta,
+        queue: &mut VecDeque<Event>,
+    ) -> Result<(), Attempt> {
+        let Some(from) = self.state.base.get(fact).cloned() else {
+            return Err(Attempt::Bad(ViewError::UnknownFact { fact: fact.clone() }));
+        };
+        delta.visited.insert(fact.clone());
+        if from == (src.clone(), dst.clone()) {
+            // The correction restates what the row already holds, so no support is
+            // disturbed.
+            delta.unchanged.push(fact.clone());
+            return Ok(());
+        }
+        self.step(&Change::Retract { fact: fact.clone() }, delta, queue)?;
+        self.step(
+            &Change::Insert {
+                fact: fact.clone(),
+                src: src.clone(),
+                dst: dst.clone(),
+            },
+            delta,
+            queue,
+        )?;
+        // One move of one row, not two host-visible edits.
+        delta.base.retain(|entry| entry.fact() != fact);
+        delta.unchanged.retain(|id| id != fact);
+        delta.base.push(change.clone());
+        Ok(())
     }
 
     /// Record one support of one conclusion. Adding a support never removes work: the
@@ -1372,7 +1387,28 @@ impl IncrementalView {
         citing: BTreeSet<(Pair, Support)>,
         delta: &mut Delta,
     ) -> Result<(), Attempt> {
-        let mut region: BTreeMap<Pair, BTreeSet<Support>> = BTreeMap::new();
+        let region = self.delete_region(citing, delta)?;
+        self.rederive_region(&region, delta)?;
+        // A region member the re-derivation could not restore is genuinely gone, so the context
+        // that cited it is invalidated with it. One that came back keeps its handles.
+        for key in region.keys() {
+            if !self.state.paths.contains_key(key) {
+                if let Some(receipts) = self.state.context.remove(key) {
+                    delta.invalidated.extend(receipts);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete every conclusion citing the retracted row, closed under the program's join, and
+    /// return each with the supports it held.
+    fn delete_region(
+        &mut self,
+        citing: BTreeSet<(Pair, Support)>,
+        delta: &mut Delta,
+    ) -> Result<DeletedRegion, Attempt> {
+        let mut region = DeletedRegion::new();
         let mut seeds: VecDeque<Pair> = citing.iter().map(|(key, _)| key.clone()).collect();
         while let Some(key) = seeds.pop_front() {
             if region.contains_key(&key) {
@@ -1391,47 +1427,53 @@ impl IncrementalView {
                 delta.charge(self.budgets.max_work_per_revision)?;
                 self.unlink(&key, support);
             }
-            if let Some(targets) = self.state.paths_out_of.get_mut(&key.0) {
-                targets.remove(&key.1);
-                if targets.is_empty() {
-                    self.state.paths_out_of.remove(&key.0);
-                }
-            }
+            self.forget_conclusion(&key);
             seeds.extend(dependents.into_iter().map(|(dependent, _)| dependent));
             region.insert(key, supports);
         }
-        // Re-derive the region. A recorded support is usable again only when its own premises
-        // still hold: a base row that survived, or a path premise the view derives again. The
-        // region members deleted above are absent from `paths`, so a cycle-internal justification
-        // cannot be re-adopted until the premise that supplies it has itself been re-derived.
+        Ok(region)
+    }
+
+    /// Drop a deleted conclusion from the out-of index.
+    fn forget_conclusion(&mut self, key: &Pair) {
+        if let Some(targets) = self.state.paths_out_of.get_mut(&key.0) {
+            targets.remove(&key.1);
+            if targets.is_empty() {
+                self.state.paths_out_of.remove(&key.0);
+            }
+        }
+    }
+
+    /// Re-derive the region. A recorded support is usable again only when its own premises
+    /// still hold: a base row that survived, or a path premise the view derives again. The
+    /// region members deleted above are absent from `paths`, so a cycle-internal justification
+    /// cannot be re-adopted until the premise that supplies it has itself been re-derived.
+    fn rederive_region(
+        &mut self,
+        region: &DeletedRegion,
+        delta: &mut Delta,
+    ) -> Result<(), Attempt> {
         let mut queue: VecDeque<Event> = VecDeque::new();
         for (key, support) in region
             .iter()
             .flat_map(|(key, supports)| supports.iter().map(move |support| (key, support)))
         {
             delta.charge(self.budgets.max_work_per_revision)?;
-            let usable = match support {
-                Support::Fact { fact } => self.state.base.contains_key(fact),
-                Support::Join { via, edge } => {
-                    let premise = (via.clone(), key.1.clone());
-                    self.state.base.contains_key(edge) && self.state.paths.contains_key(&premise)
-                }
-            };
-            if usable {
+            if self.support_usable(key, support) {
                 self.add_support(key.clone(), support.clone(), delta, &mut queue)?;
             }
         }
-        self.saturate(delta, &mut queue)?;
-        // A region member the re-derivation could not restore is genuinely gone, so the context
-        // that cited it is invalidated with it. One that came back keeps its handles.
-        for key in region.keys() {
-            if !self.state.paths.contains_key(key) {
-                if let Some(receipts) = self.state.context.remove(key) {
-                    delta.invalidated.extend(receipts);
-                }
+        self.saturate(delta, &mut queue)
+    }
+
+    fn support_usable(&self, key: &Pair, support: &Support) -> bool {
+        match support {
+            Support::Fact { fact } => self.state.base.contains_key(fact),
+            Support::Join { via, edge } => {
+                let premise = (via.clone(), key.1.clone());
+                self.state.base.contains_key(edge) && self.state.paths.contains_key(&premise)
             }
         }
-        Ok(())
     }
 
     fn unlink(&mut self, key: &Pair, support: &Support) {
@@ -1585,5 +1627,50 @@ impl IncrementalView {
                         == Some(&(src.clone(), dst.clone())))),
             "the edge index drifted from the base snapshot"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_view_error_reads_as_its_fixed_message() {
+        let fact = FactId::new("row-1").expect("valid fact id");
+        let cases = [
+            (
+                ViewError::UnsupportedSemantics {
+                    reason: "not pinned".into(),
+                },
+                "unsupported semantics: not pinned",
+            ),
+            (ViewError::limit("changes", 8), "view changes exceeds 8"),
+            (
+                ViewError::UpdateIdentityConflict {
+                    slot: 3,
+                    claimed: UpdateId::new("update-1").expect("valid update id"),
+                },
+                "revision 3 is already claimed by update-1",
+            ),
+            (
+                ViewError::UnknownFact { fact: fact.clone() },
+                "unknown base fact row-1",
+            ),
+            (
+                ViewError::FactIdentityConflict { fact },
+                "base fact row-1 already holds different endpoints",
+            ),
+            (
+                ViewError::UnknownPath {
+                    src: NodeId::new("a").expect("valid node"),
+                    dst: NodeId::new("b").expect("valid node"),
+                },
+                "no derived conclusion a to b to cite",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
     }
 }

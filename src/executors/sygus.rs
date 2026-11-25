@@ -610,35 +610,17 @@ fn accept_candidate(
 /// Why a host capability cannot be installed. This is a deployment diagnosis,
 /// never a solver outcome: a missing or broken cvc5 is not reported as a
 /// limitation of the posed problem.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum CapabilityError {
+    #[error("the cvc5 executable must be an absolute path the host trusts")]
     RelativeBinary,
+    #[error("the cvc5 deployment revision must be a real digest of the installed build")]
     UnsetDeploymentRevision,
+    #[error("the source revision must be a real digest of the interpretation problems name")]
     UnsetSourceRevision,
+    #[error("cvc5 deployment: {0}")]
     Connect(SynthesisError),
 }
-
-impl fmt::Display for CapabilityError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::RelativeBinary => write!(
-                formatter,
-                "the cvc5 executable must be an absolute path the host trusts"
-            ),
-            Self::UnsetDeploymentRevision => write!(
-                formatter,
-                "the cvc5 deployment revision must be a real digest of the installed build"
-            ),
-            Self::UnsetSourceRevision => write!(
-                formatter,
-                "the source revision must be a real digest of the interpretation problems name"
-            ),
-            Self::Connect(error) => write!(formatter, "cvc5 deployment: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for CapabilityError {}
 
 /// The host's one-time attestation of an installed cvc5 deployment. Operation
 /// data never names a binary, arguments, or either revision: the host supplies
@@ -719,6 +701,30 @@ impl WireProfile {
 struct WireAffine {
     scale: String,
     offset: String,
+}
+
+/// The closed interval `lower..=upper`, refused when it is empty.
+fn admitted_interval(lower: &str, upper: &str) -> Result<(i64, i64), String> {
+    let lower = canonical_integer(lower).map_err(|error| format!("lower: {error}"))?;
+    let upper = canonical_integer(upper).map_err(|error| format!("upper: {error}"))?;
+    if lower > upper {
+        return Err(format!("the interval {lower}..={upper} is empty"));
+    }
+    Ok((lower, upper))
+}
+
+/// The requested search deadline. An absent deadline is the profile ceiling,
+/// the same bound the planner already reserved.
+fn admitted_search_timeout(milliseconds: Option<u64>) -> Result<Duration, String> {
+    match milliseconds {
+        Some(milliseconds) if (1..=MAX_SEARCH_MS).contains(&milliseconds) => {
+            Ok(Duration::from_millis(milliseconds))
+        }
+        Some(other) => Err(format!(
+            "search_timeout_ms must be in 1..={MAX_SEARCH_MS}, got {other}"
+        )),
+        None => Ok(MAX_SEARCH),
+    }
 }
 
 /// One request that passed wire admission, in the typed form the engine boundary
@@ -845,28 +851,12 @@ impl SynthesisExecutor {
             offset: canonical_integer(&wire.specification.offset)
                 .map_err(|error| format!("specification.offset: {error}"))?,
         };
-        let lower = canonical_integer(&wire.lower).map_err(|error| format!("lower: {error}"))?;
-        let upper = canonical_integer(&wire.upper).map_err(|error| format!("upper: {error}"))?;
-        if lower > upper {
-            return Err(format!("the interval {lower}..={upper} is empty"));
-        }
+        let (lower, upper) = admitted_interval(&wire.lower, &wire.upper)?;
         let grammar = wire.grammar.into_iter().collect::<BTreeSet<_>>();
         if grammar.is_empty() {
             return Err("the grammar must admit at least one term".to_string());
         }
-        let search_timeout = match wire.search_timeout_ms {
-            Some(milliseconds) if (1..=MAX_SEARCH_MS).contains(&milliseconds) => {
-                Duration::from_millis(milliseconds)
-            }
-            Some(other) => {
-                return Err(format!(
-                    "search_timeout_ms must be in 1..={MAX_SEARCH_MS}, got {other}"
-                ))
-            }
-            // An absent deadline is the profile ceiling, the same bound the
-            // planner already reserved.
-            None => MAX_SEARCH,
-        };
+        let search_timeout = admitted_search_timeout(wire.search_timeout_ms)?;
         Ok(Admitted {
             profile: wire.profile.canonical(),
             problem: SynthesisProblem {

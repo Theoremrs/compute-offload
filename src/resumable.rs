@@ -566,41 +566,14 @@ fn synthesis_receipt(
     operation_id: &str,
     result: SynthesisResult,
 ) -> Result<ExecutionReceipt, ResumeError> {
-    crate::budget::validate_estimate(result.cost).map_err(|error| {
-        ResumeError::InvalidTelemetry {
-            operation_id: operation_id.to_string(),
-            reason: error.to_string(),
-        }
-    })?;
-    crate::contracts::UnitInterval::try_from(result.cost.quality).map_err(|error| {
-        ResumeError::InvalidTelemetry {
-            operation_id: operation_id.to_string(),
-            reason: error.to_string(),
-        }
-    })?;
-    let reports = match result.raw_confidence {
-        Some(raw_confidence) => vec![crate::contracts::QualityEvidence::RawConfidence {
-            value: crate::contracts::UnitInterval::try_from(raw_confidence).map_err(|error| {
-                ResumeError::InvalidTelemetry {
-                    operation_id: operation_id.to_string(),
-                    reason: error.to_string(),
-                }
-            })?,
-        }],
-        None => Vec::new(),
-    };
+    let reports = telemetry_reports(operation_id, &result)?;
     let step = state
         .plan
         .steps
         .iter()
         .find(|step| step.operation.operation_id == operation_id)
         .expect("pending operation belongs to plan");
-    validate_synthesis_output(&step.operation, &result.output).map_err(|reason| {
-        ResumeError::InvalidOutput {
-            operation_id: operation_id.to_string(),
-            reason,
-        }
-    })?;
+    check_synthesis_output(&step.operation, &result.output)?;
     let executor = match step.selected.executor {
         ExecutorKind::ExpensiveModel => ExecutorKind::ExpensiveModel,
         _ => ExecutorKind::CheapModel,
@@ -617,7 +590,44 @@ fn synthesis_receipt(
         result.output,
     )
     .with_quality_reports(reports);
-    let receipt = admit_quality(&step.operation, receipt);
+    refuse_quality_block(operation_id, admit_quality(&step.operation, receipt))
+}
+
+/// Refuse a reply whose cost or confidence is not valid telemetry, returning
+/// its raw confidence as a typed report.
+fn telemetry_reports(
+    operation_id: &str,
+    result: &SynthesisResult,
+) -> Result<Vec<crate::contracts::QualityEvidence>, ResumeError> {
+    let invalid = |error: &dyn fmt::Display| ResumeError::InvalidTelemetry {
+        operation_id: operation_id.to_string(),
+        reason: error.to_string(),
+    };
+    crate::budget::validate_estimate(result.cost).map_err(|error| invalid(&error))?;
+    crate::contracts::UnitInterval::try_from(result.cost.quality)
+        .map_err(|error| invalid(&error))?;
+    let Some(raw_confidence) = result.raw_confidence else {
+        return Ok(Vec::new());
+    };
+    Ok(vec![crate::contracts::QualityEvidence::RawConfidence {
+        value: crate::contracts::UnitInterval::try_from(raw_confidence)
+            .map_err(|error| invalid(&error))?,
+    }])
+}
+
+/// Refuse an output that does not satisfy the operation's declared schema.
+fn check_synthesis_output(operation: &Operation, output: &Value) -> Result<(), ResumeError> {
+    validate_synthesis_output(operation, output).map_err(|reason| ResumeError::InvalidOutput {
+        operation_id: operation.operation_id.clone(),
+        reason,
+    })
+}
+
+/// A receipt the quality policy blocked is a refusal, not a result.
+fn refuse_quality_block(
+    operation_id: &str,
+    receipt: ExecutionReceipt,
+) -> Result<ExecutionReceipt, ResumeError> {
     if let Some(blocked) = receipt.output.get("blocked") {
         return Err(ResumeError::QualityPolicy {
             operation_id: operation_id.to_string(),

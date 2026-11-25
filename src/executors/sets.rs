@@ -37,46 +37,7 @@ impl OperationExecutor for SetExecutor {
     }
     fn execute(&self, op: &Operation, _: &ExecutionContext) -> ExecutionReceipt {
         let started = Instant::now();
-        let evaluated = (|| -> Result<SetOperationOutput, String> {
-            let (left, right, degrees) = match op.kind {
-                OperationKind::SetIntersection => {
-                    let i: SetIntersectionInput =
-                        serde_json::from_value(op.input_key.clone()).map_err(|e| e.to_string())?;
-                    (i.left, i.right, None)
-                }
-                OperationKind::AdamicAdar => {
-                    let i: AdamicAdarInput =
-                        serde_json::from_value(op.input_key.clone()).map_err(|e| e.to_string())?;
-                    (i.left, i.right, Some(i.degrees))
-                }
-                _ => return Err("set executor requires set_intersection or adamic_adar".into()),
-            };
-            if left.iter().chain(&right).any(|v| v.trim().is_empty()) {
-                return Err("sets require nonempty node IDs".into());
-            }
-            let intersection: Vec<_> = left.intersection(&right).cloned().collect();
-            let adamic_adar = if let Some(degrees) = degrees {
-                let mut sum = 0.0;
-                for id in &intersection {
-                    let degree = *degrees
-                        .get(id)
-                        .ok_or_else(|| format!("missing observed degree for {id}"))?;
-                    if degree < 2 {
-                        return Err(format!("common neighbor {id} needs degree at least2"));
-                    }
-                    sum += 1.0 / (degree as f64).ln();
-                }
-                Some(sum)
-            } else {
-                None
-            };
-            Ok(SetOperationOutput {
-                input_hash: crate::graph::stable_hash(op.input_key.clone()),
-                cardinality: intersection.len(),
-                intersection,
-                adamic_adar,
-            })
-        })();
+        let evaluated = evaluate(op);
         let cost = CostEstimate {
             latency_ms: started.elapsed().as_secs_f64() * 1000.0,
             quality: if evaluated.is_ok() { 1.0 } else { 0.0 },
@@ -89,6 +50,62 @@ impl OperationExecutor for SetExecutor {
         ExecutionReceipt::finalize_with_model(op, ExecutorKind::CpuAffordance, None, cost, output)
             .with_unobserved_cpu()
     }
+}
+/// Two admitted ID sets, and the observed degrees an Adamic-Adar index needs.
+type Operands = (
+    BTreeSet<String>,
+    BTreeSet<String>,
+    Option<BTreeMap<String, u64>>,
+);
+
+fn evaluate(op: &Operation) -> Result<SetOperationOutput, String> {
+    let (left, right, degrees) = operands(op)?;
+    if left.iter().chain(&right).any(|v| v.trim().is_empty()) {
+        return Err("sets require nonempty node IDs".into());
+    }
+    let intersection: Vec<_> = left.intersection(&right).cloned().collect();
+    let adamic_adar = degrees
+        .map(|degrees| adamic_adar(&intersection, &degrees))
+        .transpose()?;
+    Ok(SetOperationOutput {
+        input_hash: crate::graph::stable_hash(op.input_key.clone()),
+        cardinality: intersection.len(),
+        intersection,
+        adamic_adar,
+    })
+}
+
+/// The operation's sets, read through the input shape its kind declares.
+fn operands(op: &Operation) -> Result<Operands, String> {
+    match op.kind {
+        OperationKind::SetIntersection => {
+            let i: SetIntersectionInput =
+                serde_json::from_value(op.input_key.clone()).map_err(|e| e.to_string())?;
+            Ok((i.left, i.right, None))
+        }
+        OperationKind::AdamicAdar => {
+            let i: AdamicAdarInput =
+                serde_json::from_value(op.input_key.clone()).map_err(|e| e.to_string())?;
+            Ok((i.left, i.right, Some(i.degrees)))
+        }
+        _ => Err("set executor requires set_intersection or adamic_adar".into()),
+    }
+}
+
+/// The Adamic-Adar index over common neighbours, each of which must have an
+/// observed degree of at least two so its logarithm is positive.
+fn adamic_adar(intersection: &[String], degrees: &BTreeMap<String, u64>) -> Result<f64, String> {
+    let mut sum = 0.0;
+    for id in intersection {
+        let degree = *degrees
+            .get(id)
+            .ok_or_else(|| format!("missing observed degree for {id}"))?;
+        if degree < 2 {
+            return Err(format!("common neighbor {id} needs degree at least2"));
+        }
+        sum += 1.0 / (degree as f64).ln();
+    }
+    Ok(sum)
 }
 #[cfg(test)]
 mod tests {
@@ -122,5 +139,74 @@ mod tests {
             assert!(receipt.output.get("error").is_some());
             assert_eq!(receipt.cost.quality, 0.0);
         }
+    }
+
+    fn run(kind: OperationKind, input: serde_json::Value) -> ExecutionReceipt {
+        let mut op = Operation::new("sets", kind);
+        op.input_key = input;
+        SetExecutor.execute(&op, &Default::default())
+    }
+
+    #[test]
+    fn each_refusal_names_its_reason() {
+        let cases = [
+            (
+                OperationKind::PredicateFilter,
+                json!({"left":["a"],"right":["a"]}),
+                "set executor requires set_intersection or adamic_adar",
+            ),
+            (
+                OperationKind::SetIntersection,
+                json!({"left":["a"],"right":[" "]}),
+                "sets require nonempty node IDs",
+            ),
+            (
+                OperationKind::AdamicAdar,
+                json!({"left":[""],"right":["a"],"degrees":{}}),
+                "sets require nonempty node IDs",
+            ),
+            (
+                OperationKind::AdamicAdar,
+                json!({"left":["b"],"right":["b"],"degrees":{}}),
+                "missing observed degree for b",
+            ),
+            (
+                OperationKind::AdamicAdar,
+                json!({"left":["b"],"right":["b"],"degrees":{"b":1}}),
+                "common neighbor b needs degree at least2",
+            ),
+        ];
+        for (kind, input, reason) in cases {
+            let receipt = run(kind, input);
+            assert_eq!(receipt.output, json!({"error": reason}));
+            assert_eq!(receipt.cost.quality, 0.0);
+        }
+        for kind in [OperationKind::SetIntersection, OperationKind::AdamicAdar] {
+            let receipt = run(kind, json!({"left":["a"]}));
+            assert!(receipt.output["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("right")));
+        }
+    }
+
+    #[test]
+    fn an_intersection_reports_no_index_and_hashes_its_input() {
+        let input = json!({"left":["a","b"],"right":["b","c"],"degrees":{"b":1}});
+        let receipt = run(OperationKind::SetIntersection, input.clone());
+        assert_eq!(receipt.cost.quality, 1.0);
+        assert_eq!(
+            receipt.output,
+            json!({
+                "input_hash": crate::graph::stable_hash(input),
+                "intersection": ["b"],
+                "adamic_adar": null,
+                "cardinality": 1,
+            })
+        );
+        let disjoint = run(
+            OperationKind::AdamicAdar,
+            json!({"left":["a"],"right":["c"],"degrees":{}}),
+        );
+        assert_eq!(disjoint.output["adamic_adar"], json!(0.0));
     }
 }

@@ -41,6 +41,8 @@ relational = ["dep:datafusion", "dep:tokio"]
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
+# Derived Display/Error for typed errors; already locked transitively.
+thiserror = "2.0"
 sha2 = "0.10"
 # Signs the store-less portable resume token in the MCP server (OFFLOAD_STATE_KEY).
 hmac = "0.12"

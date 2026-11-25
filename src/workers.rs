@@ -12,7 +12,6 @@ mod inference;
 mod process;
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -99,62 +98,45 @@ pub struct FilterExecution {
 /// A map execution reuses the filter's envelope, calls and diagnostics.
 pub type MapExecution = FilterExecution;
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, thiserror::Error)]
 #[serde(tag = "code", content = "detail", rename_all = "snake_case")]
 pub enum WorkerError {
+    #[error("invalid worker input: {0}")]
     InvalidInput(String),
+    #[error("unsupported worker operation: {0}")]
     Unsupported(String),
+    #[error("worker manifest does not match the admitted profile")]
     IncompatibleManifest,
+    #[error("worker is unavailable: {0}")]
     Unavailable(TransportError),
+    #[error(transparent)]
     Contract(ContractError),
+    #[error(transparent)]
     Transport(TransportError),
+    #[error("invalid worker inference call: {0}")]
     InvalidCall(String),
+    #[error("inference admission refused: {0}")]
     InferenceRejected(String),
+    #[error("inference outcome or charge uncertain: {0}")]
     InferenceUncertain(String),
+    #[error(transparent)]
     Budget(BudgetError),
+    #[error("invalid worker output: {0}")]
     InvalidOutput(String),
+    #[error("semantic worker failed: {0}")]
     EngineFailed(String),
     /// The worker's manifest omits the operator this plan declares.
+    #[error("worker does not advertise the {0} operator")]
     OperatorUnsupported(String),
+    #[error("semantic worker attempt is already running")]
     AttemptBusy,
+    #[error("semantic worker attempt has a different binding")]
     AttemptConflict,
+    #[error("semantic worker attempt stopped before commitment")]
     AttemptInterrupted,
+    #[error("semantic worker attempt storage: {0}")]
     AttemptStorage(String),
 }
-
-impl fmt::Display for WorkerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidInput(detail) => write!(f, "invalid worker input: {detail}"),
-            Self::Unsupported(detail) => write!(f, "unsupported worker operation: {detail}"),
-            Self::IncompatibleManifest => {
-                f.write_str("worker manifest does not match the admitted profile")
-            }
-            Self::Unavailable(error) => write!(f, "worker is unavailable: {error}"),
-            Self::Contract(error) => error.fmt(f),
-            Self::Transport(error) => error.fmt(f),
-            Self::InvalidCall(detail) => write!(f, "invalid worker inference call: {detail}"),
-            Self::InferenceRejected(detail) => write!(f, "inference admission refused: {detail}"),
-            Self::InferenceUncertain(detail) => {
-                write!(f, "inference outcome or charge uncertain: {detail}")
-            }
-            Self::Budget(error) => error.fmt(f),
-            Self::InvalidOutput(detail) => write!(f, "invalid worker output: {detail}"),
-            Self::EngineFailed(detail) => write!(f, "semantic worker failed: {detail}"),
-            Self::OperatorUnsupported(operator) => {
-                write!(f, "worker does not advertise the {operator} operator")
-            }
-            Self::AttemptBusy => f.write_str("semantic worker attempt is already running"),
-            Self::AttemptConflict => f.write_str("semantic worker attempt has a different binding"),
-            Self::AttemptInterrupted => {
-                f.write_str("semantic worker attempt stopped before commitment")
-            }
-            Self::AttemptStorage(detail) => write!(f, "semantic worker attempt storage: {detail}"),
-        }
-    }
-}
-
-impl std::error::Error for WorkerError {}
 
 impl From<ContractError> for WorkerError {
     fn from(error: ContractError) -> Self {
@@ -184,13 +166,16 @@ pub fn execute_semantic_filter(
     budget: &BudgetLedger,
     inference: &dyn WorkerInference,
 ) -> Result<FilterExecution, WorkerError> {
-    let fragment = AdmittedFragment::new(plan, request, profile, FILTER)?;
-    let attempt = stable_hash((
-        fragment.identity,
-        &fragment.operation.id,
-        &request.invocation,
-    ));
-    fragment.execute(plan, profile, budget, inference, &attempt, None)
+    execute_fragment(
+        Invocation {
+            plan,
+            request,
+            profile,
+            budget,
+            inference,
+        },
+        FILTER,
+    )
 }
 
 /// Execute one declared one-operation map fragment. A map transforms every
@@ -203,13 +188,16 @@ pub fn execute_semantic_map(
     budget: &BudgetLedger,
     inference: &dyn WorkerInference,
 ) -> Result<MapExecution, WorkerError> {
-    let fragment = AdmittedFragment::new(plan, request, profile, MAP)?;
-    let attempt = stable_hash((
-        fragment.identity,
-        &fragment.operation.id,
-        &request.invocation,
-    ));
-    fragment.execute(plan, profile, budget, inference, &attempt, None)
+    execute_fragment(
+        Invocation {
+            plan,
+            request,
+            profile,
+            budget,
+            inference,
+        },
+        MAP,
+    )
 }
 
 /// Execute through a host-private attempt store. After a committed response
@@ -226,21 +214,18 @@ pub fn execute_semantic_filter_durable(
     budget: &BudgetLedger,
     inference: &dyn WorkerInference,
 ) -> Result<FilterExecution, WorkerError> {
-    let fragment = AdmittedFragment::new(plan, request, profile, FILTER)?;
-    let journal = store.lock(scope, plan, request)?;
-    if let Some(execution) = journal.admit(plan, request, profile)? {
-        return Ok(execution);
-    }
-    let attempt = stable_hash((
+    execute_durable(
+        store,
         scope,
-        fragment.identity,
-        &fragment.operation.id,
-        &request.invocation,
-    ));
-    let execution = fragment.execute(plan, profile, budget, inference, &attempt, Some(&journal))?;
-    plan.validate_result(&execution.result)?;
-    journal.commit(&execution)?;
-    Ok(execution)
+        Invocation {
+            plan,
+            request,
+            profile,
+            budget,
+            inference,
+        },
+        FILTER,
+    )
 }
 
 /// Execute a map fragment through a host-private attempt store, with the same
@@ -256,7 +241,63 @@ pub fn execute_semantic_map_durable(
     budget: &BudgetLedger,
     inference: &dyn WorkerInference,
 ) -> Result<MapExecution, WorkerError> {
-    let fragment = AdmittedFragment::new(plan, request, profile, MAP)?;
+    execute_durable(
+        store,
+        scope,
+        Invocation {
+            plan,
+            request,
+            profile,
+            budget,
+            inference,
+        },
+        MAP,
+    )
+}
+
+/// One host request to run a fragment, as every entry point receives it.
+struct Invocation<'a> {
+    plan: &'a ValidatedPlan,
+    request: &'a FilterRequest,
+    profile: &'a WorkerProfile,
+    budget: &'a BudgetLedger,
+    inference: &'a dyn WorkerInference,
+}
+
+fn execute_fragment(
+    call: Invocation<'_>,
+    operator: &'static str,
+) -> Result<FilterExecution, WorkerError> {
+    let fragment = AdmittedFragment::new(call.plan, call.request, call.profile, operator)?;
+    let attempt = stable_hash((
+        fragment.identity,
+        &fragment.operation.id,
+        &call.request.invocation,
+    ));
+    fragment.execute(
+        call.plan,
+        call.profile,
+        call.budget,
+        call.inference,
+        &attempt,
+        None,
+    )
+}
+
+fn execute_durable(
+    store: &FileWorkerAttemptStore,
+    scope: &str,
+    call: Invocation<'_>,
+    operator: &'static str,
+) -> Result<FilterExecution, WorkerError> {
+    let Invocation {
+        plan,
+        request,
+        profile,
+        budget,
+        inference,
+    } = call;
+    let fragment = AdmittedFragment::new(plan, request, profile, operator)?;
     let journal = store.lock(scope, plan, request)?;
     if let Some(execution) = journal.admit(plan, request, profile)? {
         return Ok(execution);
@@ -285,6 +326,29 @@ struct MapParameters {
     instruction: String,
 }
 
+/// What a final answer frame must agree with, and how its refusals read.
+struct Answer {
+    operator: &'static str,
+    wrong_kind: &'static str,
+    unaccounted: &'static str,
+}
+
+const FILTER_ANSWER: Answer = Answer {
+    operator: FILTER,
+    wrong_kind: "a map worker answered with a filter result",
+    unaccounted: "filter did not account for any semantic execution",
+};
+
+const MAP_ANSWER: Answer = Answer {
+    operator: MAP,
+    wrong_kind: "a filter worker answered with a map result",
+    unaccounted: "map did not account for any semantic execution",
+};
+
+fn executed_semantic_work(call: &WorkerCall) -> bool {
+    call.reservation.kind == crate::budget::SpendKind::SemanticWork && call.receipt.is_some()
+}
+
 struct AdmittedFragment<'a> {
     request: &'a FilterRequest,
     operation: &'a LogicalOperation,
@@ -303,30 +367,8 @@ impl<'a> AdmittedFragment<'a> {
         operator: &'static str,
     ) -> Result<Self, WorkerError> {
         let logical = plan.plan();
-        let fragment = logical
-            .fragments
-            .iter()
-            .find(|fragment| fragment.id == request.fragment)
-            .ok_or_else(|| WorkerError::InvalidInput("fragment is not declared".into()))?;
-        if fragment.backend != profile.backend {
-            return Err(WorkerError::Unsupported(
-                "fragment backend does not match the installed profile".into(),
-            ));
-        }
-        let operation = match operator {
-            FILTER => admitted_operation(
-                logical,
-                fragment,
-                FILTER,
-                &[CoverageScope::Full, CoverageScope::CandidateSubset],
-            )?,
-            MAP => admitted_operation(logical, fragment, MAP, &[CoverageScope::Full])?,
-            _ => {
-                return Err(WorkerError::Unsupported(format!(
-                    "unknown coordinator operator {operator}"
-                )))
-            }
-        };
+        let fragment = installed_fragment(logical, request, profile)?;
+        let operation = operation_for(logical, fragment, operator)?;
         validate_profile(profile)?;
         validate_rows(logical, request)?;
         let relation = serde_json::to_value(&request.relation).expect("relation handle serializes");
@@ -336,47 +378,13 @@ impl<'a> AdmittedFragment<'a> {
             ));
         }
         plan.validate_resolved_input(&operation.id, &relation)?;
-        let (expression, run_frame) = match operator {
-            FILTER => {
-                let parameters: FilterParameters =
-                    serde_json::from_value(operation.parameters.clone())
-                        .map_err(|error| WorkerError::InvalidInput(error.to_string()))?;
-                if parameters.predicate.trim().is_empty()
-                    || parameters.predicate.len() > MAX_PREDICATE_BYTES
-                {
-                    return Err(WorkerError::InvalidInput(
-                        "filter predicate is empty or oversized".into(),
-                    ));
-                }
-                let run_frame = encode(&RunFrame::new(
-                    request,
-                    FILTER,
-                    &parameters.predicate,
-                    &profile.models,
-                ))?;
-                (parameters.predicate, run_frame)
-            }
-            MAP => {
-                let parameters: MapParameters =
-                    serde_json::from_value(operation.parameters.clone())
-                        .map_err(|error| WorkerError::InvalidInput(error.to_string()))?;
-                if parameters.instruction.trim().is_empty()
-                    || parameters.instruction.len() > MAX_INSTRUCTION_BYTES
-                {
-                    return Err(WorkerError::InvalidInput(
-                        "map instruction is empty or oversized".into(),
-                    ));
-                }
-                let run_frame = encode(&RunFrame::new(
-                    request,
-                    MAP,
-                    &parameters.instruction,
-                    &profile.models,
-                ))?;
-                (parameters.instruction, run_frame)
-            }
-            _ => unreachable!("validated above"),
-        };
+        let expression = operator_expression(operation, operator)?;
+        let run_frame = encode(&RunFrame::new(
+            request,
+            operator,
+            &expression,
+            &profile.models,
+        ))?;
         Ok(Self {
             request,
             operation,
@@ -442,70 +450,79 @@ impl<'a> AdmittedFragment<'a> {
         mut worker: WorkerProcess,
         calls: &mut InferenceRun<'_>,
     ) -> Result<WorkerResult, WorkerError> {
-        loop {
+        let answer = loop {
             match worker.receive()? {
                 WorkerFrame::Infer {
                     id,
                     purpose,
                     request,
-                } => {
-                    broker_call(&mut worker, calls, id, purpose, request)?;
-                }
-                WorkerFrame::Result {
-                    invocation,
-                    kept_ids,
-                    details,
-                } => {
-                    if self.operator != FILTER {
-                        return Err(WorkerError::InvalidOutput(
-                            "a map worker answered with a filter result".into(),
-                        ));
-                    }
-                    self.check_invocation(&invocation)?;
-                    worker.finish()?;
-                    if !self.request.rows.is_empty()
-                        && !calls.calls.iter().any(|call| {
-                            call.reservation.kind == crate::budget::SpendKind::SemanticWork
-                                && call.receipt.is_some()
-                        })
-                    {
-                        return Err(WorkerError::InvalidOutput(
-                            "filter did not account for any semantic execution".into(),
-                        ));
-                    }
-                    return self.check_output(kept_ids, details);
-                }
-                WorkerFrame::Mapped {
-                    invocation,
-                    mappings,
-                    details,
-                } => {
-                    if self.operator != MAP {
-                        return Err(WorkerError::InvalidOutput(
-                            "a filter worker answered with a map result".into(),
-                        ));
-                    }
-                    self.check_invocation(&invocation)?;
-                    worker.finish()?;
-                    if !self.request.rows.is_empty()
-                        && !calls.calls.iter().any(|call| {
-                            call.reservation.kind == crate::budget::SpendKind::SemanticWork
-                                && call.receipt.is_some()
-                        })
-                    {
-                        return Err(WorkerError::InvalidOutput(
-                            "map did not account for any semantic execution".into(),
-                        ));
-                    }
-                    return self.check_map_output(mappings, details);
-                }
-                WorkerFrame::Failed { invocation, reason } => {
-                    self.check_invocation(&invocation)?;
-                    worker.finish()?;
-                    return Err(WorkerError::EngineFailed(reason));
-                }
+                } => broker_call(&mut worker, calls, id, purpose, request)?,
+                answer => break answer,
+            }
+        };
+        self.accept_answer(worker, calls, answer)
+    }
+
+    fn accept_answer(
+        &self,
+        worker: WorkerProcess,
+        calls: &InferenceRun<'_>,
+        answer: WorkerFrame,
+    ) -> Result<WorkerResult, WorkerError> {
+        match answer {
+            WorkerFrame::Result {
+                invocation,
+                kept_ids,
+                details,
+            } => {
+                self.close_answer(worker, calls, &invocation, &FILTER_ANSWER)?;
+                self.check_output(kept_ids, details)
+            }
+            WorkerFrame::Mapped {
+                invocation,
+                mappings,
+                details,
+            } => {
+                self.close_answer(worker, calls, &invocation, &MAP_ANSWER)?;
+                self.check_map_output(mappings, details)
+            }
+            WorkerFrame::Failed { invocation, reason } => {
+                self.close_worker(worker, &invocation)?;
+                Err(WorkerError::EngineFailed(reason))
+            }
+            WorkerFrame::Infer { .. } => {
+                unreachable!("inference requests are brokered before an answer")
             }
         }
+    }
+
+    /// Accepts a final answer of the operator this fragment runs, from this
+    /// invocation, after semantic execution that the budget accounted for.
+    fn close_answer(
+        &self,
+        worker: WorkerProcess,
+        calls: &InferenceRun<'_>,
+        invocation: &InvocationId,
+        answer: &Answer,
+    ) -> Result<(), WorkerError> {
+        if self.operator != answer.operator {
+            return Err(WorkerError::InvalidOutput(answer.wrong_kind.into()));
+        }
+        self.close_worker(worker, invocation)?;
+        if !self.request.rows.is_empty() && !calls.calls.iter().any(executed_semantic_work) {
+            return Err(WorkerError::InvalidOutput(answer.unaccounted.into()));
+        }
+        Ok(())
+    }
+
+    fn close_worker(
+        &self,
+        worker: WorkerProcess,
+        invocation: &InvocationId,
+    ) -> Result<(), WorkerError> {
+        self.check_invocation(invocation)?;
+        worker.finish()?;
+        Ok(())
     }
 
     fn check_invocation(&self, invocation: &InvocationId) -> Result<(), WorkerError> {
@@ -596,6 +613,83 @@ impl<'a> AdmittedFragment<'a> {
     }
 }
 
+fn installed_fragment<'a>(
+    logical: &'a LogicalPlan,
+    request: &FilterRequest,
+    profile: &WorkerProfile,
+) -> Result<&'a SemanticFragment, WorkerError> {
+    let fragment = logical
+        .fragments
+        .iter()
+        .find(|fragment| fragment.id == request.fragment)
+        .ok_or_else(|| WorkerError::InvalidInput("fragment is not declared".into()))?;
+    if fragment.backend != profile.backend {
+        return Err(WorkerError::Unsupported(
+            "fragment backend does not match the installed profile".into(),
+        ));
+    }
+    Ok(fragment)
+}
+
+fn operation_for<'a>(
+    logical: &'a LogicalPlan,
+    fragment: &SemanticFragment,
+    operator: &str,
+) -> Result<&'a LogicalOperation, WorkerError> {
+    match operator {
+        FILTER => admitted_operation(
+            logical,
+            fragment,
+            FILTER,
+            &[CoverageScope::Full, CoverageScope::CandidateSubset],
+        ),
+        MAP => admitted_operation(logical, fragment, MAP, &[CoverageScope::Full]),
+        _ => Err(WorkerError::Unsupported(format!(
+            "unknown coordinator operator {operator}"
+        ))),
+    }
+}
+
+/// The predicate or instruction an admitted operation carries, bounded in size.
+fn operator_expression(
+    operation: &LogicalOperation,
+    operator: &str,
+) -> Result<String, WorkerError> {
+    if operator == FILTER {
+        let parameters: FilterParameters = parameters_of(operation)?;
+        bounded_expression(
+            parameters.predicate,
+            MAX_PREDICATE_BYTES,
+            "filter predicate is empty or oversized",
+        )
+    } else {
+        let parameters: MapParameters = parameters_of(operation)?;
+        bounded_expression(
+            parameters.instruction,
+            MAX_INSTRUCTION_BYTES,
+            "map instruction is empty or oversized",
+        )
+    }
+}
+
+fn parameters_of<T: serde::de::DeserializeOwned>(
+    operation: &LogicalOperation,
+) -> Result<T, WorkerError> {
+    serde_json::from_value(operation.parameters.clone())
+        .map_err(|error| WorkerError::InvalidInput(error.to_string()))
+}
+
+fn bounded_expression(
+    expression: String,
+    limit: usize,
+    refusal: &str,
+) -> Result<String, WorkerError> {
+    if expression.trim().is_empty() || expression.len() > limit {
+        return Err(WorkerError::InvalidInput(refusal.into()));
+    }
+    Ok(expression)
+}
+
 fn validate_profile(profile: &WorkerProfile) -> Result<(), WorkerError> {
     let aliases: BTreeSet<_> = profile.models.iter().map(|model| &model.alias).collect();
     if aliases.len() != profile.models.len()
@@ -624,17 +718,9 @@ fn admitted_operation<'a>(
         .iter()
         .find(|operation| fragment.operations.contains(&operation.id))
         .ok_or_else(|| WorkerError::Unsupported(format!("fragment contains no {operator}")))?;
-    let capability = CapabilityId::new(CHAT_CAPABILITY).expect("valid builtin capability");
-    if fragment.operations.len() != 1
-        || !fragment.materialized_outputs.contains(&operation.id)
-        || operation.operator.namespace.as_str() != "compute_offload"
-        || operation.operator.name.as_str() != operator
-        || operation.operator.version.get() != 1
-        || operation.output_shape != OutputShape::Rows
-        || operation.effect != EffectClass::ScopedRead
-        || !operation.dependencies.is_empty()
-        || operation.capabilities != BTreeSet::from([capability])
-        || !coverages.contains(&operation.coverage)
+    if !materializes_alone(fragment, operation)
+        || !names_operator_v1(operation, operator)
+        || !reads_scoped_rows(operation, coverages)
     {
         return Err(WorkerError::Unsupported(format!(
             "expected one materialized scoped {operator} v1 over a declared input relation"
@@ -646,6 +732,27 @@ fn admitted_operation<'a>(
         ));
     }
     Ok(operation)
+}
+
+fn materializes_alone(fragment: &SemanticFragment, operation: &LogicalOperation) -> bool {
+    fragment.operations.len() == 1 && fragment.materialized_outputs.contains(&operation.id)
+}
+
+fn names_operator_v1(operation: &LogicalOperation, operator: &str) -> bool {
+    operation.operator.namespace.as_str() == "compute_offload"
+        && operation.operator.name.as_str() == operator
+        && operation.operator.version.get() == 1
+}
+
+/// A dependency-free scoped read producing rows through the chat capability
+/// alone, at one of the admitted coverages.
+fn reads_scoped_rows(operation: &LogicalOperation, coverages: &[CoverageScope]) -> bool {
+    let capability = CapabilityId::new(CHAT_CAPABILITY).expect("valid builtin capability");
+    operation.output_shape == OutputShape::Rows
+        && operation.effect == EffectClass::ScopedRead
+        && operation.dependencies.is_empty()
+        && operation.capabilities == BTreeSet::from([capability])
+        && coverages.contains(&operation.coverage)
 }
 
 fn validate_rows(plan: &LogicalPlan, request: &FilterRequest) -> Result<(), WorkerError> {
@@ -925,6 +1032,94 @@ impl AdmittedFragment<'_> {
             },
             lineage,
             receipts: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_worker_error_message_is_pinned() {
+        let detail = || "why".to_string();
+        let cases = [
+            (
+                WorkerError::InvalidInput(detail()),
+                "invalid worker input: why",
+            ),
+            (
+                WorkerError::Unsupported(detail()),
+                "unsupported worker operation: why",
+            ),
+            (
+                WorkerError::IncompatibleManifest,
+                "worker manifest does not match the admitted profile",
+            ),
+            (
+                WorkerError::Unavailable(TransportError::Timeout),
+                "worker is unavailable: worker deadline elapsed",
+            ),
+            (
+                WorkerError::Contract(ContractError::new(
+                    ContractErrorCode::Malformed,
+                    "$.rows",
+                    "bad",
+                )),
+                "Malformed at $.rows: bad",
+            ),
+            (
+                WorkerError::Transport(TransportError::UnexpectedEof),
+                "worker stream ended before the next frame",
+            ),
+            (
+                WorkerError::InvalidCall(detail()),
+                "invalid worker inference call: why",
+            ),
+            (
+                WorkerError::InferenceRejected(detail()),
+                "inference admission refused: why",
+            ),
+            (
+                WorkerError::InferenceUncertain(detail()),
+                "inference outcome or charge uncertain: why",
+            ),
+            (
+                WorkerError::Budget(BudgetError::InvalidEstimate { reason: detail() }),
+                "invalid budget estimate: why",
+            ),
+            (
+                WorkerError::InvalidOutput(detail()),
+                "invalid worker output: why",
+            ),
+            (
+                WorkerError::EngineFailed(detail()),
+                "semantic worker failed: why",
+            ),
+            (
+                WorkerError::OperatorUnsupported("semantic_filter".to_string()),
+                "worker does not advertise the semantic_filter operator",
+            ),
+            (
+                WorkerError::AttemptBusy,
+                "semantic worker attempt is already running",
+            ),
+            (
+                WorkerError::AttemptConflict,
+                "semantic worker attempt has a different binding",
+            ),
+            (
+                WorkerError::AttemptInterrupted,
+                "semantic worker attempt stopped before commitment",
+            ),
+            (
+                WorkerError::AttemptStorage(detail()),
+                "semantic worker attempt storage: why",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
         }
     }
 }

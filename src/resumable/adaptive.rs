@@ -37,7 +37,9 @@ use serde_json::{json, Value};
 
 use crate::decompose::{validate_operation_dag, DecomposeError};
 use crate::executors::ExecutorRegistry;
-use crate::{CostSummary, OffloadPlan, OperationKind, OperationPlanner, PlannedOperation};
+use crate::{
+    CostSummary, OffloadPlan, Operation, OperationKind, OperationPlanner, PlannedOperation,
+};
 
 use super::checkpoint::CheckpointError;
 use super::{decode_state, encode_state, ResumeError, ResumeState};
@@ -49,23 +51,14 @@ use super::{decode_state, encode_state, ResumeError, ResumeState};
 /// append API, and `Append` is the fragment diagnostic. A host that already
 /// handles checkpoint errors keeps handling them; a host that cares about *why*
 /// a fragment was refused matches the append arm.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, thiserror::Error)]
 #[serde(tag = "code", content = "detail", rename_all = "snake_case")]
 pub enum AppendCheckpointError {
+    #[error(transparent)]
     Checkpoint(CheckpointError),
+    #[error(transparent)]
     Append(AppendError),
 }
-
-impl fmt::Display for AppendCheckpointError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Checkpoint(error) => error.fmt(f),
-            Self::Append(error) => error.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for AppendCheckpointError {}
 
 impl From<CheckpointError> for AppendCheckpointError {
     fn from(error: CheckpointError) -> Self {
@@ -115,105 +108,88 @@ pub enum ExistingOperation {
 /// diagnostic `Serialize` and `PartialEq` only: a rejected quality floor is an
 /// `f64`, so it is neither comparable by `Eq` nor portable by `Deserialize`.
 /// Match the variant you care about, exactly as a host does when decomposing.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, thiserror::Error)]
 #[serde(tag = "code", content = "detail", rename_all = "snake_case")]
 pub enum AppendError {
     /// The checkpoint state failed its own integrity or version check.
+    #[error("checkpoint state rejected the append: {0}")]
     State(ResumeError),
     /// The DAG formed by the existing operations plus the fragment failed the
     /// shared operation contract. Index-bearing diagnostics address the union,
     /// whose existing operations come first in their recorded order.
+    #[error("the appended DAG failed the operation contract: {0}")]
     Contract(DecomposeError),
     /// The fragment declares more than [`MAX_APPEND_OPERATIONS`] operations.
+    #[error("fragment declares {given} operations; one append may add at most {limit}")]
     TooManyOperations { limit: usize, given: usize },
     /// The run would hold more than [`MAX_TOTAL_OPERATIONS`] operations.
+    #[error(
+        "the run already holds {existing} operations; adding {given} exceeds the \
+         {limit}-operation bound on an adaptive run"
+    )]
     TooManyOperationsOverall {
         limit: usize,
         existing: usize,
         given: usize,
     },
     /// The serialized fragment exceeds [`MAX_APPEND_BYTES`].
+    #[error("fragment is {given} bytes; one append may submit at most {limit}")]
     FragmentTooLarge { limit: usize, given: usize },
     /// The fragment reuses an operation identity that already exists in the
     /// run, so it would replace work rather than add unstarted work.
+    #[error(fmt = existing_operation)]
     OperationExists {
         operation_id: String,
         status: ExistingOperation,
     },
     /// The kind carries an effect a checkpoint append cannot authorize.
+    #[error(
+        "operation '{operation_id}' has kind '{}', which carries effects a \
+         checkpoint append cannot authorize",
+        kind_name(kind)
+    )]
     ImpureOperation {
         operation_id: String,
         kind: OperationKind,
     },
     /// No executor the host admitted to this run can serve the kind, so the
     /// fragment would add a route the run was never granted.
+    #[error(
+        "no executor admitted to this run serves kind '{}' for '{operation_id}'; \
+         appending it would add a route the host never granted",
+        kind_name(kind)
+    )]
     UnadmittedRoute {
         operation_id: String,
         kind: OperationKind,
     },
 }
 
-impl fmt::Display for AppendError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::State(error) => write!(f, "checkpoint state rejected the append: {error}"),
-            Self::Contract(error) => {
-                write!(f, "the appended DAG failed the operation contract: {error}")
-            }
-            Self::TooManyOperations { limit, given } => write!(
-                f,
-                "fragment declares {given} operations; one append may add at most {limit}"
-            ),
-            Self::TooManyOperationsOverall {
-                limit,
-                existing,
-                given,
-            } => write!(
-                f,
-                "the run already holds {existing} operations; adding {given} exceeds the \
-                 {limit}-operation bound on an adaptive run"
-            ),
-            Self::FragmentTooLarge { limit, given } => write!(
-                f,
-                "fragment is {given} bytes; one append may submit at most {limit}"
-            ),
-            Self::OperationExists {
-                operation_id,
-                status,
-            } => match status {
-                ExistingOperation::Completed => write!(
-                    f,
-                    "operation '{operation_id}' already has a receipt; an append cannot \
-                     replace recorded work"
-                ),
-                ExistingOperation::Dispatched => write!(
-                    f,
-                    "operation '{operation_id}' is already dispatched in the outstanding \
-                     frontier"
-                ),
-                ExistingOperation::Unstarted => write!(
-                    f,
-                    "operation '{operation_id}' is already declared in the run; superseding \
-                     unstarted work is not an append"
-                ),
-            },
-            Self::ImpureOperation { operation_id, kind } => write!(
-                f,
-                "operation '{operation_id}' has kind '{}', which carries effects a \
-                 checkpoint append cannot authorize",
-                kind_name(kind)
-            ),
-            Self::UnadmittedRoute { operation_id, kind } => write!(
-                f,
-                "no executor admitted to this run serves kind '{}' for '{operation_id}'; \
-                 appending it would add a route the host never granted",
-                kind_name(kind)
-            ),
-        }
+/// The refusal for a fragment reusing an identity, worded by what the
+/// existing operation already is.
+fn existing_operation(
+    operation_id: &str,
+    status: &ExistingOperation,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    match status {
+        ExistingOperation::Completed => write!(
+            f,
+            "operation '{operation_id}' already has a receipt; an append cannot \
+             replace recorded work"
+        ),
+        ExistingOperation::Dispatched => write!(
+            f,
+            "operation '{operation_id}' is already dispatched in the outstanding \
+             frontier"
+        ),
+        ExistingOperation::Unstarted => write!(
+            f,
+            "operation '{operation_id}' is already declared in the run; superseding \
+             unstarted work is not an append"
+        ),
     }
 }
-
-impl std::error::Error for AppendError {}
 
 fn kind_name(kind: &OperationKind) -> String {
     serde_json::to_value(kind)
@@ -281,19 +257,52 @@ pub fn append_fragment(
     planner: &OperationPlanner,
 ) -> Result<String, AppendError> {
     let mut state = decode_state(request_state).map_err(AppendError::State)?;
-    let incoming = match fragment.get("operations").and_then(Value::as_array) {
-        Some(incoming) if !incoming.is_empty() => incoming.clone(),
-        // Shape diagnostics come from the same validator the decompose layer
-        // uses, with indices addressing the fragment alone.
-        _ => {
-            return Err(AppendError::Contract(
-                validate_operation_dag(fragment)
-                    .err()
-                    .unwrap_or(DecomposeError::EmptyOperations),
-            ))
-        }
+    let incoming = incoming_operations(fragment)?;
+    check_fragment_bounds(&state, fragment, incoming.len())?;
+    let existing_ids = check_new_identities(&state, &incoming)?;
+
+    // One DAG, one contract: existing operations first, then the fragment.
+    let mut declared: Vec<Value> = state
+        .operations
+        .iter()
+        .map(|operation| serde_json::to_value(operation).expect("`Operation` serializes"))
+        .collect();
+    declared.extend(incoming);
+    let operations = validate_operation_dag(&json!({ "operations": declared }))
+        .map_err(AppendError::Contract)?;
+    check_admitted(&operations, &existing_ids, registry)?;
+
+    let planner = OperationPlanner {
+        config: state.config.clone(),
+        cache: planner.cache.clone(),
+        runtime: planner.runtime.clone(),
     };
-    let given = incoming.len();
+    let union = planner.plan(operations.clone());
+    merge_new_steps(&mut state, union);
+    state.operations = operations;
+    Ok(encode_state(&state))
+}
+
+/// The fragment's declared operations. Shape diagnostics come from the same
+/// validator the decompose layer uses, with indices addressing the fragment
+/// alone.
+fn incoming_operations(fragment: &Value) -> Result<Vec<Value>, AppendError> {
+    match fragment.get("operations").and_then(Value::as_array) {
+        Some(incoming) if !incoming.is_empty() => Ok(incoming.clone()),
+        _ => Err(AppendError::Contract(
+            validate_operation_dag(fragment)
+                .err()
+                .unwrap_or(DecomposeError::EmptyOperations),
+        )),
+    }
+}
+
+/// Refuse a fragment that is too long, too large, or would overfill the run.
+fn check_fragment_bounds(
+    state: &ResumeState,
+    fragment: &Value,
+    given: usize,
+) -> Result<(), AppendError> {
     if given > MAX_APPEND_OPERATIONS {
         return Err(AppendError::TooManyOperations {
             limit: MAX_APPEND_OPERATIONS,
@@ -315,15 +324,24 @@ pub fn append_fragment(
             given: bytes,
         });
     }
+    Ok(())
+}
 
+/// Refuse a fragment reusing an identity the run already holds, returning
+/// the run's identities.
+///
+/// The validator trims identities before comparing them and only treats a
+/// non-empty name as an identity, so this refusal has to look the fragment
+/// up the same way; an unnamed operation is the contract's to reject.
+fn check_new_identities(
+    state: &ResumeState,
+    incoming: &[Value],
+) -> Result<BTreeSet<String>, AppendError> {
     let existing_ids: BTreeSet<String> = state
         .operations
         .iter()
         .map(|operation| operation.operation_id.clone())
         .collect();
-    // The validator trims identities before comparing them and only treats a
-    // non-empty name as an identity, so this refusal has to look the fragment
-    // up the same way; an unnamed operation is the contract's to reject.
     for declared in incoming
         .iter()
         .filter_map(|operation| operation.get("operation_id").and_then(Value::as_str))
@@ -333,30 +351,24 @@ pub fn append_fragment(
         if let Some(operation_id) = existing_ids.get(declared) {
             return Err(AppendError::OperationExists {
                 operation_id: operation_id.clone(),
-                status: started_status(&state, operation_id),
+                status: started_status(state, operation_id),
             });
         }
     }
+    Ok(existing_ids)
+}
 
-    // One DAG, one contract: existing operations first, then the fragment.
-    let mut declared: Vec<Value> = state
-        .operations
-        .iter()
-        .map(|operation| serde_json::to_value(operation).expect("`Operation` serializes"))
-        .collect();
-    declared.extend(incoming);
-    let operations = validate_operation_dag(&json!({ "operations": declared }))
-        .map_err(AppendError::Contract)?;
-
-    let appended: BTreeSet<String> = operations
-        .iter()
-        .map(|operation| &operation.operation_id)
-        .filter(|operation_id| !existing_ids.contains(*operation_id))
-        .cloned()
-        .collect();
+/// Refuse new work that carries effects or needs a route the host never
+/// admitted. A model route is served by the frontier reply path, not the
+/// registry.
+fn check_admitted(
+    operations: &[Operation],
+    existing_ids: &BTreeSet<String>,
+    registry: &ExecutorRegistry,
+) -> Result<(), AppendError> {
     for operation in operations
         .iter()
-        .filter(|operation| appended.contains(&operation.operation_id))
+        .filter(|operation| !existing_ids.contains(&operation.operation_id))
     {
         if !is_appendable(&operation.kind) {
             return Err(AppendError::ImpureOperation {
@@ -364,7 +376,6 @@ pub fn append_fragment(
                 kind: operation.kind.clone(),
             });
         }
-        // A model route is served by the frontier reply path, not the registry.
         if operation.kind != OperationKind::NeuralSynthesis
             && registry.executor_for(&operation.kind).is_none()
         {
@@ -374,13 +385,11 @@ pub fn append_fragment(
             });
         }
     }
+    Ok(())
+}
 
-    let planner = OperationPlanner {
-        config: state.config.clone(),
-        cache: planner.cache.clone(),
-        runtime: planner.runtime.clone(),
-    };
-    let union = planner.plan(operations.clone());
+/// Join the re-planned DAG's new steps to the run's plan.
+fn merge_new_steps(state: &mut ResumeState, union: OffloadPlan) {
     let planned: BTreeSet<String> = state
         .plan
         .steps
@@ -436,8 +445,6 @@ pub fn append_fragment(
         rewrites,
         totals,
     };
-    state.operations = operations;
-    Ok(encode_state(&state))
 }
 
 /// How far one operation already recorded in the run has progressed.
@@ -499,6 +506,80 @@ mod tests {
             "input_key": { "rows": [4, 5], "predicate": { "op": ">", "value": 4 } },
             "dependencies": dependencies,
         })
+    }
+
+    #[test]
+    fn every_append_error_message_is_pinned() {
+        let exists = |status| AppendError::OperationExists {
+            operation_id: "scan".to_string(),
+            status,
+        };
+        let cases = [
+            (
+                AppendError::State(ResumeError::IntegrityMismatch),
+                "checkpoint state rejected the append: request state integrity check failed",
+            ),
+            (
+                AppendError::Contract(DecomposeError::EmptyOperations),
+                "the appended DAG failed the operation contract: 'operations' must not be empty",
+            ),
+            (
+                AppendError::TooManyOperations {
+                    limit: 16,
+                    given: 17,
+                },
+                "fragment declares 17 operations; one append may add at most 16",
+            ),
+            (
+                AppendError::TooManyOperationsOverall {
+                    limit: 128,
+                    existing: 120,
+                    given: 9,
+                },
+                "the run already holds 120 operations; adding 9 exceeds the 128-operation bound \
+                 on an adaptive run",
+            ),
+            (
+                AppendError::FragmentTooLarge {
+                    limit: 262144,
+                    given: 262145,
+                },
+                "fragment is 262145 bytes; one append may submit at most 262144",
+            ),
+            (
+                exists(ExistingOperation::Completed),
+                "operation 'scan' already has a receipt; an append cannot replace recorded work",
+            ),
+            (
+                exists(ExistingOperation::Dispatched),
+                "operation 'scan' is already dispatched in the outstanding frontier",
+            ),
+            (
+                exists(ExistingOperation::Unstarted),
+                "operation 'scan' is already declared in the run; superseding unstarted work is \
+                 not an append",
+            ),
+            (
+                AppendError::ImpureOperation {
+                    operation_id: "run".to_string(),
+                    kind: OperationKind::CodeExec,
+                },
+                "operation 'run' has kind 'code_exec', which carries effects a checkpoint append \
+                 cannot authorize",
+            ),
+            (
+                AppendError::UnadmittedRoute {
+                    operation_id: "rank".to_string(),
+                    kind: OperationKind::GraphPageRank,
+                },
+                "no executor admitted to this run serves kind 'graph_page_rank' for 'rank'; \
+                 appending it would add a route the host never granted",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(std::error::Error::source(&error).is_none());
+        }
     }
 
     #[test]
@@ -682,6 +763,16 @@ mod tests {
             AppendCheckpointError::Checkpoint(CheckpointError::Stale).to_string(),
             CheckpointError::Stale.to_string(),
             "a store refusal is reported exactly as elsewhere"
+        );
+        let append = AppendError::State(ResumeError::IntegrityMismatch);
+        assert_eq!(
+            AppendCheckpointError::Append(append.clone()).to_string(),
+            append.to_string()
+        );
+        assert!(std::error::Error::source(&AppendCheckpointError::Append(append)).is_none());
+        assert!(
+            std::error::Error::source(&AppendCheckpointError::Checkpoint(CheckpointError::Stale))
+                .is_none()
         );
     }
 

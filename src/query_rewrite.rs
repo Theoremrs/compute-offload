@@ -55,7 +55,7 @@ use rustyred_thg_core::{
 use rustyred_thg_query_saturate::{
     expr_to_query_ir, query_input_to_expr, replay_query_proof, saturate_query, CostSnapshot,
     ExtractionStrategy, ProofReplayReport, QueryPlanProof, RegistryHandles, SaturateConfig,
-    SaturationLimits,
+    SaturatedPlan, SaturationLimits,
 };
 
 /// Upstream types a request and its registry handles are built from, re-exported
@@ -100,41 +100,53 @@ pub const UNVERIFIED_ALLOWANCES: &[&str] = &["memory", "host isolation", "measur
 /// Why a request produced no plan. Each variant keeps a different cause
 /// distinct: a malformed request is not a stale registry, and neither is an
 /// engine failure.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case", tag = "status")]
 pub enum Refusal {
     /// The request is not a well-formed, bounded query rewrite request.
+    #[error("invalid query rewrite request: {message}")]
     Request { message: String },
     /// Graph revision or cost-model identity is absent, mismatched or stale.
+    #[error(
+        "query rewrite identity refused {requested_version} (registry: {registry_version:?}): {error}"
+    )]
     Identity {
         registry_version: Option<u64>,
         requested_version: u64,
         error: String,
     },
     /// The request carries an IR field this backend's lowering cannot preserve.
+    #[error("unsupported query IR field {field}: {reason}")]
     Unsupported { field: &'static str, reason: String },
     /// The proof declares a rewrite library other than the admitted one.
+    #[error("proof declares library {declared}, not the admitted {installed}")]
     Library {
         installed: &'static str,
         declared: String,
     },
     /// The admitted library's replay of the recorded steps did not verify.
+    #[error("checked rewrite replay failed{}: {message}", at_step(.failed_step))]
     Replay {
         message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         failed_step: Option<usize>,
     },
     /// The pinned engine refused or failed during the bounded search.
+    #[error("pinned engine refused ({code}): {message}")]
     Engine { code: String, message: String },
     /// The pinned runner reported a stop reason this adapter cannot classify.
+    #[error("cannot report the actual search stop reason: {reason:?}")]
     Unreported { reason: String },
     /// The pinned lowering cannot encode and decode the declared IR as one
     /// term, so the searched expression is not attributable to the request.
+    #[error("query IR cannot be lowered: {detail}")]
     Lowering { detail: String },
     /// A rewritten plan changed something outside the admitted rewrite region.
+    #[error("rewritten plan is outside the admitted region: {detail}")]
     Shape { detail: String },
     /// A cross-check between the request, the engine's terms and the reported
     /// plan disagreed, so no result is trusted.
+    #[error("adapter invariant {what} does not hold: {detail}")]
     Invariant { what: &'static str, detail: String },
 }
 
@@ -155,38 +167,12 @@ impl Refusal {
     }
 }
 
-impl std::fmt::Display for Refusal {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Request { message } => write!(formatter, "invalid query rewrite request: {message}"),
-            Self::Identity { registry_version, requested_version, error } => write!(
-                formatter,
-                "query rewrite identity refused {requested_version} (registry: {registry_version:?}): {error}"
-            ),
-            Self::Unsupported { field, reason } => write!(formatter, "unsupported query IR field {field}: {reason}"),
-            Self::Library { installed, declared } => {
-                write!(formatter, "proof declares library {declared}, not the admitted {installed}")
-            }
-            Self::Replay { message, failed_step } => match failed_step {
-                Some(step) => write!(formatter, "checked rewrite replay failed at step {step}: {message}"),
-                None => write!(formatter, "checked rewrite replay failed: {message}"),
-            },
-            Self::Engine { code, message } => write!(formatter, "pinned engine refused ({code}): {message}"),
-            Self::Unreported { reason } => {
-                write!(formatter, "cannot report the actual search stop reason: {reason:?}")
-            }
-            Self::Lowering { detail } => write!(formatter, "query IR cannot be lowered: {detail}"),
-            Self::Shape { detail } => {
-                write!(formatter, "rewritten plan is outside the admitted region: {detail}")
-            }
-            Self::Invariant { what, detail } => {
-                write!(formatter, "adapter invariant {what} does not hold: {detail}")
-            }
-        }
-    }
+/// The step a replay failure names, as the suffix its message carries.
+fn at_step(failed_step: &Option<usize>) -> String {
+    failed_step
+        .map(|step| format!(" at step {step}"))
+        .unwrap_or_default()
 }
-
-impl std::error::Error for Refusal {}
 
 /// Maps an upstream failure to the gate that actually owns it. Codes from the
 /// IR validator describe a request the caller can fix; codes from the term
@@ -350,64 +336,84 @@ const RANKER_DETERMINISM: &str = "ranker determinism";
 
 /// Declares the semantic scope of one query IR, derived from its shape.
 pub fn declared_scope(query: &QueryIr) -> Scope {
-    // One pass collects what each region depends on, rather than rescanning the
-    // predicate list per region. A predicate can belong to several regions at
-    // once: a rank-mode expand is both layer algebra and top-k.
-    let (mut expand, mut scalars, mut rank) = (false, false, false);
-    // Set laws need something to commute: several filter sources in one
-    // relation, or one expand over several layers, which the lowering splits
-    // into a union.
-    let mut set_algebra = false;
-    for relation in &query.relations {
-        let mut filters = 0;
-        for predicate in &relation.predicates {
-            if is_rank_mode(predicate) {
-                rank = true;
-            } else {
-                filters += 1;
-            }
-            match predicate {
-                Predicate::Expand { layers, .. } => {
-                    expand = true;
-                    set_algebra |= layers.len() > 1;
-                }
-                Predicate::Equals { .. } | Predicate::Range { .. } | Predicate::Prefix { .. } => {
-                    scalars = true;
-                }
-                _ => {}
-            }
-        }
-        set_algebra |= filters > 1;
-    }
-
-    let mut admitted_regions = Vec::new();
-    if query.relations.len() > 1 || set_algebra {
-        admitted_regions.push(Region::SetAlgebra);
-    }
-    if expand {
-        admitted_regions.push(Region::LayerAlgebra);
-    }
-    if scalars {
-        admitted_regions.push(Region::PredicateAlgebra);
-    }
-    if query.limit.is_some() || rank {
-        admitted_regions.push(Region::TopKAlgebra);
-    }
-
+    let shape = Shape::of(query);
     let mut unverified = vec![STRUCTURAL_ONLY, BAG_VS_SET];
-    if rank {
+    if shape.rank {
         unverified.push(RANKER_DETERMINISM);
     }
     unverified.extend(UNVERIFIED_ALLOWANCES);
     Scope {
         ir: "rusty-red-query-ir",
         semantic_domain: "relational-algebra",
-        admitted_regions,
-        live_dependencies: rank
+        admitted_regions: shape.regions(query),
+        live_dependencies: shape
+            .rank
             .then_some(LiveDependency::RankingScorer)
             .into_iter()
             .collect(),
         unverified,
+    }
+}
+
+/// What a query's regions depend on.
+///
+/// One pass collects it, rather than rescanning the predicate list per region.
+/// A predicate can belong to several regions at once: a rank-mode expand is both
+/// layer algebra and top-k.
+#[derive(Default)]
+struct Shape {
+    expand: bool,
+    scalars: bool,
+    rank: bool,
+    /// Set laws need something to commute: several filter sources in one
+    /// relation, or one expand over several layers, which the lowering splits
+    /// into a union.
+    set_algebra: bool,
+}
+
+impl Shape {
+    fn of(query: &QueryIr) -> Self {
+        let mut shape = Self::default();
+        for relation in &query.relations {
+            let mut filters = 0;
+            for predicate in &relation.predicates {
+                filters += usize::from(shape.observe(predicate));
+            }
+            shape.set_algebra |= filters > 1;
+        }
+        shape
+    }
+
+    /// Records one predicate and says whether it is a filter rather than a ranker.
+    fn observe(&mut self, predicate: &Predicate) -> bool {
+        let ranked = is_rank_mode(predicate);
+        self.rank |= ranked;
+        match predicate {
+            Predicate::Expand { layers, .. } => {
+                self.expand = true;
+                self.set_algebra |= layers.len() > 1;
+            }
+            Predicate::Equals { .. } | Predicate::Range { .. } | Predicate::Prefix { .. } => {
+                self.scalars = true;
+            }
+            _ => {}
+        }
+        !ranked
+    }
+
+    fn regions(&self, query: &QueryIr) -> Vec<Region> {
+        [
+            (
+                query.relations.len() > 1 || self.set_algebra,
+                Region::SetAlgebra,
+            ),
+            (self.expand, Region::LayerAlgebra),
+            (self.scalars, Region::PredicateAlgebra),
+            (query.limit.is_some() || self.rank, Region::TopKAlgebra),
+        ]
+        .into_iter()
+        .filter_map(|(admitted, region)| admitted.then_some(region))
+        .collect()
     }
 }
 
@@ -650,103 +656,9 @@ pub fn saturate(
     request: &QueryRequest,
     registries: &RegistryHandles<'_>,
 ) -> Result<QueryRewrite, Refusal> {
-    // One validation path for every entry point, so `parse` and a hand-built
-    // request cannot disagree about what is admissible.
-    request.validate()?;
-
-    // Identity first: a search that cannot be attributed to a live graph and
-    // cost model must not spend a single runner iteration. The registry's own
-    // watermark and the revision the supplied handles advertise are separate
-    // facts: the first is what the indexes were built for, the second is what
-    // the caller believes it is planning against.
-    let watermark = registries.access_methods.indexed_graph_version();
-    if watermark != Some(request.graph_version) {
-        return Err(Refusal::identity(
-            registries,
-            request,
-            format!(
-                "access-method watermark is {watermark:?}, not the requested graph version {}",
-                request.graph_version
-            ),
-        ));
-    }
-    if registries.current_graph_version != request.graph_version {
-        return Err(Refusal::identity(
-            registries,
-            request,
-            format!(
-                "registry handles advertise graph version {} but the request asks for {}",
-                registries.current_graph_version, request.graph_version
-            ),
-        ));
-    }
-    let snapshot = capture(request, registries)?;
-
-    // Confirm this adapter's own encoding of the declared IR is the term the
-    // engine will search, and that the lowering round-trips every field.
-    let input_term = check_lowering(
-        &request.query,
-        request.graph_version,
-        &snapshot.snapshot_ref,
-    )?;
-
-    let plan = saturate_query(
-        &request.query,
-        registries,
-        &SaturateConfig {
-            enabled: true,
-            saturation: request.limits.upstream()?,
-            extraction: ExtractionStrategy::DagAware,
-        },
-    )
-    .map_err(Refusal::engine)?;
-    let replay = check_replay(&plan.proof)?;
-    if !replay.verified {
-        return Err(Refusal::Replay {
-            message: replay.message.clone(),
-            failed_step: replay.failed_step,
-        });
-    }
-
-    // The cost model must not have moved while the search ran. The engine
-    // re-checks the revision; this re-checks the content it planned against.
-    let settled = capture(request, registries)?;
-    if settled.snapshot_ref != snapshot.snapshot_ref {
-        return Err(Refusal::Invariant {
-            what: "cost_snapshot_stable",
-            detail: format!(
-                "cost model moved during the search: {} -> {}",
-                snapshot.snapshot_ref, settled.snapshot_ref
-            ),
-        });
-    }
-    let stop_reason = classify_stop_reason(&plan.proof.runner_stop_reason)?;
-    if plan.proof.input_term != input_term {
-        return Err(Refusal::Invariant {
-            what: "input_term_agrees",
-            detail: format!(
-                "the engine searched {} rather than the declared {}",
-                plan.proof.input_term, input_term
-            ),
-        });
-    }
-    if plan.proof.output_term != plan.extracted_term {
-        return Err(Refusal::Invariant {
-            what: "output_term_agrees",
-            detail: "the replay does not bind the extracted term".to_string(),
-        });
-    }
-    check_plan_shape(&request.query, &plan.query)?;
-    if plan.extracted_cost.total_cmp(&plan.greedy_cost) == std::cmp::Ordering::Greater {
-        return Err(Refusal::Invariant {
-            what: "extracted_cost_not_worse",
-            detail: format!(
-                "extraction returned {} against the input cost {}",
-                plan.extracted_cost, plan.greedy_cost
-            ),
-        });
-    }
-
+    let (snapshot, input_term) = prepare(request, registries)?;
+    let (plan, replay) = search(request, registries)?;
+    let stop_reason = check_settled(request, registries, &snapshot, &plan, &input_term)?;
     let rewrite_steps = plan.proof.steps.len();
 
     Ok(QueryRewrite {
@@ -776,6 +688,145 @@ pub fn saturate(
     })
 }
 
+/// Everything that must hold before the search spends a runner iteration: the
+/// request shape, the live identity, the cost snapshot and this adapter's own
+/// lowering of the declared IR, which it returns with the snapshot.
+fn prepare(
+    request: &QueryRequest,
+    registries: &RegistryHandles<'_>,
+) -> Result<(CostSnapshot, String), Refusal> {
+    // One validation path for every entry point, so `parse` and a hand-built
+    // request cannot disagree about what is admissible.
+    request.validate()?;
+    check_identity(request, registries)?;
+    let snapshot = capture(request, registries)?;
+
+    // Confirm this adapter's own encoding of the declared IR is the term the
+    // engine will search, and that the lowering round-trips every field.
+    let input_term = check_lowering(
+        &request.query,
+        request.graph_version,
+        &snapshot.snapshot_ref,
+    )?;
+    Ok((snapshot, input_term))
+}
+
+/// Identity first: a search that cannot be attributed to a live graph and cost
+/// model must not run. The registry's own watermark and the revision the
+/// supplied handles advertise are separate facts: the first is what the indexes
+/// were built for, the second is what the caller believes it is planning
+/// against.
+fn check_identity(request: &QueryRequest, registries: &RegistryHandles<'_>) -> Result<(), Refusal> {
+    let watermark = registries.access_methods.indexed_graph_version();
+    if watermark != Some(request.graph_version) {
+        return Err(Refusal::identity(
+            registries,
+            request,
+            format!(
+                "access-method watermark is {watermark:?}, not the requested graph version {}",
+                request.graph_version
+            ),
+        ));
+    }
+    if registries.current_graph_version != request.graph_version {
+        return Err(Refusal::identity(
+            registries,
+            request,
+            format!(
+                "registry handles advertise graph version {} but the request asks for {}",
+                registries.current_graph_version, request.graph_version
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The bounded search and this adapter's replay of its proof, refusing a plan
+/// whose replay does not verify.
+fn search(
+    request: &QueryRequest,
+    registries: &RegistryHandles<'_>,
+) -> Result<(SaturatedPlan, ProofReplayReport), Refusal> {
+    let plan = saturate_query(
+        &request.query,
+        registries,
+        &SaturateConfig {
+            enabled: true,
+            saturation: request.limits.upstream()?,
+            extraction: ExtractionStrategy::DagAware,
+        },
+    )
+    .map_err(Refusal::engine)?;
+    let replay = check_replay(&plan.proof)?;
+    if !replay.verified {
+        return Err(Refusal::Replay {
+            message: replay.message.clone(),
+            failed_step: replay.failed_step,
+        });
+    }
+    Ok((plan, replay))
+}
+
+/// What must still hold once the search has run, returning its stop reason.
+fn check_settled(
+    request: &QueryRequest,
+    registries: &RegistryHandles<'_>,
+    snapshot: &CostSnapshot,
+    plan: &SaturatedPlan,
+    input_term: &str,
+) -> Result<StopReason, Refusal> {
+    // The cost model must not have moved while the search ran. The engine
+    // re-checks the revision; this re-checks the content it planned against.
+    let settled = capture(request, registries)?;
+    if settled.snapshot_ref != snapshot.snapshot_ref {
+        return Err(Refusal::Invariant {
+            what: "cost_snapshot_stable",
+            detail: format!(
+                "cost model moved during the search: {} -> {}",
+                snapshot.snapshot_ref, settled.snapshot_ref
+            ),
+        });
+    }
+    let stop_reason = classify_stop_reason(&plan.proof.runner_stop_reason)?;
+    check_plan_agrees(request, plan, input_term)?;
+    Ok(stop_reason)
+}
+
+/// The plan searched the declared term, its replay binds the extracted term, it
+/// keeps the declared output shape and it costs no more than the input.
+fn check_plan_agrees(
+    request: &QueryRequest,
+    plan: &SaturatedPlan,
+    input_term: &str,
+) -> Result<(), Refusal> {
+    if plan.proof.input_term != input_term {
+        return Err(Refusal::Invariant {
+            what: "input_term_agrees",
+            detail: format!(
+                "the engine searched {} rather than the declared {}",
+                plan.proof.input_term, input_term
+            ),
+        });
+    }
+    if plan.proof.output_term != plan.extracted_term {
+        return Err(Refusal::Invariant {
+            what: "output_term_agrees",
+            detail: "the replay does not bind the extracted term".to_string(),
+        });
+    }
+    check_plan_shape(&request.query, &plan.query)?;
+    if plan.extracted_cost.total_cmp(&plan.greedy_cost) == std::cmp::Ordering::Greater {
+        return Err(Refusal::Invariant {
+            what: "extracted_cost_not_worse",
+            detail: format!(
+                "extraction returned {} against the input cost {}",
+                plan.extracted_cost, plan.greedy_cost
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn capture(
     request: &QueryRequest,
     registries: &RegistryHandles<'_>,
@@ -801,4 +852,97 @@ fn capture(
         }
     }
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_refusal_reads_as_its_fixed_message() {
+        let cases = [
+            (
+                Refusal::Request {
+                    message: "m".into(),
+                },
+                "invalid query rewrite request: m",
+            ),
+            (
+                Refusal::Identity {
+                    registry_version: Some(4),
+                    requested_version: 5,
+                    error: "stale".into(),
+                },
+                "query rewrite identity refused 5 (registry: Some(4)): stale",
+            ),
+            (
+                Refusal::Identity {
+                    registry_version: None,
+                    requested_version: 5,
+                    error: "unset".into(),
+                },
+                "query rewrite identity refused 5 (registry: None): unset",
+            ),
+            (
+                Refusal::Unsupported {
+                    field: "join_backing",
+                    reason: "reset".into(),
+                },
+                "unsupported query IR field join_backing: reset",
+            ),
+            (
+                Refusal::Library {
+                    installed: RULE_LIBRARY,
+                    declared: "other-v2".into(),
+                },
+                "proof declares library other-v2, not the admitted query-rewrite-library-v1",
+            ),
+            (
+                Refusal::Replay {
+                    message: "bad step".into(),
+                    failed_step: Some(2),
+                },
+                "checked rewrite replay failed at step 2: bad step",
+            ),
+            (
+                Refusal::Replay {
+                    message: "bad proof".into(),
+                    failed_step: None,
+                },
+                "checked rewrite replay failed: bad proof",
+            ),
+            (
+                Refusal::Engine {
+                    code: "c".into(),
+                    message: "m".into(),
+                },
+                "pinned engine refused (c): m",
+            ),
+            (
+                Refusal::Unreported {
+                    reason: "Other(1)".into(),
+                },
+                "cannot report the actual search stop reason: \"Other(1)\"",
+            ),
+            (
+                Refusal::Lowering { detail: "d".into() },
+                "query IR cannot be lowered: d",
+            ),
+            (
+                Refusal::Shape { detail: "d".into() },
+                "rewritten plan is outside the admitted region: d",
+            ),
+            (
+                Refusal::Invariant {
+                    what: "w",
+                    detail: "d".into(),
+                },
+                "adapter invariant w does not hold: d",
+            ),
+        ];
+        for (refusal, message) in cases {
+            assert_eq!(refusal.to_string(), message);
+            assert!(std::error::Error::source(&refusal).is_none());
+        }
+    }
 }

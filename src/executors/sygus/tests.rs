@@ -690,3 +690,160 @@ fn the_saved_wire_shape_round_trips_the_existing_types() {
     )
     .is_err());
 }
+
+#[test]
+fn capability_errors_name_the_unattested_part_of_the_deployment() {
+    assert_eq!(
+        CapabilityError::RelativeBinary.to_string(),
+        "the cvc5 executable must be an absolute path the host trusts"
+    );
+    assert_eq!(
+        CapabilityError::UnsetDeploymentRevision.to_string(),
+        "the cvc5 deployment revision must be a real digest of the installed build"
+    );
+    assert_eq!(
+        CapabilityError::UnsetSourceRevision.to_string(),
+        "the source revision must be a real digest of the interpretation problems name"
+    );
+    let connect = CapabilityError::Connect(SynthesisError::Protocol);
+    assert_eq!(
+        connect.to_string(),
+        format!("cvc5 deployment: {}", SynthesisError::Protocol)
+    );
+    assert!(std::error::Error::source(&connect).is_none());
+}
+
+/// The executor over a fixture deployment that must never be searched.
+#[cfg(unix)]
+fn admitting_executor() -> (Deployment, SynthesisExecutor) {
+    let deployment = Deployment::new("echo infeasible");
+    let executor = SynthesisExecutor {
+        connection: deployment.connect([7; 32]),
+        source_revision: [3; 32],
+    };
+    (deployment, executor)
+}
+
+#[cfg(unix)]
+fn admission(
+    executor: &SynthesisExecutor,
+    change: impl FnOnce(&mut Value),
+) -> Result<(Duration, i64, i64), String> {
+    let mut request = json!({
+        "profile": PROFILE,
+        "specification": {"scale": "1", "offset": "1"},
+        "lower": "-10",
+        "upper": "10",
+        "grammar": ["input", "increment"]
+    });
+    change(&mut request);
+    executor.admit(&request).map(|admitted| {
+        (
+            admitted.search_timeout,
+            admitted.problem.lower,
+            admitted.problem.upper,
+        )
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn admission_names_the_field_or_value_it_refuses() {
+    let (deployment, executor) = admitting_executor();
+    let rejected = |text: &str| canonical_integer(text).unwrap_err();
+    assert_eq!(admission(&executor, |_| {}), Ok((MAX_SEARCH, -10, 10)));
+    for (field, text, message) in [
+        (
+            "scale",
+            "01",
+            format!("specification.scale: {}", rejected("01")),
+        ),
+        (
+            "offset",
+            "x",
+            format!("specification.offset: {}", rejected("x")),
+        ),
+    ] {
+        assert_eq!(
+            admission(&executor, |request| request["specification"][field] =
+                json!(text)),
+            Err(message)
+        );
+    }
+    assert_eq!(
+        admission(&executor, |request| request["lower"] = json!("-0")),
+        Err(format!("lower: {}", rejected("-0")))
+    );
+    assert_eq!(
+        admission(&executor, |request| request["upper"] = json!("+1")),
+        Err(format!("upper: {}", rejected("+1")))
+    );
+    assert_eq!(
+        admission(&executor, |request| {
+            request["lower"] = json!("5");
+            request["upper"] = json!("4");
+        }),
+        Err("the interval 5..=4 is empty".to_string())
+    );
+    assert_eq!(
+        admission(&executor, |request| {
+            request["lower"] = json!("4");
+            request["upper"] = json!("4");
+        }),
+        Ok((MAX_SEARCH, 4, 4))
+    );
+    assert_eq!(
+        admission(&executor, |request| request["grammar"] = json!([])),
+        Err("the grammar must admit at least one term".to_string())
+    );
+    for milliseconds in [0, MAX_SEARCH_MS + 1] {
+        assert_eq!(
+            admission(&executor, |request| request["search_timeout_ms"] =
+                json!(milliseconds)),
+            Err(format!(
+                "search_timeout_ms must be in 1..={MAX_SEARCH_MS}, got {milliseconds}"
+            ))
+        );
+    }
+    for milliseconds in [1, MAX_SEARCH_MS] {
+        assert_eq!(
+            admission(&executor, |request| request["search_timeout_ms"] =
+                json!(milliseconds)),
+            Ok((Duration::from_millis(milliseconds), -10, 10))
+        );
+    }
+    assert!(admission(&executor, |request| request["profile"] = json!("other")).is_err());
+    assert!(!deployment.searched());
+}
+
+#[cfg(unix)]
+#[test]
+fn reuse_runs_only_a_validated_solution_for_the_same_problem_and_deployment() {
+    let task = problem(1, 1);
+    let (_deployment, solver, _bytes) = saved(&task);
+    let run = solver.synthesize(&task, limits()).unwrap();
+    assert_eq!(solver.reuse(&task, &run, 3), Ok(4));
+    assert_eq!(solver.reuse(&task, &run, -10), Ok(-9));
+    assert_eq!(
+        solver.reuse(&task, &run, 11),
+        Err(ArtifactError::OutsideAssumptions)
+    );
+    assert_eq!(
+        solver.reuse(&problem(1, 2), &run, 3),
+        Err(ArtifactError::Stale),
+        "another problem"
+    );
+    let elsewhere = Deployment::new("echo infeasible");
+    assert_eq!(
+        elsewhere.connect([8; 32]).reuse(&task, &run, 3),
+        Err(ArtifactError::Stale),
+        "another deployment"
+    );
+    let infeasible = elsewhere.connect([7; 32]);
+    let refuted = infeasible.synthesize(&task, limits()).unwrap();
+    assert_eq!(refuted.outcome(), &SynthesisOutcome::NoSolution);
+    assert_eq!(
+        infeasible.reuse(&task, &refuted, 3),
+        Err(ArtifactError::NoValidatedArtifact)
+    );
+}

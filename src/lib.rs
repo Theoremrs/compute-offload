@@ -1523,27 +1523,41 @@ fn validate_claim_obligations(checks: &[ClaimCheck]) -> Result<(), VerificationI
     }
     let mut ids = BTreeSet::new();
     for check in checks {
-        let blank = |value: &str| value.trim().is_empty();
-        let reason = if blank(&check.claim_id) || !ids.insert(check.claim_id.as_str()) {
-            "claim IDs must be nonempty and unique"
-        } else if check.required_node_ids.is_empty() && check.required_edges.is_empty() {
-            "claim has no structural obligation"
-        } else if check.required_node_ids.iter().any(|id| blank(id))
-            || check
-                .required_edges
-                .iter()
-                .any(|edge| blank(&edge.from_id) || blank(&edge.edge_type) || blank(&edge.to_id))
-        {
-            "required node and edge identities must be nonempty"
-        } else {
-            continue;
-        };
-        return Err(VerificationIssue {
-            claim_id: check.claim_id.clone(),
-            reason: reason.into(),
-        });
+        if let Some(reason) = claim_obligation_issue(check, &mut ids) {
+            return Err(VerificationIssue {
+                claim_id: check.claim_id.clone(),
+                reason: reason.into(),
+            });
+        }
     }
     Ok(())
+}
+
+/// Why one claim's obligation is malformed, given the claim IDs seen so far.
+fn claim_obligation_issue<'a>(
+    check: &'a ClaimCheck,
+    ids: &mut BTreeSet<&'a str>,
+) -> Option<&'static str> {
+    if is_blank(&check.claim_id) || !ids.insert(check.claim_id.as_str()) {
+        Some("claim IDs must be nonempty and unique")
+    } else if check.required_node_ids.is_empty() && check.required_edges.is_empty() {
+        Some("claim has no structural obligation")
+    } else if requires_blank_identity(check) {
+        Some("required node and edge identities must be nonempty")
+    } else {
+        None
+    }
+}
+
+fn requires_blank_identity(check: &ClaimCheck) -> bool {
+    check.required_node_ids.iter().any(|id| is_blank(id))
+        || check.required_edges.iter().any(|edge| {
+            is_blank(&edge.from_id) || is_blank(&edge.edge_type) || is_blank(&edge.to_id)
+        })
+}
+
+fn is_blank(value: &str) -> bool {
+    value.trim().is_empty()
 }
 
 fn graph_verification_issues(
@@ -2040,6 +2054,118 @@ fn clean_strings(values: Vec<String>) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::graph::{EdgeRecord, NodeRecord};
+
+    #[test]
+    fn claim_obligations_must_name_unique_claims_with_nonempty_structure() {
+        let edge = |from: &str, kind: &str, to: &str| RequiredEdge {
+            from_id: from.into(),
+            edge_type: kind.into(),
+            to_id: to.into(),
+        };
+        let check = |id: &str, nodes: &[&str], edges: Vec<RequiredEdge>| ClaimCheck {
+            claim_id: id.into(),
+            required_node_ids: nodes.iter().map(|node| node.to_string()).collect(),
+            required_edges: edges,
+        };
+        let issue = |id: &str, reason: &str| {
+            Err(VerificationIssue {
+                claim_id: id.into(),
+                reason: reason.into(),
+            })
+        };
+        assert_eq!(
+            validate_claim_obligations(&[]),
+            issue("", "at least one structural obligation is required")
+        );
+        let identities = "required node and edge identities must be nonempty";
+        let cases = [
+            (
+                vec![check(" ", &["a"], vec![])],
+                issue(" ", "claim IDs must be nonempty and unique"),
+            ),
+            (
+                vec![check("c", &["a"], vec![]), check("c", &["b"], vec![])],
+                issue("c", "claim IDs must be nonempty and unique"),
+            ),
+            (
+                vec![check("c", &[], vec![])],
+                issue("c", "claim has no structural obligation"),
+            ),
+            (
+                vec![check("c", &["a", " "], vec![])],
+                issue("c", identities),
+            ),
+            (
+                vec![check("c", &[], vec![edge(" ", "t", "b")])],
+                issue("c", identities),
+            ),
+            (
+                vec![check("c", &[], vec![edge("a", " ", "b")])],
+                issue("c", identities),
+            ),
+            (
+                vec![check("c", &[], vec![edge("a", "t", " ")])],
+                issue("c", identities),
+            ),
+            (
+                vec![
+                    check("c", &["a"], vec![]),
+                    check("d", &[], vec![edge("a", "t", "b")]),
+                ],
+                Ok(()),
+            ),
+        ];
+        for (checks, expected) in cases {
+            assert_eq!(validate_claim_obligations(&checks), expected, "{checks:?}");
+        }
+    }
+
+    #[test]
+    fn every_fixed_cpu_operation_names_its_affordance() {
+        let id = |kind: OperationKind| cpu_affordance_id(&Operation::new("op", kind));
+        let fixed = [
+            (OperationKind::PredicateFilter, "predicate.filter"),
+            (OperationKind::DatalogDerivation, "datalog.derive"),
+            (
+                OperationKind::ProbabilisticReliability,
+                "probabilistic.source_reliability",
+            ),
+            (OperationKind::GraphPageRank, "graph.pagerank"),
+            (OperationKind::GraphCommunity, "graph.communities"),
+            (OperationKind::GraphShortestPath, "graph.shortest_path"),
+            (OperationKind::SetIntersection, "set.intersection"),
+            (OperationKind::AdamicAdar, "graph.adamic_adar"),
+            (OperationKind::VerificationCheck, "verification.claim_check"),
+            (
+                OperationKind::EqualityRewrite,
+                executors::equality::AFFORDANCE_ID,
+            ),
+            (
+                OperationKind::UnarySynthesis,
+                executors::sygus::AFFORDANCE_ID,
+            ),
+        ];
+        for (kind, affordance) in fixed {
+            assert_eq!(id(kind.clone()), Some(affordance), "{kind:?}");
+        }
+        for kind in [
+            OperationKind::CodeSynthesisSurrogate,
+            OperationKind::NeuralSynthesis,
+            OperationKind::CodeExec,
+        ] {
+            assert_eq!(id(kind.clone()), None, "{kind:?}");
+        }
+        assert_eq!(
+            id(OperationKind::ConstraintOptimize),
+            cfg!(feature = "cp").then_some("constraint.optimize")
+        );
+        let mut temporal = Operation::new("op", OperationKind::ConstraintOptimize);
+        temporal.input_key = json!({"template": "temporal"});
+        assert_eq!(
+            cpu_affordance_id(&temporal),
+            cfg!(feature = "aries").then_some("constraint.temporal")
+        );
+    }
 
     fn expensive_model() -> PhysicalCandidate {
         PhysicalCandidate::model(

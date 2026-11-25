@@ -138,7 +138,7 @@ pub(super) struct LockedAttempt {
 }
 
 impl LockedAttempt {
-    fn open(path: PathBuf) -> Result<Option<Self>, WorkerError> {
+    pub(super) fn open(path: PathBuf) -> Result<Option<Self>, WorkerError> {
         let lock = match OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -289,5 +289,44 @@ fn record_error(error: serde_json::Error) -> WorkerError {
 impl From<io::Error> for WorkerError {
     fn from(error: io::Error) -> Self {
         Self::AttemptStorage(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::{Reservation, SpendKind};
+    use crate::CostEstimate;
+
+    fn call() -> WorkerCall {
+        WorkerCall {
+            alias: "cheap".into(),
+            model_id: "cheap-model".into(),
+            reservation: Reservation {
+                reservation_id: "r1".into(),
+                operation_id: "filter".into(),
+                invocation_id: "call".into(),
+                kind: SpendKind::SemanticWork,
+                estimated: CostEstimate::default(),
+                estimated_dollars: None,
+            },
+            receipt: None,
+        }
+    }
+
+    #[test]
+    fn discarding_a_call_removes_only_its_journal_entry() {
+        let directory = tempfile::tempdir().expect("attempt directory");
+        let attempt = LockedAttempt::open(directory.path().to_path_buf())
+            .expect("open attempt")
+            .expect("attempt directory exists");
+        attempt.record_call(0, &call()).expect("record first call");
+        attempt.record_call(1, &call()).expect("record second call");
+        attempt.discard_call(1).expect("discard second call");
+        assert_eq!(attempt.calls().expect("read calls"), [call()]);
+        assert!(matches!(
+            attempt.discard_call(1),
+            Err(WorkerError::AttemptStorage(_))
+        ));
     }
 }
