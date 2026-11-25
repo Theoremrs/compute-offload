@@ -131,13 +131,17 @@ struct Domain<'a> {
     agents: BTreeMap<&'a str, usize>,
 }
 
+/// The problem's collection sizes and horizon are within the solver's limits.
+fn check_problem_size(problem: &TemporalProblem) -> Result<(), CpError> {
+    check_size(problem.tasks.len(), LIMITS.max_tasks, "tasks")?;
+    check_size(problem.agents.len(), LIMITS.max_agents, "agents")?;
+    check_size(problem.resources.len(), LIMITS.max_resources, "resources")?;
+    check_value(problem.horizon, "horizon", false)
+}
+
 impl<'a> Domain<'a> {
     fn validate(problem: &'a TemporalProblem) -> Result<Self, CpError> {
-        check_size(problem.tasks.len(), LIMITS.max_tasks, "tasks")?;
-        check_size(problem.agents.len(), LIMITS.max_agents, "agents")?;
-        check_size(problem.resources.len(), LIMITS.max_resources, "resources")?;
-        check_value(problem.horizon, "horizon", false)?;
-
+        check_problem_size(problem)?;
         let tasks = index_unique(
             problem.tasks.iter().map(|t| t.schedule.id.as_str()),
             "tasks",
