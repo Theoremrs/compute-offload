@@ -1272,27 +1272,16 @@ fn dispatch_ready_step(
             state.select_external_fallback(index, step);
             return Ok(Some(operation));
         }
-        let reservation;
-        (operation, reservation) = admit_step(operation, &step, state, &planner, budget)?;
-        if !matches!(step.selected.executor, ExecutorKind::Learned { .. }) {
-            let receipt = execute_ready_step(&operation, &step, registry, context);
-            break crate::executors::account_dispatch(
-                &operation,
-                receipt,
-                budget,
-                reservation.as_ref(),
-            );
-        }
-        let (dispatch, feedback) = dispatch_learned(
-            &mut operation,
+        let dispatch;
+        (operation, dispatch) = admit_and_dispatch(
+            state,
+            operation,
             &step,
+            registry,
+            context,
             &mut planner,
             budget,
-            reservation.as_ref(),
-        );
-        state
-            .learned_feedback
-            .extend(feedback.filter(|sample| sample.raw_confidence.is_finite()));
+        )?;
         match dispatch {
             LearnedDispatch::Terminal(receipt) => break receipt,
             LearnedDispatch::Retry(handoff) => {
@@ -1306,6 +1295,51 @@ fn dispatch_ready_step(
         .insert(operation.operation_id, operation.input_key);
     state.record_terminal(receipt);
     Ok(None)
+}
+
+/// Admit the step, take its hold and dispatch it once: a registered route
+/// settles in one attempt, a learned route may hand off to a retry.
+fn admit_and_dispatch(
+    state: &mut ResumeState,
+    operation: Operation,
+    step: &crate::PlannedOperation,
+    registry: &ExecutorRegistry,
+    context: &ExecutionContext,
+    planner: &mut Cow<'_, OperationPlanner>,
+    budget: Option<&BudgetLedger>,
+) -> Result<(Operation, LearnedDispatch), Box<StepRefusal>> {
+    let (mut operation, reservation) = admit_step(operation, step, state, planner, budget)?;
+    if !matches!(step.selected.executor, ExecutorKind::Learned { .. }) {
+        let receipt = execute_ready_step(&operation, step, registry, context);
+        let receipt =
+            crate::executors::account_dispatch(&operation, receipt, budget, reservation.as_ref());
+        return Ok((operation, LearnedDispatch::Terminal(receipt)));
+    }
+    let dispatch = run_learned(
+        state,
+        &mut operation,
+        step,
+        planner,
+        budget,
+        reservation.as_ref(),
+    );
+    Ok((operation, dispatch))
+}
+
+/// Dispatch a learned route, keeping only feedback with a finite raw score.
+fn run_learned(
+    state: &mut ResumeState,
+    operation: &mut Operation,
+    step: &crate::PlannedOperation,
+    planner: &mut Cow<'_, OperationPlanner>,
+    budget: Option<&BudgetLedger>,
+    reservation: Option<&Reservation>,
+) -> LearnedDispatch {
+    let (dispatch, feedback) = dispatch_learned(operation, step, planner, budget, reservation);
+    state
+        .learned_feedback
+        .extend(feedback.filter(|sample| sample.raw_confidence.is_finite()));
+    dispatch
 }
 
 /// A receipt that settles the step without dispatching it: a quality block,
