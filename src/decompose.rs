@@ -202,11 +202,14 @@ fn validate_operation(index: usize, raw: &Value) -> Result<(String, Operation), 
         .ok_or(DecomposeError::MissingOperationId { index })?
         .to_string();
     check_quality_floor(op_object, &operation_id)?;
-    let operation: Operation =
+    let mut operation: Operation =
         serde_json::from_value(raw.clone()).map_err(|e| DecomposeError::InvalidOperation {
             index,
             reason: e.to_string(),
         })?;
+    // Lookups and duplicate detection use the trimmed id, so the operation
+    // carries the same one.
+    operation.operation_id.clone_from(&operation_id);
     validate_binding_shapes(&operation.input_key, "").map_err(|(pointer, reason)| {
         DecomposeError::InvalidBinding {
             operation_id: operation_id.clone(),
@@ -832,18 +835,18 @@ mod tests {
         ]}))
         .expect("boundary floors validate");
         assert_eq!(operations.len(), 2);
-        // Current behaviour, not an endorsement: the id check trims, but the
-        // operation keeps its padded id, so a dependency on the trimmed name
-        // passes the lookup and then never resolves in the cycle check.
-        assert_eq!(
-            reject(json!({"operations": [
-                {"operation_id": " lo ", "kind": "neural_synthesis"},
-                {"operation_id": "hi", "kind": "neural_synthesis", "dependencies": ["lo"]}
-            ]})),
-            DecomposeError::DependencyCycle {
-                involved: vec!["hi".into()]
-            }
-        );
+        // The trimmed id is the operation's identity everywhere: the plan
+        // carries it, and a dependency on the trimmed name resolves.
+        let operations = validate_operation_dag(&json!({"operations": [
+            {"operation_id": " lo ", "kind": "neural_synthesis"},
+            {"operation_id": "hi", "kind": "neural_synthesis", "dependencies": ["lo"]}
+        ]}))
+        .expect("a padded id is its trimmed id");
+        let ids: Vec<&str> = operations
+            .iter()
+            .map(|operation| operation.operation_id.as_str())
+            .collect();
+        assert_eq!(ids, ["lo", "hi"]);
     }
 
     #[test]
