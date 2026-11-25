@@ -29,7 +29,7 @@ use pumpkin_solver::core::results::{
     OptimisationResult, ProblemSolution, Solution, SolutionReference,
 };
 use pumpkin_solver::core::termination::TimeBudget;
-use pumpkin_solver::core::variables::{DomainId, Literal, TransformableVariable};
+use pumpkin_solver::core::variables::{AffineView, DomainId, Literal, TransformableVariable};
 use pumpkin_solver::core::DefaultBrancher;
 use pumpkin_solver::propagators::disjunctive::ArgDisjunctiveTask;
 use pumpkin_solver::Solver;
@@ -548,6 +548,24 @@ impl PackBounds {
     }
 }
 
+/// One linear term per item whose weight is nonzero. A zero weight adds
+/// nothing to the sum, and Pumpkin panics on a view scaled by zero.
+fn weighted_terms(
+    decisions: &[DomainId],
+    items: &[PackItem],
+    field: &str,
+    weight: impl Fn(&PackItem) -> u64,
+) -> Result<Vec<AffineView<DomainId>>, CpError> {
+    let mut terms = Vec::with_capacity(items.len());
+    for (decision, item) in decisions.iter().zip(items) {
+        let weight = checked_i32(field, weight(item))?;
+        if weight != 0 {
+            terms.push(decision.scaled(weight));
+        }
+    }
+    Ok(terms)
+}
+
 struct PackModel<'a> {
     problem: &'a PackProblem,
     exclusions: &'a BTreeSet<(usize, usize)>,
@@ -570,15 +588,10 @@ impl<'a> PackModel<'a> {
         let objective =
             solver.new_named_bounded_integer(0, bounds.objective_upper, "pack_objective");
 
-        let budget_terms = decisions
-            .iter()
-            .zip(&problem.items)
-            .map(|(decision, item)| {
-                checked_i32("items.cost", item.cost).map(|cost| decision.scaled(cost))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        // With no items the budget bounds nothing, and Pumpkin refuses a
-        // linear constraint over no variables.
+        let budget_terms =
+            weighted_terms(&decisions, &problem.items, "items.cost", |item| item.cost)?;
+        // With no costed items the budget bounds nothing, and Pumpkin refuses
+        // a linear constraint over no variables.
         if !budget_terms.is_empty() {
             let tag = solver.new_constraint_tag();
             let _ = solver
@@ -590,14 +603,10 @@ impl<'a> PackModel<'a> {
                 .post();
         }
 
-        let mut objective_terms = decisions
-            .iter()
-            .zip(&problem.items)
-            .map(|(decision, item)| {
-                checked_i32("items.value_scaled", item.value_scaled)
-                    .map(|value| decision.scaled(value))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut objective_terms =
+            weighted_terms(&decisions, &problem.items, "items.value_scaled", |item| {
+                item.value_scaled
+            })?;
         objective_terms.push(objective.scaled(-1));
         let tag = solver.new_constraint_tag();
         let _ = solver
@@ -3082,5 +3091,32 @@ mod tests {
             assert_eq!(outcome.objective, Some(scaled_objective(0)));
             assert!(outcome.proof.is_some(), "{outcome:?}");
         }
+    }
+
+    #[test]
+    fn zero_cost_and_zero_value_items_are_packed_without_panicking() {
+        let outcome = ConstraintOptimizeExecutor::default()
+            .optimise(ConstraintOptimizeInput::Pack(PackProblem {
+                items: vec![
+                    pack_item("free", 0, 4_000),
+                    pack_item("worthless", 2, 0),
+                    pack_item("paid", 3, 5_000),
+                ],
+                budget: 4,
+            }))
+            .expect("zero coefficients are valid pack input");
+        assert_eq!(outcome.status, CpStatus::Optimal, "{outcome:?}");
+        assert_eq!(outcome.objective, Some(scaled_objective(9_000)));
+        let chosen = outcome.solution["chosen"]
+            .as_array()
+            .expect("chosen is a list");
+        assert!(chosen.contains(&json!("free")), "{outcome:?}");
+        assert!(chosen.contains(&json!("paid")), "{outcome:?}");
+        assert!(
+            outcome.solution["used_budget"]
+                .as_u64()
+                .is_some_and(|used| used <= 4),
+            "{outcome:?}"
+        );
     }
 }
