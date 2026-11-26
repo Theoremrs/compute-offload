@@ -798,6 +798,7 @@ name = "compute-offload"
 version = "0.1.0"
 dependencies = [
  "aries-solver",
+ "bm25",
  "datafusion",
  "hmac",
  "jsonschema",

@@ -64,6 +64,9 @@ egraph = { package = "rustyred-egraph", version = "=0.1.0-beta.2", git = "https:
 # regardless of the package rename. `query-rewrite` feature only.
 rustyred_thg_query_saturate = { package = "rustyred-query-saturate", version = "=0.1.0-beta.2", optional = true, git = "https://github.com/Travis-Gilbert/RustyRedDB", rev = "bf6e58ef633de88ae6e0816a9ac43db0bce6b942" }
 rustyred_thg_core = { package = "rustyred-engine", version = "=0.1.0-beta.2", optional = true, git = "https://github.com/Travis-Gilbert/RustyRedDB", rev = "bf6e58ef633de88ae6e0816a9ac43db0bce6b942" }
+# BM25 ranking with a stemming, stopword-removing tokenizer for capability
+# retrieval in the automatic frontend.
+bm25 = "2.3.2"
 # Pricing table parsing for the observed cost model.
 toml = "0.8"
 # Keep Pumpkin's pre-1.0 API behind `executors::cp::ConstraintSolverBackend`.

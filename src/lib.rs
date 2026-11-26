@@ -27,6 +27,7 @@ pub mod enclosure;
 pub mod episodes;
 pub mod executors;
 pub mod feedback;
+pub mod frontend;
 pub mod graph;
 pub mod grounding;
 pub mod incremental;
