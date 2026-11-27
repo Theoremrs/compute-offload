@@ -160,3 +160,89 @@ fn classes(receipt: &ExecutionReceipt) -> Vec<EvidenceClass> {
         | ExecutorKind::Learned { .. } => EvidenceClass::ModelHypothesis,
     }]
 }
+
+/// Longest rendering of one value before it is cut and cited by handle only.
+const VALUE_CHARS: usize = 4000;
+
+/// The block a host places in the model's context: each result cited by its
+/// handle and evidence class, then the work still left to the model.
+pub fn render_context(outcomes: &[ObligationOutcome]) -> String {
+    let mut out = String::new();
+    for outcome in outcomes {
+        out.push_str(&format!(
+            "Computed by compute-offload for: {}\n",
+            outcome.grounding.objective
+        ));
+        for evidence in &outcome.evidence {
+            out.push_str(&format!(
+                "- [{}] {} ({}) {}: {}\n",
+                evidence_label(&evidence.classes),
+                evidence.operation_id,
+                kind_label(&evidence.kind),
+                evidence.handle,
+                bounded(&evidence.value),
+            ));
+        }
+        if !outcome.unresolved.is_empty() {
+            out.push_str("Left to the model:\n");
+        }
+        for unresolved in &outcome.unresolved {
+            out.push_str(&format!(
+                "- {} ({}): {} [{}]\n",
+                unresolved.operation_id,
+                kind_label(&unresolved.kind),
+                unresolved.description,
+                reason_label(&unresolved.reason),
+            ));
+        }
+    }
+    out
+}
+
+fn label<T: Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(Value::String(s)) => s,
+        _ => String::new(),
+    }
+}
+
+fn kind_label(kind: &OperationKind) -> String {
+    label(kind)
+}
+
+fn evidence_label(classes: &[EvidenceClass]) -> String {
+    classes.iter().map(label).collect::<Vec<_>>().join(",")
+}
+
+fn reason_label(reason: &UnresolvedReason) -> &'static str {
+    match reason {
+        UnresolvedReason::ModelRouted { .. } => "model_routed",
+        UnresolvedReason::Failed { .. } => "failed",
+        UnresolvedReason::Blocked { .. } => "blocked",
+    }
+}
+
+fn bounded(value: &Value) -> String {
+    let text = value.to_string();
+    match text.char_indices().nth(VALUE_CHARS) {
+        Some((cut, _)) => format!("{}... (truncated; cite the handle)", &text[..cut]),
+        None => text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_value_is_cut_at_the_bound_and_points_at_its_handle() {
+        let long = Value::String("x".repeat(VALUE_CHARS * 2));
+        let rendered = bounded(&long);
+        assert!(rendered.ends_with("... (truncated; cite the handle)"));
+        assert_eq!(
+            rendered.chars().filter(|c| *c == 'x').count(),
+            VALUE_CHARS - 1
+        );
+        assert_eq!(bounded(&serde_json::json!([1])), "[1]");
+    }
+}

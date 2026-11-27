@@ -30,10 +30,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::decompose::{self, DecomposeError};
-use crate::graph::stable_hash;
-use crate::{Operation, OperationKind};
+use crate::executors::ExecutorRegistry;
+use crate::graph::{stable_hash, GraphSnapshot};
+use crate::{Operation, OperationKind, OperationPlanner};
 
-pub use execute::{execute, Evidence, ObligationOutcome, Unresolved, UnresolvedReason};
+pub use execute::{
+    execute, render_context, Evidence, ObligationOutcome, Unresolved, UnresolvedReason,
+};
 pub use index::{
     assurance, Availability, CapabilityDescriptor, CapabilityIndex, CapabilityMatch, Embedder,
     ALL_KINDS,
@@ -248,6 +251,62 @@ pub enum FrontendError {
     UnsupportedVersion(u32),
 }
 
+/// What a host does next with a task, after any ready work has run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Offload {
+    /// Leave the task to the model.
+    Pass { record: DetectionRecord },
+    /// Ready obligations ran; put [`render_context`] of `outcomes` in front of
+    /// the model.
+    Executed {
+        outcomes: Vec<ObligationOutcome>,
+        record: DetectionRecord,
+    },
+    /// Send `request` to the host's model, then [`Frontend::offload_resume`].
+    NeedsFormulation {
+        request: Box<FormulationRequest>,
+        state: Box<FormulationState>,
+        record: DetectionRecord,
+    },
+}
+
+/// The host services ready obligations run on.
+pub struct Runtime<'a> {
+    pub snapshot: Option<GraphSnapshot>,
+    pub planner: &'a OperationPlanner,
+    pub registry: &'a ExecutorRegistry,
+}
+
+impl Runtime<'_> {
+    fn advance(&self, compilation: Compilation) -> Offload {
+        match compilation {
+            Compilation::Pass { record } => Offload::Pass { record },
+            Compilation::Ready {
+                obligations,
+                record,
+            } => Offload::Executed {
+                outcomes: execute(
+                    obligations,
+                    self.snapshot.clone(),
+                    self.planner,
+                    self.registry,
+                ),
+                record,
+            },
+            Compilation::NeedsFormulation {
+                request,
+                state,
+                record,
+            } => Offload::NeedsFormulation {
+                request,
+                state,
+                record,
+            },
+        }
+    }
+}
+
 /// Recognizes explicit structure in a task and lowers it without a model.
 /// `None` means the structure is not this lowerer's.
 pub trait StructuralLowerer: Send + Sync {
@@ -399,6 +458,35 @@ impl Frontend {
             state: Box::new(FormulationState::new(task.clone(), matches)),
             record,
         })
+    }
+
+    /// [`Frontend::compile`], then run whatever is ready.
+    ///
+    /// # Errors
+    ///
+    /// As [`Frontend::compile`].
+    pub fn offload(
+        &self,
+        task: &TaskState,
+        runtime: &Runtime<'_>,
+    ) -> Result<Offload, FrontendError> {
+        self.compile(task)
+            .map(|compilation| runtime.advance(compilation))
+    }
+
+    /// [`Frontend::resume`], then run the lowered work.
+    ///
+    /// # Errors
+    ///
+    /// As [`Frontend::resume`].
+    pub fn offload_resume(
+        &self,
+        state: &FormulationState,
+        emission: &Value,
+        runtime: &Runtime<'_>,
+    ) -> Result<Offload, FrontendError> {
+        self.resume(state, emission)
+            .map(|compilation| runtime.advance(compilation))
     }
 
     /// Accept the host model's emission for a formulation request.

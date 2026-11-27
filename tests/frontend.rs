@@ -434,3 +434,75 @@ fn the_policy_bounds_how_many_capabilities_formulation_sees() {
     };
     assert_eq!(request.capabilities, vec![OperationKind::GraphShortestPath]);
 }
+
+fn runtime<'a>(
+    planner: &'a OperationPlanner,
+    registry: &'a ExecutorRegistry,
+) -> frontend::Runtime<'a> {
+    frontend::Runtime {
+        snapshot: None,
+        planner,
+        registry,
+    }
+}
+
+#[test]
+fn offload_takes_a_task_to_its_next_step_in_one_call() {
+    let (planner, registry) = (planner(), registry());
+    let frontend = builtin();
+    let chat = TaskState::new("o1", "Tell me a joke about cats");
+    assert!(matches!(
+        frontend.offload(&chat, &runtime(&planner, &registry)),
+        Ok(frontend::Offload::Pass { .. })
+    ));
+
+    let explicit = TaskState::new("o2", "overlap")
+        .with_structured("operations", json!([overlap_operation("overlap")]));
+    let Ok(frontend::Offload::Executed { outcomes, .. }) =
+        frontend.offload(&explicit, &runtime(&planner, &registry))
+    else {
+        panic!("explicit work must execute");
+    };
+    assert_eq!(
+        outcomes[0].evidence[0].value["intersection"],
+        json!(["ben", "cy"])
+    );
+
+    let loose = TaskState::new("o3", OVERLAP_TASK);
+    let Ok(frontend::Offload::NeedsFormulation { state, .. }) =
+        frontend.offload(&loose, &runtime(&planner, &registry))
+    else {
+        panic!("a loose task must ask for formulation");
+    };
+    let emission = json!({"operations": [overlap_operation("both")]});
+    let Ok(frontend::Offload::Executed { outcomes, .. }) =
+        frontend.offload_resume(&state, &emission, &runtime(&planner, &registry))
+    else {
+        panic!("the emission must execute");
+    };
+    assert_eq!(outcomes[0].evidence[0].operation_id, "both");
+}
+
+#[test]
+fn rendered_context_cites_each_result_and_names_what_is_left_to_the_model() {
+    let (planner, registry) = (planner(), registry());
+    let task = TaskState::new("r", OVERLAP_TASK).with_structured(
+        "operations",
+        json!([
+            overlap_operation("overlap"),
+            {"operation_id": "explain", "kind": "neural_synthesis", "description": "explain the overlap"}
+        ]),
+    );
+    let Ok(frontend::Offload::Executed { outcomes, .. }) =
+        builtin().offload(&task, &runtime(&planner, &registry))
+    else {
+        panic!("must execute");
+    };
+    let context = frontend::render_context(&outcomes);
+    let handle = &outcomes[0].evidence[0].handle;
+    assert!(context.contains(handle.as_str()), "{context}");
+    assert!(context.contains(r#"["ben","cy"]"#), "{context}");
+    assert!(context.contains("exact_computation"), "{context}");
+    assert!(context.contains("explain the overlap"), "{context}");
+    assert!(context.contains(OVERLAP_TASK), "{context}");
+}
