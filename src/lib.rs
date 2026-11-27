@@ -27,6 +27,7 @@ pub mod enclosure;
 pub mod episodes;
 pub mod executors;
 pub mod feedback;
+pub mod frontend;
 pub mod graph;
 pub mod grounding;
 pub mod incremental;
@@ -110,6 +111,8 @@ pub enum OperationKind {
     EqualityRewrite,
     /// Bounded unary integer synthesis in a host-admitted cvc5 profile.
     UnarySynthesis,
+    /// Exact binary rational arithmetic with declared units and representation.
+    NumericCalculation,
 }
 
 impl OperationKind {
@@ -132,6 +135,7 @@ impl OperationKind {
             | Self::SetIntersection
             | Self::AdamicAdar
             | Self::EqualityRewrite
+            | Self::NumericCalculation
             | Self::UnarySynthesis => OffloadAxis::SymbolicOffload,
         }
     }
@@ -157,6 +161,7 @@ impl OperationKind {
                 | Self::GraphShortestPath
                 | Self::SetIntersection
                 | Self::AdamicAdar
+                | Self::NumericCalculation
                 | Self::VerificationCheck
         )
     }
@@ -582,9 +587,20 @@ impl InMemoryComputationCache {
         graph_version: u64,
         receipt: &executors::ExecutionReceipt,
     ) -> CachedComputation {
-        let mut entry = self.put(
-            operation,
+        let entry = Self::entry_from_receipt(operation, graph_version, receipt);
+        self.insert_entry(entry.clone());
+        entry
+    }
+
+    pub(crate) fn entry_from_receipt(
+        operation: &Operation,
+        graph_version: u64,
+        receipt: &executors::ExecutionReceipt,
+    ) -> CachedComputation {
+        let mut entry = Self::entry_for(
+            &operation.clone().normalized(),
             graph_version,
+            CacheMaintenance::Versioned,
             receipt.output.clone(),
             json!({"source_receipt": receipt.receipt_hash}),
         );
@@ -593,7 +609,6 @@ impl InMemoryComputationCache {
         entry.coverage = receipt.coverage.clone();
         entry.quality_reports = receipt.quality_reports.clone();
         entry.source_receipt = Some(receipt.receipt_hash.clone());
-        self.insert_entry(entry.clone());
         entry
     }
 
@@ -1946,6 +1961,7 @@ fn cpu_affordance_id(operation: &Operation) -> Option<&'static str> {
         OperationKind::GraphCommunity => Some("graph.communities"),
         OperationKind::GraphShortestPath => Some("graph.shortest_path"),
         OperationKind::SetIntersection => Some("set.intersection"),
+        OperationKind::NumericCalculation => Some("numeric.calculate"),
         OperationKind::AdamicAdar => Some("graph.adamic_adar"),
         OperationKind::VerificationCheck => Some("verification.claim_check"),
         OperationKind::ConstraintCheck => {

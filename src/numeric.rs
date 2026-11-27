@@ -230,23 +230,28 @@ pub fn calculate(request: &Value) -> Calculation {
     Request::from_json(request)
 }
 
+pub(crate) fn validate_request(value: &Value) -> Result<(), String> {
+    Request::parse_json(value)?
+        .admit()
+        .map(|_| ())
+        .map_err(|(_, detail)| detail)
+}
+
 impl Request {
+    fn parse_json(value: &Value) -> Result<Self, String> {
+        check_json_bounds(value).map_err(|error| error.message)?;
+        Self::deserialize(value).map_err(|error| error.to_string())
+    }
+
     /// Admits and evaluates a portable request, applying the shared control
     /// message bounds first so an oversized declaration never reaches the parser.
     pub fn from_json(value: &Value) -> Calculation {
-        if let Err(error) = check_json_bounds(value) {
-            return Calculation::Refused {
-                identity: None,
-                reason: Refusal::InvalidRequest,
-                detail: error.message,
-            };
-        }
-        match Self::deserialize(value) {
+        match Self::parse_json(value) {
             Ok(request) => request.evaluate(),
-            Err(error) => Calculation::Refused {
+            Err(detail) => Calculation::Refused {
                 identity: None,
                 reason: Refusal::InvalidRequest,
-                detail: error.to_string(),
+                detail,
             },
         }
     }

@@ -102,11 +102,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::{Builder, NamedTempFile};
 
-use crate::contracts::{ContractError, InvocationId, OperationId, RevisionId, ScopeId, SourceId};
+use crate::contracts::{
+    ContractError, EvidenceClass, InvocationId, OperationId, RevisionId, ScopeId, SourceId,
+};
 use crate::executors::ExecutionReceipt;
 use crate::graph::stable_hash;
 use crate::storage::{create_private_directory, sync_directory, FileLock};
-use crate::{cache_key_for_operation, ExecutorKind, Operation};
+use crate::{
+    cache_key_for_operation, CachedComputation, ExecutorKind, InMemoryComputationCache, Operation,
+    OperationKind,
+};
 
 use super::dependency::{evaluate, DependencyVersions, Freshness};
 
@@ -666,6 +671,46 @@ impl FileDependencyCache {
         let record = self.deliver_retraction(scope, run_id, record)?;
         let artifact = record.clone().into_artifact(run_id)?;
         lookup_outcome(&directory, &record.state, artifact, view)
+    }
+
+    /// Admit a specific durable exact result to a fresh planner cache for this turn.
+    ///
+    /// The host selects the run and supplies its current dependency view. Only
+    /// self-contained calculations and set intersections with recorded exact
+    /// evidence are eligible. A cache entry belongs to the view used to admit it.
+    ///
+    /// # Errors
+    /// Returns the same scope, integrity and storage errors as [Self::lookup].
+    pub fn lookup_exact_computation(
+        &self,
+        scope: &ScopeId,
+        run_id: &str,
+        view: &DependencyVersions,
+        operation: &Operation,
+        graph_version: u64,
+    ) -> Result<Option<CachedComputation>, CacheError> {
+        if !matches!(
+            operation.kind,
+            OperationKind::NumericCalculation | OperationKind::SetIntersection
+        ) || !operation.dependencies.is_empty()
+            || !crate::binding::collect_binding_targets(&operation.input_key).is_empty()
+        {
+            return Ok(None);
+        }
+        let LookupOutcome::Fresh { artifact, receipt } = self.lookup(scope, run_id, view)? else {
+            return Ok(None);
+        };
+        if artifact.cache_key != cache_key_for_operation(operation)
+            || receipt.executor != ExecutorKind::CpuAffordance
+            || !receipt.evidence.contains(&EvidenceClass::ExactComputation)
+        {
+            return Ok(None);
+        }
+        Ok(Some(InMemoryComputationCache::entry_from_receipt(
+            operation,
+            graph_version,
+            &receipt,
+        )))
     }
 
     /// Return the receipt recorded for a run, whatever its durable state.

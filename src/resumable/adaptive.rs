@@ -218,6 +218,7 @@ fn is_appendable(kind: &OperationKind) -> bool {
         | OperationKind::GraphShortestPath
         | OperationKind::SetIntersection
         | OperationKind::AdamicAdar
+        | OperationKind::NumericCalculation
         | OperationKind::EqualityRewrite
         | OperationKind::UnarySynthesis
         | OperationKind::VerificationCheck

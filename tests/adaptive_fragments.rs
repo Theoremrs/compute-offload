@@ -1116,3 +1116,109 @@ fn an_append_refuses_a_checkpoint_that_already_finished() {
     );
     assert_eq!(effects(&scenario.marker), ["read"]);
 }
+
+#[test]
+fn frontend_returns_exact_evidence_alongside_a_synthesis_frontier() {
+    use compute_offload::frontend::{CapabilityIndex, Frontend, Offload, Runtime, TaskState};
+
+    let registry = ExecutorRegistry::default();
+    let planner = OperationPlanner::new(PlannerConfig::default());
+    let runtime = Runtime {
+        planner: &planner,
+        registry: &registry,
+        snapshot: None,
+    };
+    let frontend = Frontend::new(CapabilityIndex::builtin(&registry));
+    let objective = "Compare the IDs, choose a label, then check its membership.";
+    let task = TaskState::new("mixed", objective).with_structured(
+        "operations",
+        json!([
+            {"operation_id": "exact", "kind": "set_intersection",
+             "input_key": {"left": ["a", "b"], "right": ["b", "c"]}},
+            {"operation_id": "label", "kind": "neural_synthesis",
+             "input_key": {"prior": {"$from": "exact", "path": "/intersection"}}},
+            {"operation_id": "check", "kind": "set_intersection",
+             "input_key": {"left": [{"$from": "label", "path": "/id"}], "right": ["b"]}}
+        ]),
+    );
+
+    let initial = frontend
+        .offload(&task, &runtime)
+        .expect("the mixed task runs");
+    let Offload::Executed { outcomes, .. } = initial else {
+        panic!("expected partial execution, got {initial:?}");
+    };
+    let outcome = &outcomes[0];
+    assert_eq!(outcome.grounding.objective, objective);
+    assert_eq!(outcome.evidence[0].value["intersection"], json!(["b"]));
+    let frontier = outcome
+        .pending_synthesis
+        .as_ref()
+        .expect("synthesis pauses the DAG");
+    assert_eq!(frontier.requests[0].operation_id, "label");
+    let prompt = &frontier.requests[0].prompt;
+    assert!(prompt.contains(r#"["b"]"#), "{prompt}");
+    assert!(
+        outcome.unresolved.is_empty(),
+        "pending work is tracked by the frontier"
+    );
+
+    let mut appended = outcome.clone();
+    appended.pending_synthesis.as_mut().unwrap().request_state =
+        compute_offload::resumable::adaptive::append_fragment(
+            &frontier.request_state,
+            &json!({"operations": [{
+                "operation_id": "additional",
+                "kind": "set_intersection",
+                "dependencies": ["label"],
+                "input_key": {"left": ["a", "b"], "right": ["a"]}
+            }]}),
+            &registry,
+            &planner,
+        )
+        .expect("extend the current frontier without replaying it");
+    let complete = appended
+        .resume_synthesis(
+            vec![SynthesisResult {
+                operation_id: "label".into(),
+                output: json!({"id": "b"}),
+                cost: CostEstimate::default(),
+                raw_confidence: None,
+                observed_success: None,
+                model_id: Some("fixture".into()),
+            }],
+            &runtime,
+        )
+        .expect("correlate the reply and complete the exact follow-ups");
+    assert!(complete.pending_synthesis.is_none());
+    assert!(complete.execution_error.is_none());
+    assert!(complete.unresolved.is_empty());
+    assert_eq!(complete.grounding.objective, objective);
+    assert_eq!(complete.evidence.len(), 3);
+    assert_eq!(
+        complete.evidence[0], outcome.evidence[0],
+        "the first receipt is reused verbatim"
+    );
+    for (id, expected) in [("check", "b"), ("additional", "a")] {
+        let evidence = complete
+            .evidence
+            .iter()
+            .find(|evidence| evidence.operation_id == id)
+            .unwrap();
+        assert_eq!(evidence.value["intersection"], json!([expected]));
+    }
+    assert_eq!(
+        complete
+            .run
+            .receipts
+            .iter()
+            .filter(|receipt| receipt.operation_id == "exact")
+            .count(),
+        1
+    );
+    assert!(complete
+        .run
+        .receipts
+        .iter()
+        .any(|receipt| receipt.operation_id == "label"));
+}

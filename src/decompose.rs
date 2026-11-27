@@ -19,9 +19,12 @@ use serde_json::Value;
 use crate::binding::collect_binding_targets;
 use crate::{OffloadPlan, Operation, OperationKind, OperationPlanner, PlannerConfig};
 
-/// System prompt instructing a model to emit a conforming operation DAG. The
-/// host appends the natural-language task and expects JSON back.
-pub const DECOMPOSE_SYSTEM_PROMPT: &str = r#"You are an operation planner for a compute-offload engine. Given a task, emit
+// The prompt is assembled with `concat!` from literal fragments so each kind's
+// guidance has one home, shared by this published prompt and by the focused
+// formulation prompt that carries only the kinds a task selected.
+macro_rules! prompt_fragment {
+    (header) => {
+        r#"You are an operation planner for a compute-offload engine. Given a task, emit
 a JSON object describing the work as a DAG of operations, so a router can send
 each operation to its cheapest sufficient executor (an exact CPU engine, a cache,
 a cheap model, or an expensive model) instead of doing everything in one large
@@ -46,15 +49,27 @@ Emit ONLY a JSON object of this shape, with no prose:
 }
 
 Kinds:
-- predicate_filter: a cheap boolean filter over rows. Put it before expensive
+"#
+    };
+    (predicate_filter) => {
+        r#"- predicate_filter: a cheap boolean filter over rows. Put it before expensive
   work so the expensive step runs on pruned input. Set selectivity in [0,1].
-- datalog_derivation: exact logical derivation. Existing reachability uses
+"#
+    };
+    (datalog_derivation) => {
+        r#"- datalog_derivation: exact logical derivation. Existing reachability uses
   input_key.edges. Fixed substrate rules use input_key.rule_id and facts;
   other programs use input_key.rules (egglog relational text) and relations
   (a map of relation names to scalar tuples). Never mix these input modes.
-- probabilistic_reliability: Beta-Bernoulli reliability from corroborations and
+"#
+    };
+    (probabilistic_reliability) => {
+        r#"- probabilistic_reliability: Beta-Bernoulli reliability from corroborations and
   contradictions.
-- constraint_check: an exact SMT consistency, entailment, or counterexample
+"#
+    };
+    (constraint_check) => {
+        r#"- constraint_check: an exact SMT consistency, entailment, or counterexample
   check. Use input_key as either [{"claim_id":"...","formula":"..."}] or an
   SMT-LIB2 script string. An object wrapper with `claims` or `script` is also
   accepted when a per-operation `solver` override is needed. That override may
@@ -62,18 +77,27 @@ Kinds:
   limit or pin the seed; executable paths and process arguments are forbidden.
   User set-option and query commands are forbidden because the executor owns
   limits and the solver dialogue.
-- constraint_optimize: discrete optimization. input_key must select one typed
+"#
+    };
+    (constraint_optimize) => {
+        r#"- constraint_optimize: discrete optimization. input_key must select one typed
   template: pack, schedule, assign, or temporal. Temporal requires the Aries
   profile and takes tasks, agents with availability windows, a finite relative
   horizon, and optional shared resource capacities. For pack use
   {"template":"pack","budget":u64,"items":[{"id":"...","cost":u64,
   "value_scaled":u64,"pinned":bool,"excludes":["..."]}]}.
-- equality_rewrite: simplify x + 0 over pure signed-integer expressions. Use
+"#
+    };
+    (equality_rewrite) => {
+        r#"- equality_rewrite: simplify x + 0 over pure signed-integer expressions. Use
   input_key with profile "i64_add_zero_v1", expression ({"integer":"7"} for a
   decimal literal or {"add":[left,right]} for addition), and max_iterations
   from 1 to 16. This proposes an equivalent expression; it does not evaluate
   sums or rewrite query plans.
-- unary_synthesis: synthesize one closed term from a declared finite grammar
+"#
+    };
+    (unary_synthesis) => {
+        r#"- unary_synthesis: synthesize one closed term from a declared finite grammar
   that equals a reference function at every integer of a closed interval. Use
   input_key with profile "cvc5_unary_integer_v1", specification
   {"scale":"<decimal>","offset":"<decimal>"}, canonical decimal string bounds
@@ -84,14 +108,32 @@ Kinds:
   interpretation digest outside the operation; an operation can never name a
   binary, arguments, or either revision. Without that attestation the receipt
   status is unavailable, and no model or cached value answers it.
-- graph_page_rank, graph_community, graph_shortest_path: exact graph algorithms.
-- verification_check: verify claims against a graph of facts.
-- code_synthesis_surrogate: reuse of a cached code-synthesis result.
-- code_exec: host-sandboxed code execution.
-- neural_synthesis: work that genuinely needs a language model. Set quality_floor
+"#
+    };
+    (graph) => {
+        r#"- graph_page_rank, graph_community, graph_shortest_path: exact graph algorithms.
+"#
+    };
+    (verification_check) => {
+        r#"- verification_check: verify claims against a graph of facts.
+"#
+    };
+    (code_synthesis_surrogate) => {
+        r#"- code_synthesis_surrogate: reuse of a cached code-synthesis result.
+"#
+    };
+    (code_exec) => {
+        r#"- code_exec: host-sandboxed code execution.
+"#
+    };
+    (neural_synthesis) => {
+        r#"- neural_synthesis: work that genuinely needs a language model. Set quality_floor
   to the minimum acceptable quality in [0,1]. Give operations that can batch the
   same fusion_key as a proposal; this does not combine model invocations.
-
+"#
+    };
+    (rules) => {
+        r#"
 Rules:
 - Every operation_id must be unique and non-empty.
 - dependencies must reference operation_ids that exist in this DAG.
@@ -101,7 +143,73 @@ Rules:
   a dependency edge, so repeating that edge in dependencies is optional.
 - The DAG must be acyclic.
 - quality_floor, when present, must be in [0,1].
-Prefer exact kinds over neural_synthesis whenever the work is symbolic."#;
+Prefer exact kinds over neural_synthesis whenever the work is symbolic."#
+    };
+}
+
+/// System prompt instructing a model to emit a conforming operation DAG. The
+/// host appends the natural-language task and expects JSON back.
+pub const DECOMPOSE_SYSTEM_PROMPT: &str = concat!(
+    prompt_fragment!(header),
+    prompt_fragment!(predicate_filter),
+    prompt_fragment!(datalog_derivation),
+    prompt_fragment!(probabilistic_reliability),
+    prompt_fragment!(constraint_check),
+    prompt_fragment!(constraint_optimize),
+    prompt_fragment!(equality_rewrite),
+    prompt_fragment!(unary_synthesis),
+    prompt_fragment!(graph),
+    prompt_fragment!(verification_check),
+    prompt_fragment!(code_synthesis_surrogate),
+    prompt_fragment!(code_exec),
+    prompt_fragment!(neural_synthesis),
+    prompt_fragment!(rules),
+);
+
+/// The binding, identity and acyclicity rules every emitted DAG obeys.
+pub const DECOMPOSE_RULES: &str = prompt_fragment!(rules);
+
+/// One kind's guidance line(s) as they appear in [`DECOMPOSE_SYSTEM_PROMPT`],
+/// or, for a kind the published prompt does not list, the guidance the focused
+/// formulation prompt carries for it.
+pub fn kind_guidance(kind: &OperationKind) -> &'static str {
+    match kind {
+        OperationKind::PredicateFilter => prompt_fragment!(predicate_filter),
+        OperationKind::DatalogDerivation => prompt_fragment!(datalog_derivation),
+        OperationKind::ProbabilisticReliability => prompt_fragment!(probabilistic_reliability),
+        OperationKind::ConstraintCheck => prompt_fragment!(constraint_check),
+        OperationKind::ConstraintOptimize => prompt_fragment!(constraint_optimize),
+        OperationKind::EqualityRewrite => prompt_fragment!(equality_rewrite),
+        OperationKind::UnarySynthesis => prompt_fragment!(unary_synthesis),
+        OperationKind::GraphPageRank
+        | OperationKind::GraphCommunity
+        | OperationKind::GraphShortestPath => prompt_fragment!(graph),
+        OperationKind::VerificationCheck => prompt_fragment!(verification_check),
+        OperationKind::CodeSynthesisSurrogate => prompt_fragment!(code_synthesis_surrogate),
+        OperationKind::CodeExec => prompt_fragment!(code_exec),
+        OperationKind::NeuralSynthesis => prompt_fragment!(neural_synthesis),
+        OperationKind::SetIntersection => {
+            "- set_intersection: the exact common members of two explicit ID sets. Use\n  input_key {\"left\":[\"id\",...],\"right\":[\"id\",...]}; IDs must be non-empty.\n"
+        }
+        OperationKind::NumericCalculation => {
+            r#"- numeric_calculation: exact binary rational arithmetic and unit conversion.
+  Use input_key with profile "rational_si_units_v1", operation "add",
+  "subtract", "multiply", or "divide", representation {"kind":"exact"},
+  and lhs/rhs {"state":"value","value":"rational text","unit":{"m":1}}.
+  An optional output_unit specifies the report unit.
+"#
+        }
+        OperationKind::AdamicAdar => {
+            "- adamic_adar: the exact Adamic-Adar link score of two explicit neighbor sets.\n  Use input_key {\"left\":[...],\"right\":[...],\"degrees\":{\"id\":u64}}, with an\n  observed degree of at least 2 for every common neighbor.\n"
+        }
+        OperationKind::ContextQuery => {
+            "- context_query: a host-owned query over the agent's context store. Use the\n  host's declared input_key shape.\n"
+        }
+        OperationKind::ContextRecall => {
+            "- context_recall: host-owned recall from the agent's memory. Use the host's\n  declared input_key shape.\n"
+        }
+    }
+}
 
 /// A typed rejection from [`validate_operation_dag`]. Serializable so it rides a
 /// receipt or an API response as a diagnostic.
@@ -570,6 +678,39 @@ pub fn worked_examples() -> Vec<WorkedExample> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The wire prompt is a published contract: assembling it from the per-kind
+    /// guidance must not change one byte of what a decomposer receives.
+    #[test]
+    fn every_listed_kind_draws_its_guidance_from_the_published_prompt() {
+        for kind in [
+            OperationKind::PredicateFilter,
+            OperationKind::DatalogDerivation,
+            OperationKind::ConstraintOptimize,
+            OperationKind::GraphShortestPath,
+            OperationKind::NeuralSynthesis,
+        ] {
+            assert!(
+                DECOMPOSE_SYSTEM_PROMPT.contains(kind_guidance(&kind)),
+                "{kind:?}"
+            );
+        }
+        assert!(DECOMPOSE_SYSTEM_PROMPT.ends_with(DECOMPOSE_RULES));
+        assert!(!DECOMPOSE_SYSTEM_PROMPT.contains("set_intersection"));
+        assert!(kind_guidance(&OperationKind::SetIntersection).starts_with("- set_intersection:"));
+    }
+
+    #[test]
+    fn the_assembled_prompt_is_byte_identical_to_the_published_one() {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(DECOMPOSE_SYSTEM_PROMPT.as_bytes());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "2bb60f24fcba328a7b88b6e89520c2997ba228be74f9661b271a9c9b1fa909ed"
+        );
+        assert_eq!(DECOMPOSE_SYSTEM_PROMPT.len(), 4555);
+    }
 
     #[test]
     fn every_worked_example_validates_and_plans() {

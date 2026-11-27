@@ -29,6 +29,9 @@ use compute_offload::executors::{
     execute_operations_with_registry, ExecutionRun, ExecutorRegistry,
 };
 use compute_offload::feedback::recalibrate;
+use compute_offload::frontend::{
+    render_context, CapabilityIndex, FormulationState, Frontend, Offload, Runtime, TaskState,
+};
 use compute_offload::graph::{stable_hash, GraphSnapshot};
 use compute_offload::resumable::checkpoint::{
     CheckpointError, CheckpointStatus, FileCheckpointStore,
@@ -413,6 +416,23 @@ fn tool_definitions() -> Value {
                 "name": "validate_plan_v1",
                 "description": "Validate a version 1 neutral planner contract and operator descriptors. Returns a typed valid/invalid declaration result. Does not execute, install backends, authorize effects, or verify semantic truth.",
                 "inputSchema": schemars::schema_for!(compute_offload::contracts::PlanRequest)
+            },
+            {
+                "name": "offload",
+                "description": "Compile a task into exact work before the model reasons about it. Ordinary conversation returns { status: \"pass\" } without inference. An explicit structured.operations DAG is lowered and executed directly. Otherwise the capability index nominates kinds and the result is { status: \"needs_formulation\", request, state }: answer request.prompt with JSON matching request.output_schema (only the nominated kinds plus neural_synthesis), then call offload_resume with that state and your emission. { status: \"executed\" } carries outcomes (evidence cited by offload:<receipt> handle and evidence class, plus obligations left to the model) and context, a block ready to place in the model's context. The task text stays the objective; a formulation's own objective is kept only as its interpretation. When an outcome has pending_synthesis, supply its correlated replies to resume_plan with its request_state and the original session_id.",
+                "inputSchema": { "type": "object", "properties": {
+                    "text": { "type": "string" }, "task_id": { "type": "string" },
+                    "structured": { "type": "object" }, "snapshot": { "type": "object" },
+                    "session_id": { "type": "string" }
+                }, "required": ["text"] }
+            },
+            {
+                "name": "offload_resume",
+                "description": "Resume an offload that asked for formulation. Input: { state: <the state offload returned, unmodified>, emission: <JSON answering its request.prompt>, snapshot? }. An emission with no operations passes the task back to the model. Kinds outside the nominated set, malformed DAGs and edited state are tool errors. Returns the same shape as offload.",
+                "inputSchema": { "type": "object", "properties": {
+                    "state": { "type": "object" }, "emission": { "type": "object" }, "snapshot": { "type": "object" },
+                    "session_id": { "type": "string" }
+                }, "required": ["state", "emission"] }
             }
         ]
     });
@@ -473,19 +493,26 @@ fn dispatch_execution(
             record_complete_run(arguments, &run);
             complete(run)
         }
-        ExecutionOutcome::PendingSynthesis(mut pending) => {
-            pending.request_state = sign_state(pending.request_state)?;
-            insert_session_value(
-                pending_sessions(),
-                stable_hash(&pending.request_state),
-                session_id(arguments),
-            );
-            Ok(ToolDispatch::Pending(pending))
+        ExecutionOutcome::PendingSynthesis(pending) => {
+            protect_portable_pending(arguments, pending).map(ToolDispatch::Pending)
         }
         ExecutionOutcome::Failed(failure) | ExecutionOutcome::Blocked(failure) => {
             Ok(ToolDispatch::Failed(Box::new(failure)))
         }
     }
+}
+
+fn protect_portable_pending(
+    arguments: &Value,
+    mut pending: PendingSynthesis,
+) -> Result<PendingSynthesis, String> {
+    pending.request_state = sign_state(pending.request_state)?;
+    insert_session_value(
+        pending_sessions(),
+        stable_hash(&pending.request_state),
+        session_id(arguments),
+    );
+    Ok(pending)
 }
 
 fn legacy_resume(
@@ -544,11 +571,99 @@ fn call_tool(name: &str, arguments: &Value) -> Result<ToolDispatch, String> {
 fn call_routing_tool(name: &str, arguments: &Value) -> Result<ToolDispatch, String> {
     match name {
         "route_operation" => tool_route_operation(arguments),
+        "offload" => tool_offload(arguments),
+        "offload_resume" => tool_offload_resume(arguments),
         "route_ledger" => Ok(ToolDispatch::Complete(
             json!({ "entries": route_ledger().lock().unwrap().clone() }),
         )),
         other => Err(format!("unknown tool '{other}'")),
     }
+}
+
+fn parse_task(arguments: &Value) -> Result<TaskState, String> {
+    let text = arguments
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or("missing 'text'")?;
+    let task_id = match arguments.get("task_id").and_then(Value::as_str) {
+        Some(id) => id.to_string(),
+        None => format!("task:{}", stable_hash(text)),
+    };
+    let mut task = TaskState::new(task_id, text);
+    if let Some(structured) = arguments.get("structured") {
+        task.structured = serde_json::from_value(structured.clone())
+            .map_err(|e| format!("invalid 'structured': {e}"))?;
+    }
+    Ok(task)
+}
+
+/// Run the frontend with this process's executors and return its outcome,
+/// with the context block a host places before inference when work ran.
+fn run_frontend(
+    arguments: &Value,
+    step: impl FnOnce(&Frontend, &Runtime<'_>) -> Result<Offload, String>,
+) -> Result<ToolDispatch, String> {
+    let registry = execution_registry()?;
+    let planner = OperationPlanner::new(PlannerConfig::default());
+    let runtime = Runtime {
+        snapshot: parse_snapshot(arguments)?,
+        planner: &planner,
+        registry: &registry,
+    };
+    let mut offload = step(
+        &Frontend::new(CapabilityIndex::builtin(&registry)),
+        &runtime,
+    )?;
+    let context = match &mut offload {
+        Offload::Executed { outcomes, .. } => {
+            if outcomes
+                .iter()
+                .any(|outcome| outcome.pending_synthesis.is_some())
+            {
+                let store = match checkpoint_store() {
+                    Ok(store) => store,
+                    Err(error) => return Ok(ToolDispatch::CheckpointRejected(error)),
+                };
+                for outcome in outcomes.iter_mut() {
+                    if let Some(pending) = outcome.pending_synthesis.take() {
+                        outcome.pending_synthesis = Some(match &store {
+                            Some(store) => match store.save(&session_id(arguments), pending) {
+                                Ok(pending) => pending,
+                                Err(error) => return Ok(ToolDispatch::CheckpointRejected(error)),
+                            },
+                            None => protect_portable_pending(arguments, pending)?,
+                        });
+                    }
+                }
+            }
+            Some(render_context(outcomes))
+        }
+        Offload::Pass { .. } | Offload::NeedsFormulation { .. } => None,
+    };
+    let mut value = serde_json::to_value(offload).map_err(|e| e.to_string())?;
+    if let Some(context) = context {
+        value["context"] = json!(context);
+    }
+    Ok(ToolDispatch::Complete(value))
+}
+
+fn tool_offload(arguments: &Value) -> Result<ToolDispatch, String> {
+    let task = parse_task(arguments)?;
+    run_frontend(arguments, |frontend, runtime| {
+        frontend.offload(&task, runtime).map_err(|e| e.to_string())
+    })
+}
+
+fn tool_offload_resume(arguments: &Value) -> Result<ToolDispatch, String> {
+    let state: FormulationState =
+        serde_json::from_value(arguments.get("state").cloned().ok_or("missing 'state'")?)
+            .map_err(|e| format!("invalid 'state': {e}"))?;
+    let emission = arguments.get("emission").ok_or("missing 'emission'")?;
+    run_frontend(arguments, |frontend, runtime| {
+        frontend
+            .offload_resume(&state, emission, runtime)
+            .map_err(|e| e.to_string())
+    })
 }
 
 fn tool_validate_plan_v1(arguments: &Value) -> Result<ToolDispatch, String> {
@@ -1354,7 +1469,9 @@ mod tests {
                 "ledger_totals",
                 "route_operation",
                 "route_ledger",
-                "validate_plan_v1"
+                "validate_plan_v1",
+                "offload",
+                "offload_resume"
             ]
         );
         let ledger = list["result"]["tools"]
@@ -2431,5 +2548,96 @@ mod tests {
             totals["result"]["structuredContent"]["calibration_sample_count"],
             0
         );
+    }
+
+    const OVERLAP_TASK: &str = "Which customers appear in both the March list and the April list? \
+        March: ana, ben, cy. April: ben, cy, dee.";
+
+    fn overlap_operation(id: &str) -> Value {
+        json!({
+            "operation_id": id,
+            "kind": "set_intersection",
+            "input_key": {"left": ["ana", "ben", "cy"], "right": ["ben", "cy", "dee"]}
+        })
+    }
+
+    #[test]
+    fn offload_passes_ordinary_conversation() {
+        let response = call(
+            40,
+            "offload",
+            json!({"text": "Thanks, how was your weekend?"}),
+        );
+        assert_eq!(response["result"]["isError"], false);
+        let result = &response["result"]["structuredContent"];
+        assert_eq!(result["status"], "pass");
+        assert!(result.get("context").is_none());
+    }
+
+    #[test]
+    fn offload_executes_an_explicit_dag_and_returns_the_context_block() {
+        let response = call(
+            41,
+            "offload",
+            json!({
+                "task_id": "overlap",
+                "text": "overlap of the two lists",
+                "structured": {"operations": [overlap_operation("o")]}
+            }),
+        );
+        let result = &response["result"]["structuredContent"];
+        assert_eq!(result["status"], "executed", "{result}");
+        let evidence = &result["outcomes"][0]["evidence"][0];
+        assert_eq!(evidence["operation_id"], "o");
+        let context = result["context"].as_str().expect("context block");
+        assert!(context.contains("overlap of the two lists"));
+        assert!(context.contains(evidence["handle"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn offload_requests_formulation_and_resume_executes_the_emission() {
+        let first = call(42, "offload", json!({"text": OVERLAP_TASK}));
+        let result = &first["result"]["structuredContent"];
+        assert_eq!(result["status"], "needs_formulation", "{result}");
+        assert!(result["request"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains(OVERLAP_TASK));
+        let resumed = call(
+            43,
+            "offload_resume",
+            json!({
+                "state": result["state"].clone(),
+                "emission": {"operations": [overlap_operation("both")]}
+            }),
+        );
+        let resumed = &resumed["result"]["structuredContent"];
+        assert_eq!(resumed["status"], "executed", "{resumed}");
+        assert_eq!(
+            resumed["outcomes"][0]["grounding"]["objective"],
+            OVERLAP_TASK
+        );
+        assert!(resumed["context"].as_str().unwrap().contains("both"));
+    }
+
+    #[test]
+    fn offload_tools_report_bad_input_as_tool_errors() {
+        let missing = call(44, "offload", json!({}));
+        assert_eq!(missing["result"]["isError"], true);
+        let first = call(45, "offload", json!({"text": OVERLAP_TASK}));
+        let mut state = first["result"]["structuredContent"]["state"].clone();
+        state["task"]["text"] = json!("something else");
+        let tampered = call(
+            46,
+            "offload_resume",
+            json!({"state": state, "emission": {"operations": []}}),
+        );
+        assert_eq!(tampered["result"]["isError"], true);
+        let no_emission = call(
+            47,
+            "offload_resume",
+            json!({"state": first["result"]["structuredContent"]["state"].clone()}),
+        );
+        assert_eq!(no_emission["result"]["isError"], true);
     }
 }

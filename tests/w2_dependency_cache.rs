@@ -2085,3 +2085,79 @@ fn replay_in_child(root: &Path) {
     )
     .unwrap();
 }
+
+#[test]
+fn a_fresh_scoped_exact_artifact_is_reused_by_the_frontend_on_the_next_turn() {
+    use compute_offload::contracts::EvidenceClass;
+    use compute_offload::executors::{ExecutionContext, ExecutorRegistry};
+    use compute_offload::frontend::{CapabilityIndex, Frontend, Offload, Runtime, TaskState};
+    use compute_offload::{OperationPlanner, PlannerConfig};
+
+    let temp = tempfile::tempdir().unwrap();
+    let cache = FileDependencyCache::open(temp.path()).unwrap();
+    let scope = scope("frontend");
+    let inputs = dependencies(&[("records", "v1")], &[]);
+    let operation = Operation {
+        input_key: json!({"left": ["a", "b"], "right": ["b", "c"]}),
+        ..Operation::new("turn-one", OperationKind::SetIntersection)
+    };
+    let registry = ExecutorRegistry::default();
+    let original = registry
+        .execute(&operation, &ExecutionContext::default())
+        .unwrap();
+    let recorded = cache
+        .record_execution(
+            &scope,
+            &operation,
+            &invocation("first-turn"),
+            &inputs,
+            &original,
+        )
+        .unwrap();
+
+    let second = Operation {
+        operation_id: "turn-two".into(),
+        ..operation
+    };
+    let mut planner = OperationPlanner::new(PlannerConfig::default());
+    let hit = cache
+        .lookup_exact_computation(&scope, &recorded.run_id, &inputs, &second, 0)
+        .unwrap()
+        .expect("same operation and current inputs");
+    assert_eq!(
+        hit.source_receipt.as_deref(),
+        Some(original.receipt_hash.as_str())
+    );
+    planner.cache.insert_entry(hit);
+    let runtime = Runtime {
+        registry: &registry,
+        planner: &planner,
+        snapshot: None,
+    };
+    let frontend = Frontend::new(CapabilityIndex::builtin(&registry));
+    let task = TaskState::new("next-turn", "Use the stable overlap.")
+        .with_structured("operations", json!([second]));
+    let Offload::Executed { outcomes, .. } = frontend.offload(&task, &runtime).unwrap() else {
+        panic!("expected the resumed conversation to get its exact evidence");
+    };
+    assert_eq!(outcomes[0].run.receipts[0].executor, ExecutorKind::Cache);
+    assert_eq!(
+        outcomes[0].evidence[0].classes,
+        [EvidenceClass::ExactComputation]
+    );
+    assert_eq!(outcomes[0].evidence[0].value["intersection"], json!(["b"]));
+
+    let stale = dependencies(&[("records", "v2")], &[]);
+    assert!(cache
+        .lookup_exact_computation(&scope, &recorded.run_id, &stale, &second, 0)
+        .unwrap()
+        .is_none());
+    let changed = Operation {
+        input_key: json!({"left": ["a"], "right": ["b"]}),
+        ..second
+    };
+    assert!(cache
+        .lookup_exact_computation(&scope, &recorded.run_id, &inputs, &changed, 0)
+        .unwrap()
+        .is_none());
+}

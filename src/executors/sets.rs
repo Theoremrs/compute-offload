@@ -3,6 +3,7 @@ use super::{
     CostEstimate, ExecutionContext, ExecutionReceipt, ExecutorKind, Operation, OperationExecutor,
     OperationKind,
 };
+use crate::contracts::EvidenceClass;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -14,6 +15,12 @@ pub struct SetIntersectionInput {
     pub left: BTreeSet<String>,
     pub right: BTreeSet<String>,
 }
+impl SetIntersectionInput {
+    pub(crate) fn validate_ids(&self) -> Result<(), String> {
+        validate_ids(&self.left, &self.right)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AdamicAdarInput {
     pub left: BTreeSet<String>,
@@ -43,11 +50,12 @@ impl OperationExecutor for SetExecutor {
             quality: if evaluated.is_ok() { 1.0 } else { 0.0 },
             ..Default::default()
         };
-        let output = match evaluated {
-            Ok(v) => serde_json::to_value(v).expect("finite exact set result"),
-            Err(e) => json!({"error":e}),
+        let (output, evidence) = match evaluated {
+            Ok(value) => (json!(value), EvidenceClass::ExactComputation),
+            Err(error) => (json!({"error":error}), EvidenceClass::Unresolved),
         };
         ExecutionReceipt::finalize_with_model(op, ExecutorKind::CpuAffordance, None, cost, output)
+            .with_evidence(vec![evidence])
             .with_unobserved_cpu()
     }
 }
@@ -60,9 +68,7 @@ type Operands = (
 
 fn evaluate(op: &Operation) -> Result<SetOperationOutput, String> {
     let (left, right, degrees) = operands(op)?;
-    if left.iter().chain(&right).any(|v| v.trim().is_empty()) {
-        return Err("sets require nonempty node IDs".into());
-    }
+    validate_ids(&left, &right)?;
     let intersection: Vec<_> = left.intersection(&right).cloned().collect();
     let adamic_adar = degrees
         .map(|degrees| adamic_adar(&intersection, &degrees))
@@ -73,6 +79,13 @@ fn evaluate(op: &Operation) -> Result<SetOperationOutput, String> {
         intersection,
         adamic_adar,
     })
+}
+
+fn validate_ids(left: &BTreeSet<String>, right: &BTreeSet<String>) -> Result<(), String> {
+    if left.iter().chain(right).any(|id| id.trim().is_empty()) {
+        return Err("sets require nonempty node IDs".into());
+    }
+    Ok(())
 }
 
 /// The operation's sets, read through the input shape its kind declares.
