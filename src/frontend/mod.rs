@@ -287,7 +287,14 @@ pub struct Runtime<'a> {
 }
 
 impl Runtime<'_> {
-    fn advance(&self, compilation: Compilation) -> Result<Offload, FrontendError> {
+    /// Execute a compilation previously admitted by the host.
+    ///
+    /// A host can inspect the operations, choose the admitted graph snapshot,
+    /// and check for an existing outcome before running ready obligations.
+    ///
+    /// # Errors
+    /// Returns a typed error if synthesis progress cannot be recovered.
+    pub fn run(&self, compilation: Compilation) -> Result<Offload, FrontendError> {
         Ok(match compilation {
             Compilation::Pass { record } => Offload::Pass { record },
             Compilation::Ready {
@@ -483,7 +490,7 @@ impl Frontend {
         runtime: &Runtime<'_>,
     ) -> Result<Offload, FrontendError> {
         self.compile(task)
-            .and_then(|compilation| runtime.advance(compilation))
+            .and_then(|compilation| runtime.run(compilation))
     }
 
     /// [`Frontend::resume`], then run the lowered work.
@@ -499,7 +506,7 @@ impl Frontend {
         runtime: &Runtime<'_>,
     ) -> Result<Offload, FrontendError> {
         self.resume(state, emission)
-            .and_then(|compilation| runtime.advance(compilation))
+            .and_then(|compilation| runtime.run(compilation))
     }
 
     /// Accept the host model's emission for a formulation request.
