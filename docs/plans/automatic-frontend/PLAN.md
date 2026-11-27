@@ -59,6 +59,26 @@ formulation emission. Both are exercised by the stdio integration test.
 - Run the frontend before inference in the in-product agent loop, with explicit
   pass-through.
 
+Accepted when:
+
+- The harness's `compute_operation` tool offers `offload` and `offload_resume`;
+  a formulation state persists under a tenant-scoped ref, resume refuses an
+  edited state or another tenant's ref, and an executed outcome persists once,
+  unaccepted.
+- The native agent loop calls `offload` before its first inference. Evidence
+  reaches the first model request as a cited context block; a formulation
+  request is shown only when the model can call `compute_operation` to resume
+  it; a pass, an unavailable harness, or a public visitor leaves the turn as it
+  was.
+- In the proxy, explicit structure lowers before the gate is asked (operation
+  DAGs through the frontend's own lowerer; SQL, Cypher and query IR through a
+  host lowerer that reports its own malformed input as
+  `FrontendError::HostLowering`). Conversation that retrieval does not
+  nominate passes with no gate call. The gate scores only nominated tasks, and
+  the decomposer receives the focused formulation prompt, its emission
+  accepted through `resume`. Execution lanes, receipts, cost recording and
+  evidence binding stay in the proxy.
+
 ### p3-exact: qualified deterministic lowering
 
 Deterministic lowerers for numerics, sets, graph operations and constraint
