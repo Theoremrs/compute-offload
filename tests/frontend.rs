@@ -319,12 +319,21 @@ fn ordinary_requests_pass_and_exact_tasks_nominate_their_operator_first() {
             OperationKind::ProbabilisticReliability,
         ),
     ] {
-        let Ok(Compilation::NeedsFormulation { request, .. }) =
-            frontend.compile(&TaskState::new("e", text))
-        else {
-            panic!("{text} must request formulation");
-        };
-        assert_eq!(request.capabilities[0], kind, "{text}");
+        let compilation = frontend.compile(&TaskState::new("e", text)).unwrap();
+        if kind == OperationKind::ConstraintOptimize && !cfg!(feature = "cp") {
+            match compilation {
+                Compilation::Pass { .. } => {}
+                Compilation::NeedsFormulation { request, .. } => {
+                    assert!(!request.capabilities.contains(&kind), "{text}");
+                }
+                Compilation::Ready { .. } => panic!("{text} supplied no operation inputs"),
+            }
+        } else {
+            let Compilation::NeedsFormulation { request, .. } = compilation else {
+                panic!("{text} must request formulation");
+            };
+            assert_eq!(request.capabilities[0], kind, "{text}");
+        }
     }
 }
 
