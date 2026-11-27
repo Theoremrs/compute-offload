@@ -64,6 +64,7 @@ fn stdio_session_covers_all_tools() {
         r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ledger_totals","arguments":{"operations":[{"operation_id":"r","kind":"graph_page_rank","estimated_rows":3}]}}}"#,
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"route_operation","arguments":{"operations":[{"operation_id":"reach","kind":"datalog_derivation","input_key":{"edges":[["a","b"],["b","c"]]}}],"caller_surface":"stdio"}}}"#,
         r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"route_ledger","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"offload","arguments":{"text":"which items are in both lists","structured":{"operations":[{"operation_id":"both","kind":"set_intersection","input_key":{"left":["a","b"],"right":["b","c"]}}]}}}}"#,
     ];
 
     {
@@ -82,8 +83,8 @@ fn stdio_session_covers_all_tools() {
         .map(|line| serde_json::from_str(line).expect("valid json response"))
         .collect();
 
-    // Eight requests carried an id; the notification produced no response.
-    assert_eq!(responses.len(), 8, "one response per id-bearing request");
+    // Nine requests carried an id; the notification produced no response.
+    assert_eq!(responses.len(), 9, "one response per id-bearing request");
 
     assert_eq!(
         responses[0]["result"]["serverInfo"]["name"],
@@ -106,7 +107,9 @@ fn stdio_session_covers_all_tools() {
             "ledger_totals",
             "route_operation",
             "route_ledger",
-            "validate_plan_v1"
+            "validate_plan_v1",
+            "offload",
+            "offload_resume"
         ]
     );
 
@@ -171,6 +174,18 @@ fn stdio_session_covers_all_tools() {
         .contains(&serde_json::json!("datalog_derivation")));
     assert_eq!(entries[0]["cpu_ms"], 0.0);
     assert_eq!(entries[0]["cpu_measurement"], "unobserved");
+
+    // offload: an explicit DAG runs to evidence and a context block.
+    let offload = &responses[8]["result"]["structuredContent"];
+    assert_eq!(offload["status"], "executed", "{offload}");
+    assert_eq!(
+        offload["outcomes"][0]["evidence"][0]["operation_id"],
+        "both"
+    );
+    assert!(offload["context"]
+        .as_str()
+        .unwrap()
+        .contains("which items are in both lists"));
 }
 
 #[test]
