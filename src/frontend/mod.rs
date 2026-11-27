@@ -233,6 +233,9 @@ pub enum Compilation {
 pub enum FrontendError {
     #[error("explicit structure did not lower: {0}")]
     Lowering(DecomposeError),
+    /// A host lowerer recognized its structure, which is malformed.
+    #[error("host structure '{structure}' did not lower: {reason}")]
+    HostLowering { structure: String, reason: String },
     #[error("formulation emission is invalid: {0}")]
     Emission(DecomposeError),
     #[error("operation '{operation_id}' uses {kind:?}, which formulation did not offer")]
@@ -412,8 +415,9 @@ impl Frontend {
     ///
     /// # Errors
     ///
-    /// [`FrontendError::Lowering`] when explicit structure is present but
-    /// malformed, so the agent can correct it.
+    /// [`FrontendError::Lowering`] or [`FrontendError::HostLowering`] when
+    /// explicit structure is present but malformed, so the agent can correct
+    /// it.
     pub fn compile(&self, task: &TaskState) -> Result<Compilation, FrontendError> {
         if let Some(lowered) = self.lowerers.iter().find_map(|l| l.lower(task)) {
             let record =

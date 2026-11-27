@@ -389,7 +389,13 @@ struct ConstantLowerer;
 
 impl frontend::StructuralLowerer for ConstantLowerer {
     fn lower(&self, task: &TaskState) -> Option<Result<Vec<frontend::Obligation>, FrontendError>> {
-        task.structured.get("sql")?;
+        let sql = task.structured.get("sql")?;
+        if sql.as_str() != Some("select 1") {
+            return Some(Err(FrontendError::HostLowering {
+                structure: "sql".into(),
+                reason: "only select 1 is understood".into(),
+            }));
+        }
         Some(Ok(vec![frontend::Obligation {
             id: "host".into(),
             origin: Stage::Structural,
@@ -415,6 +421,19 @@ fn a_host_lowerer_claims_its_own_structure() {
     };
     assert_eq!(obligations[0].id, "host");
     assert_eq!(record.decided_by, Stage::Structural);
+}
+
+#[test]
+fn a_host_lowerer_reports_its_own_malformed_structure() {
+    let frontend = builtin().with_lowerer(Box::new(ConstantLowerer));
+    let task = TaskState::new("h", "count the rows").with_structured("sql", json!("selec"));
+    let error = frontend
+        .compile(&task)
+        .expect_err("malformed host structure");
+    assert_eq!(
+        error.to_string(),
+        "host structure 'sql' did not lower: only select 1 is understood"
+    );
 }
 
 #[test]
