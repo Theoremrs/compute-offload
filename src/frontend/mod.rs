@@ -349,10 +349,6 @@ impl Frontend {
         self
     }
 
-    pub fn index(&self) -> &CapabilityIndex {
-        &self.index
-    }
-
     /// Run the detection cascade over `task`.
     ///
     /// # Errors

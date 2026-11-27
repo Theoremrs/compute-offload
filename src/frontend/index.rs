@@ -355,10 +355,6 @@ impl CapabilityIndex {
         &self.descriptors
     }
 
-    pub fn descriptor(&self, kind: &OperationKind) -> Option<&CapabilityDescriptor> {
-        self.descriptors.iter().find(|d| d.kind == *kind)
-    }
-
     /// The executable capabilities whose lexical or semantic score clears its
     /// floor, best first by reciprocal rank fusion.
     pub fn search(&self, text: &str, policy: &DetectionPolicy) -> Vec<CapabilityMatch> {
@@ -517,5 +513,49 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
         0.0
     } else {
         dot / denominator
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Adding an `OperationKind` variant breaks this match until the variant is
+    /// also listed in [`ALL_KINDS`], so the index can never silently omit one.
+    #[test]
+    fn all_kinds_lists_every_variant() {
+        let position = |kind: &OperationKind| -> usize {
+            match kind {
+                OperationKind::PredicateFilter => 0,
+                OperationKind::ContextQuery => 1,
+                OperationKind::ContextRecall => 2,
+                OperationKind::DatalogDerivation => 3,
+                OperationKind::ProbabilisticReliability => 4,
+                OperationKind::ConstraintCheck => 5,
+                OperationKind::ConstraintOptimize => 6,
+                OperationKind::GraphPageRank => 7,
+                OperationKind::GraphCommunity => 8,
+                OperationKind::GraphShortestPath => 9,
+                OperationKind::NeuralSynthesis => 10,
+                OperationKind::VerificationCheck => 11,
+                OperationKind::CodeSynthesisSurrogate => 12,
+                OperationKind::CodeExec => 13,
+                OperationKind::SetIntersection => 14,
+                OperationKind::AdamicAdar => 15,
+                OperationKind::EqualityRewrite => 16,
+                OperationKind::UnarySynthesis => 17,
+            }
+        };
+        for (index, kind) in ALL_KINDS.iter().enumerate() {
+            assert_eq!(position(kind), index);
+        }
+        assert_eq!(ALL_KINDS.len(), 18);
+    }
+
+    #[test]
+    fn mismatched_or_zero_vectors_have_no_similarity() {
+        assert_eq!(cosine(&[1.0], &[1.0, 0.0]), 0.0);
+        assert_eq!(cosine(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
+        assert!((cosine(&[1.0, 1.0], &[2.0, 2.0]) - 1.0).abs() < 1e-6);
     }
 }

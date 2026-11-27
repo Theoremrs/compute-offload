@@ -362,3 +362,75 @@ fn an_embedder_nominates_a_capability_lexical_retrieval_misses() {
     assert_eq!(request.capabilities, vec![OperationKind::AdamicAdar]);
     assert_eq!(record.matches[0].semantic, Some(1.0));
 }
+
+#[test]
+fn malformed_grounding_fields_are_named_so_the_model_can_correct_them() {
+    let task = TaskState::new("g", OVERLAP_TASK);
+    let (_, state) = formulation(&task);
+    for (field, value) in [
+        ("objective", json!(7)),
+        ("assumptions", json!("one string")),
+        ("acceptance", json!([1])),
+    ] {
+        let mut emission = json!({"operations": [overlap_operation("o")]});
+        emission[field] = value;
+        assert!(
+            matches!(
+                builtin().resume(&state, &emission),
+                Err(FrontendError::InvalidGrounding { field: f, .. }) if f == field
+            ),
+            "{field}"
+        );
+    }
+}
+
+/// Lowers a host form the crate knows nothing about.
+struct ConstantLowerer;
+
+impl frontend::StructuralLowerer for ConstantLowerer {
+    fn lower(&self, task: &TaskState) -> Option<Result<Vec<frontend::Obligation>, FrontendError>> {
+        task.structured.get("sql")?;
+        Some(Ok(vec![frontend::Obligation {
+            id: "host".into(),
+            origin: Stage::Structural,
+            grounding: frontend::Grounding {
+                objective: task.text.clone(),
+                ..Default::default()
+            },
+            operations: Vec::new(),
+        }]))
+    }
+}
+
+#[test]
+fn a_host_lowerer_claims_its_own_structure() {
+    let frontend = builtin().with_lowerer(Box::new(ConstantLowerer));
+    let task = TaskState::new("h", "count the rows").with_structured("sql", json!("select 1"));
+    let Ok(Compilation::Ready {
+        obligations,
+        record,
+    }) = frontend.compile(&task)
+    else {
+        panic!("host structure must lower");
+    };
+    assert_eq!(obligations[0].id, "host");
+    assert_eq!(record.decided_by, Stage::Structural);
+}
+
+#[test]
+fn the_policy_bounds_how_many_capabilities_formulation_sees() {
+    let wide = frontend::DetectionPolicy {
+        lexical_floor: 0.1,
+        relative_floor: 0.0,
+        max_capabilities: 1,
+        ..Default::default()
+    };
+    let text = "What is the shortest path from a to b in this graph?";
+    let Ok(Compilation::NeedsFormulation { request, .. }) = builtin()
+        .with_policy(wide)
+        .compile(&TaskState::new("p", text))
+    else {
+        panic!("must formulate");
+    };
+    assert_eq!(request.capabilities, vec![OperationKind::GraphShortestPath]);
+}
