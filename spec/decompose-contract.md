@@ -37,6 +37,7 @@ defaults (`description: ""`, `input_key: null`, `estimated_rows: 1`,
 | `predicate_filter` | predicate pushdown | PredicateExecutor |
 | `datalog_derivation` | symbolic offload | DatalogExecutor (rustyred-datalog: Compiled or Runtime) |
 | `probabilistic_reliability` | symbolic offload | ReliabilityExecutor (Beta-Bernoulli) |
+| `numeric_calculation` | symbolic offload | exact rational SI numerical profile |
 | `constraint_check` | symbolic offload | SMT executor (Z3 or cvc5 subprocess) |
 | `constraint_optimize` | symbolic offload | Pumpkin (`cp`) or Aries temporal scheduling (`aries`) |
 | `equality_rewrite` | symbolic offload | RustyRedDB equality engine (versioned pure expression profile) |

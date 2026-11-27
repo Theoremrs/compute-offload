@@ -11,21 +11,18 @@ stands, not how it is designed.
 | p1-core | Done | compute-offload PR #13, branch `automatic-frontend` |
 | p2-index | Done | same PR |
 | p1-mcp | Done | same PR (`bins/offload-mcp.rs`, `tests/mcp_stdio.rs`) |
-| p1-theorem | Done, in review | Theorem PR #1181, branch `feat/automatic-offload` |
-| p3-exact | Not started | |
+| p1-theorem | Merged | Theorem PR #1181, on `main` |
+| p3-exact | Done | Built-in exact lowerers and independent fixtures on `automatic-frontend` |
 | p4-adaptive | Not started | |
 | p5-learned | Blocked | needs independently evaluated episodes |
 | p6-procedures | Blocked | needs recorded workloads with accepted outcomes |
 
-### Merge order
+### Vendor follow-up
 
-1. Merge compute-offload #13.
-2. In Theorem, resync the vendored copy to the merged commit:
-   `scripts/sync-compute-offload.sh <compute-offload repo> <merged sha>`. The
-   branch vendors `8ea3d0b`. Commits after that, including this handoff, are
-   docs only, but a squash merge changes the SHA anyway. Commit the resync as
-   `chore(compute-offload): sync to <sha> ...` on `feat/automatic-offload`.
-3. Merge Theorem #1181.
+Theorem #1181 landed with compute-offload pinned at `8ea3d0b`. After
+compute-offload #13 merges, resync from a follow-up branch off Theorem
+`main` with `scripts/sync-compute-offload.sh <compute-offload repo> <merged sha>`.
+Use `chore(compute-offload): sync to <sha> ...` for the vendor commit.
 
 ## What exists
 
@@ -48,15 +45,6 @@ Theorem, after #1181:
   - `GateScorer` is the scorer.
   - `NativeQueryLowerer` lowers SQL, Cypher and query IR.
   - The decomposer is the formulation transport.
-
-## Next: p3-exact
-
-Add deterministic `StructuralLowerer`s for numerics, sets, graph operations and constraint checks. Each one needs two checks:
-
-- a reference comparison: the lowered result equals an independent computation on fixtures
-- an objective-preservation check: the task's own objective survives verbatim in `Grounding`, and any restatement sits beside it, never in its place
-
-Register them in `Frontend::with_lowerer` order, ahead of retrieval. A lowerer that recognizes its structure and finds it malformed reports `FrontendError::HostLowering` (host lowerers) or its own variant. It must not return a silent pass.
 
 ## Next: p4-adaptive
 

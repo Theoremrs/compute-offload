@@ -111,6 +111,8 @@ pub enum OperationKind {
     EqualityRewrite,
     /// Bounded unary integer synthesis in a host-admitted cvc5 profile.
     UnarySynthesis,
+    /// Exact binary rational arithmetic with declared units and representation.
+    NumericCalculation,
 }
 
 impl OperationKind {
@@ -133,6 +135,7 @@ impl OperationKind {
             | Self::SetIntersection
             | Self::AdamicAdar
             | Self::EqualityRewrite
+            | Self::NumericCalculation
             | Self::UnarySynthesis => OffloadAxis::SymbolicOffload,
         }
     }
@@ -158,6 +161,7 @@ impl OperationKind {
                 | Self::GraphShortestPath
                 | Self::SetIntersection
                 | Self::AdamicAdar
+                | Self::NumericCalculation
                 | Self::VerificationCheck
         )
     }
@@ -1947,6 +1951,7 @@ fn cpu_affordance_id(operation: &Operation) -> Option<&'static str> {
         OperationKind::GraphCommunity => Some("graph.communities"),
         OperationKind::GraphShortestPath => Some("graph.shortest_path"),
         OperationKind::SetIntersection => Some("set.intersection"),
+        OperationKind::NumericCalculation => Some("numeric.calculate"),
         OperationKind::AdamicAdar => Some("graph.adamic_adar"),
         OperationKind::VerificationCheck => Some("verification.claim_check"),
         OperationKind::ConstraintCheck => {

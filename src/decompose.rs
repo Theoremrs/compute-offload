@@ -191,6 +191,14 @@ pub fn kind_guidance(kind: &OperationKind) -> &'static str {
         OperationKind::SetIntersection => {
             "- set_intersection: the exact common members of two explicit ID sets. Use\n  input_key {\"left\":[\"id\",...],\"right\":[\"id\",...]}; IDs must be non-empty.\n"
         }
+        OperationKind::NumericCalculation => {
+            r#"- numeric_calculation: exact binary rational arithmetic and unit conversion.
+  Use input_key with profile "rational_si_units_v1", operation "add",
+  "subtract", "multiply", or "divide", representation {"kind":"exact"},
+  and lhs/rhs {"state":"value","value":"rational text","unit":{"m":1}}.
+  An optional output_unit specifies the report unit.
+"#
+        }
         OperationKind::AdamicAdar => {
             "- adamic_adar: the exact Adamic-Adar link score of two explicit neighbor sets.\n  Use input_key {\"left\":[...],\"right\":[...],\"degrees\":{\"id\":u64}}, with an\n  observed degree of at least 2 for every common neighbor.\n"
         }

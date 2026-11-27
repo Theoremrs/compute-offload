@@ -14,6 +14,12 @@ pub struct SetIntersectionInput {
     pub left: BTreeSet<String>,
     pub right: BTreeSet<String>,
 }
+impl SetIntersectionInput {
+    pub(crate) fn validate_ids(&self) -> Result<(), String> {
+        validate_ids(&self.left, &self.right)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AdamicAdarInput {
     pub left: BTreeSet<String>,
@@ -60,9 +66,7 @@ type Operands = (
 
 fn evaluate(op: &Operation) -> Result<SetOperationOutput, String> {
     let (left, right, degrees) = operands(op)?;
-    if left.iter().chain(&right).any(|v| v.trim().is_empty()) {
-        return Err("sets require nonempty node IDs".into());
-    }
+    validate_ids(&left, &right)?;
     let intersection: Vec<_> = left.intersection(&right).cloned().collect();
     let adamic_adar = degrees
         .map(|degrees| adamic_adar(&intersection, &degrees))
@@ -73,6 +77,13 @@ fn evaluate(op: &Operation) -> Result<SetOperationOutput, String> {
         intersection,
         adamic_adar,
     })
+}
+
+fn validate_ids(left: &BTreeSet<String>, right: &BTreeSet<String>) -> Result<(), String> {
+    if left.iter().chain(right).any(|id| id.trim().is_empty()) {
+        return Err("sets require nonempty node IDs".into());
+    }
+    Ok(())
 }
 
 /// The operation's sets, read through the input shape its kind declares.

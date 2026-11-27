@@ -36,7 +36,8 @@
         "set_intersection",
         "adamic_adar",
         "equality_rewrite",
-        "unary_synthesis"
+        "unary_synthesis",
+        "numeric_calculation"
       ]
     },
     "description": {

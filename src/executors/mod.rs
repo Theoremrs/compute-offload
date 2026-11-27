@@ -22,6 +22,7 @@ pub use datalog::{DatalogExecutor, DatalogInput};
 pub(crate) mod equality;
 pub use equality::EqualityExecutor;
 pub mod learned;
+mod numeric;
 pub mod sets;
 pub use sets::{AdamicAdarInput, SetExecutor, SetIntersectionInput, SetOperationOutput};
 pub mod smt;
@@ -657,19 +658,64 @@ fn narrow_limits(
     config: &mut smt::SmtBackendConfig,
     overrides: &serde_json::Map<String, Value>,
 ) -> Result<(), String> {
-    if let Some(time_limit_ms) = overrides.get("time_limit_ms") {
-        let time_limit_ms = time_limit_ms
-            .as_u64()
-            .filter(|value| *value > 0)
-            .ok_or_else(|| "solver time_limit_ms must be a positive integer".to_string())?;
+    if let Some(time_limit_ms) = time_limit_override(overrides)? {
         config.time_limit_ms = time_limit_ms.min(config.time_limit_ms);
     }
-    if let Some(seed) = overrides.get("seed") {
-        config.seed = seed
-            .as_u64()
-            .ok_or_else(|| "solver seed must be an unsigned integer".to_string())?;
+    if let Some(seed) = seed_override(overrides)? {
+        config.seed = seed;
     }
     Ok(())
+}
+
+fn time_limit_override(overrides: &serde_json::Map<String, Value>) -> Result<Option<u64>, String> {
+    overrides
+        .get("time_limit_ms")
+        .map(|value| {
+            value
+                .as_u64()
+                .filter(|value| *value > 0)
+                .ok_or_else(|| "solver time_limit_ms must be a positive integer".into())
+        })
+        .transpose()
+}
+
+fn seed_override(overrides: &serde_json::Map<String, Value>) -> Result<Option<u64>, String> {
+    overrides
+        .get("seed")
+        .map(|value| {
+            value
+                .as_u64()
+                .ok_or_else(|| "solver seed must be an unsigned integer".into())
+        })
+        .transpose()
+}
+
+/// Validate a declared constraint check without discovering or launching a solver.
+pub(crate) fn validate_constraint_check(input: &Value) -> Result<(), String> {
+    if let Some(fields) = input.as_object() {
+        if fields
+            .keys()
+            .any(|key| !matches!(key.as_str(), "script" | "claims" | "solver"))
+            || fields.contains_key("script") == fields.contains_key("claims")
+        {
+            return Err("constraint check requires exactly one of script or claims, and accepts an optional solver".into());
+        }
+        if fields
+            .get("claims")
+            .is_some_and(|claims| !claims.is_array())
+        {
+            return Err("constraint claims must be an array".into());
+        }
+        if let Some(solver) = fields.get("solver") {
+            let overrides = admitted_overrides(solver)?;
+            requested_backend(overrides)?;
+            time_limit_override(overrides)?;
+            seed_override(overrides)?;
+        }
+    }
+    smt::prepare_input(input)
+        .map(|_| ())
+        .map_err(|error| error.receipt_message())
 }
 
 impl OperationExecutor for SmtExecutor {
@@ -974,6 +1020,7 @@ impl ExecutorRegistry {
         registry.register(Box::new(ReliabilityExecutor));
         registry.register(Box::new(GraphExecutor));
         registry.register(Box::new(SetExecutor));
+        registry.register(Box::new(numeric::NumericExecutor));
         registry.register(Box::new(VerificationExecutor));
         registry
     }
@@ -1752,6 +1799,7 @@ pub(crate) fn is_recomputation_kind(kind: &OperationKind) -> bool {
         | OperationKind::GraphShortestPath
         | OperationKind::SetIntersection
         | OperationKind::AdamicAdar
+        | OperationKind::NumericCalculation
         | OperationKind::VerificationCheck
         | OperationKind::EqualityRewrite => true,
         // A model request: the frontier owns it, and it is never local CPU work.

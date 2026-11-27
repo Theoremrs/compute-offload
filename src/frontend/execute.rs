@@ -130,7 +130,12 @@ fn settle(
             detail: receipt.output.clone(),
         });
     }
-    if producer_failed(receipt) {
+    let undecided_constraint = receipt.kind == OperationKind::ConstraintCheck
+        && !matches!(
+            receipt.output.get("status").and_then(Value::as_str),
+            Some("sat" | "unsat")
+        );
+    if producer_failed(receipt) || undecided_constraint {
         let detail = match &receipt.error {
             Some(error) => serde_json::to_value(error).unwrap_or(Value::Null),
             None => receipt.output.clone(),

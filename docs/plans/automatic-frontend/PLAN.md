@@ -84,6 +84,18 @@ Accepted when:
 Deterministic lowerers for numerics, sets, graph operations and constraint
 checks, each with reference comparisons and an objective-preservation check.
 
+The built-in order is `operations`, `numeric_calculation`,
+`set_intersection`, `graph_shortest_path`, and `constraint_check`, followed
+by host lowerers. The first recognized key decides before capability retrieval.
+Each key takes the corresponding operation's input. Numeric calculation uses
+the existing `rational_si_units_v1` request. Set intersection requires `left`
+and `right` ID arrays. Shortest path uses the host's graph snapshot and takes
+`source`, `target`, and an optional `max_depth` (default 8, maximum 256).
+Its cost is the sum of one minus each edge's confidence. Constraint checking
+accepts a claim array, SMT-LIB script, or their canonical wrapper with
+an optional solver override. Execution requires a supported installed solver.
+See the [operation contract](../../../spec/decompose-contract.md).
+
 ### p4-adaptive: adaptive execution
 
 Lowered DAGs that contain `neural_synthesis` run through the resumable executor,

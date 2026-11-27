@@ -35,6 +35,7 @@ pub const ALL_KINDS: &[OperationKind] = &[
     OperationKind::AdamicAdar,
     OperationKind::EqualityRewrite,
     OperationKind::UnarySynthesis,
+    OperationKind::NumericCalculation,
 ];
 
 /// Whether this runtime can carry out a kind it describes.
@@ -240,6 +241,14 @@ fn spec(kind: &OperationKind) -> Spec {
             assurance: ExactComputation,
             limitations: "only the installed x + 0 rule pack; does not evaluate sums",
             examples: &["simplify an integer expression that adds zero"],
+        },
+        OperationKind::NumericCalculation => Spec {
+            summary: "Evaluate exact binary rational arithmetic with units",
+            classes: &["exact rational arithmetic", "unit conversion", "fraction calculation"],
+            preconditions: "two explicit operands and a representation in the rational SI profile",
+            assurance: ExactComputation,
+            limitations: "bounded binary rational arithmetic over the installed units",
+            examples: &["add 1/2 metre and 25 centimetres and report an exact sum"],
         },
         OperationKind::UnarySynthesis => Spec {
             summary: "Synthesize a closed integer term equal to a linear reference over an interval",
@@ -544,12 +553,13 @@ mod tests {
                 OperationKind::AdamicAdar => 15,
                 OperationKind::EqualityRewrite => 16,
                 OperationKind::UnarySynthesis => 17,
+                OperationKind::NumericCalculation => 18,
             }
         };
         for (index, kind) in ALL_KINDS.iter().enumerate() {
             assert_eq!(position(kind), index);
         }
-        assert_eq!(ALL_KINDS.len(), 18);
+        assert_eq!(ALL_KINDS.len(), 19);
     }
 
     #[test]

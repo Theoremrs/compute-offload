@@ -21,6 +21,7 @@
 //! valid: a pass, an empty emission, or a model-routed operation all leave the
 //! work with the model.
 
+mod exact;
 mod execute;
 mod index;
 
@@ -385,7 +386,7 @@ pub struct Frontend {
 }
 
 impl Frontend {
-    /// A frontend over `index` with the built-in DAG lowerer and default floors.
+    /// A frontend with the built-in structural lowerers and default detection floors.
     pub fn new(index: CapabilityIndex) -> Self {
         Self {
             index,
@@ -393,6 +394,10 @@ impl Frontend {
             scorer: None,
             policy: DetectionPolicy::default(),
         }
+        .with_lowerer(Box::new(exact::ExactLowerer::Numeric))
+        .with_lowerer(Box::new(exact::ExactLowerer::SetIntersection))
+        .with_lowerer(Box::new(exact::ExactLowerer::ShortestPath))
+        .with_lowerer(Box::new(exact::ExactLowerer::ConstraintCheck))
     }
 
     /// Add a host lowerer, tried after the ones already installed.
