@@ -12,9 +12,10 @@ use crate::executors::{
     execute_operations_with_planner, ExecutionReceipt, ExecutionRun, ExecutorRegistry,
 };
 use crate::graph::GraphSnapshot;
+use crate::resumable::{self, ExecutionError, ExecutionOutcome, PendingSynthesis, SynthesisResult};
 use crate::{ExecutorKind, OperationKind, OperationPlanner, PlannedOperation};
 
-use super::{assurance, Grounding, Obligation};
+use super::{assurance, FrontendError, Grounding, Obligation, Runtime};
 
 /// A receipted result, addressable by its receipt hash.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -56,37 +57,139 @@ pub struct ObligationOutcome {
     pub evidence: Vec<Evidence>,
     pub unresolved: Vec<Unresolved>,
     pub run: ExecutionRun,
+    /// The next admitted model-bound requests, with the checkpoint they answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_synthesis: Option<PendingSynthesis>,
+    /// A terminal executor refusal or failure with its completed work still available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_error: Option<ExecutionError>,
 }
 
-/// Plan and run each obligation with the host's planner and executors.
+impl ObligationOutcome {
+    /// Correlate the host's replies and retain the evidence already produced.
+    ///
+    /// The host must preserve the pending state or use its own durable
+    /// checkpoint store for retry and replay protection.
+    ///
+    /// # Errors
+    /// Returns a typed error for a missing frontier, damaged checkpoint, or
+    /// rejected reply. In that case the original outcome remains available.
+    pub fn resume_synthesis(
+        &self,
+        replies: Vec<SynthesisResult>,
+        runtime: &Runtime<'_>,
+    ) -> Result<Self, FrontendError> {
+        let pending = self
+            .pending_synthesis
+            .as_ref()
+            .ok_or(FrontendError::NoPendingSynthesis)?;
+        let outcome = resumable::resume_plan_with(
+            &pending.request_state,
+            replies,
+            runtime.registry,
+            runtime.planner,
+        )?;
+        from_resumable(self.obligation_id.clone(), self.grounding.clone(), outcome)
+    }
+}
+
+/// Plan and run each obligation synchronously with the host's planner and
+/// executors. Use the frontend's offload entry point for synthesis frontiers.
 pub fn execute(
     obligations: Vec<Obligation>,
     snapshot: Option<GraphSnapshot>,
     planner: &OperationPlanner,
     registry: &ExecutorRegistry,
 ) -> Vec<ObligationOutcome> {
+    let runtime = Runtime {
+        snapshot,
+        planner,
+        registry,
+    };
     obligations
         .into_iter()
-        .map(|obligation| {
-            let run = execute_operations_with_planner(
-                obligation.operations,
-                snapshot.clone(),
-                planner,
-                registry,
-            );
-            let (evidence, unresolved) = classify(&run);
-            ObligationOutcome {
-                obligation_id: obligation.id,
-                grounding: obligation.grounding,
-                evidence,
-                unresolved,
-                run,
-            }
-        })
+        .map(|obligation| execute_local(obligation, &runtime))
         .collect()
 }
 
-fn classify(run: &ExecutionRun) -> (Vec<Evidence>, Vec<Unresolved>) {
+fn execute_local(obligation: Obligation, runtime: &Runtime<'_>) -> ObligationOutcome {
+    let run = execute_operations_with_planner(
+        obligation.operations,
+        runtime.snapshot.clone(),
+        runtime.planner,
+        runtime.registry,
+    );
+    project_outcome(obligation.id, obligation.grounding, run, None, None)
+}
+
+pub(super) fn start(
+    obligation: Obligation,
+    runtime: &Runtime<'_>,
+) -> Result<ObligationOutcome, FrontendError> {
+    if !obligation
+        .operations
+        .iter()
+        .any(|operation| operation.kind == OperationKind::NeuralSynthesis)
+    {
+        return Ok(execute_local(obligation, runtime));
+    }
+    let outcome = resumable::execute_with_ready_order(
+        obligation.operations,
+        runtime.snapshot.clone(),
+        runtime.planner.config.clone(),
+        runtime.registry,
+        runtime.planner,
+        resumable::ReadyOrder::LocalFirst,
+    );
+    from_resumable(obligation.id, obligation.grounding, outcome)
+}
+
+fn from_resumable(
+    id: String,
+    grounding: Grounding,
+    outcome: ExecutionOutcome,
+) -> Result<ObligationOutcome, FrontendError> {
+    let (run, pending_synthesis, execution_error) = match outcome {
+        ExecutionOutcome::Complete(run) => (run, None, None),
+        ExecutionOutcome::PendingSynthesis(pending) => {
+            (resumable::pending_progress(&pending)?, Some(pending), None)
+        }
+        ExecutionOutcome::Blocked(failure) | ExecutionOutcome::Failed(failure) => {
+            (failure.run, None, Some(failure.error))
+        }
+    };
+    Ok(project_outcome(
+        id,
+        grounding,
+        run,
+        pending_synthesis,
+        execution_error,
+    ))
+}
+
+fn project_outcome(
+    obligation_id: String,
+    grounding: Grounding,
+    run: ExecutionRun,
+    pending_synthesis: Option<PendingSynthesis>,
+    execution_error: Option<ExecutionError>,
+) -> ObligationOutcome {
+    let (evidence, unresolved) = classify(&run, pending_synthesis.as_ref());
+    ObligationOutcome {
+        obligation_id,
+        grounding,
+        evidence,
+        unresolved,
+        run,
+        pending_synthesis,
+        execution_error,
+    }
+}
+
+fn classify(
+    run: &ExecutionRun,
+    pending: Option<&PendingSynthesis>,
+) -> (Vec<Evidence>, Vec<Unresolved>) {
     // The receipt list is chronological; the last receipt for an id is final.
     let receipts: BTreeMap<&str, &ExecutionReceipt> = run
         .receipts
@@ -96,11 +199,20 @@ fn classify(run: &ExecutionRun) -> (Vec<Evidence>, Vec<Unresolved>) {
     let mut evidence = Vec::new();
     let mut unresolved = Vec::new();
     for step in &run.plan.steps {
-        match settle(
-            step,
-            receipts.get(step.operation.operation_id.as_str()).copied(),
-        ) {
-            Ok(found) => evidence.push(found),
+        let id = step.operation.operation_id.as_str();
+        let receipt = receipts.get(id).copied();
+        if pending.is_some_and(|frontier| {
+            receipt.is_none()
+                || frontier
+                    .requests
+                    .iter()
+                    .any(|request| request.operation_id == id)
+        }) {
+            continue;
+        }
+        match settle(step, receipt) {
+            Ok(Some(found)) => evidence.push(found),
+            Ok(None) => {}
             Err(reason) => unresolved.push(Unresolved {
                 operation_id: step.operation.operation_id.clone(),
                 kind: step.operation.kind.clone(),
@@ -117,7 +229,7 @@ const REFUSALS: [&str; 3] = ["blocked", "budget_refused", "prompt_refused"];
 fn settle(
     step: &PlannedOperation,
     receipt: Option<&ExecutionReceipt>,
-) -> Result<Evidence, UnresolvedReason> {
+) -> Result<Option<Evidence>, UnresolvedReason> {
     let Some(receipt) = receipt else {
         return Err(UnresolvedReason::ModelRouted {
             executor: step.selected.executor.clone(),
@@ -142,13 +254,18 @@ fn settle(
         };
         return Err(UnresolvedReason::Failed { handle, detail });
     }
-    Ok(Evidence {
+    // A completed model receipt supplies a dependency result without
+    // becoming evidence for what the model said.
+    if receipt.executor.is_model() {
+        return Ok(None);
+    }
+    Ok(Some(Evidence {
         operation_id: receipt.operation_id.clone(),
         kind: receipt.kind.clone(),
         handle,
         classes: classes(receipt),
         value: receipt.output.clone(),
-    })
+    }))
 }
 
 /// A receipt's own evidence classes; otherwise what its executor can attest.
@@ -187,6 +304,20 @@ pub fn render_context(outcomes: &[ObligationOutcome]) -> String {
                 evidence.handle,
                 bounded(&evidence.value),
             ));
+        }
+        if let Some(pending) = &outcome.pending_synthesis {
+            out.push_str("Synthesis requests:\n");
+            for request in &pending.requests {
+                let description = outcome
+                    .run
+                    .plan
+                    .steps
+                    .iter()
+                    .find(|step| step.operation.operation_id == request.operation_id)
+                    .map(|step| step.operation.description.as_str())
+                    .unwrap_or("");
+                out.push_str(&format!("- {}: {}\n", request.operation_id, description));
+            }
         }
         if !outcome.unresolved.is_empty() {
             out.push_str("Left to the model:\n");

@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use serde_json::json;
 
+use crate::contracts::EvidenceClass;
 use crate::numeric::{self, Calculation};
 
 use super::{
@@ -30,13 +31,15 @@ impl OperationExecutor for NumericExecutor {
             },
             ..CostEstimate::default()
         };
-        let output = match &calculation {
-            Calculation::Evaluated(_) => json!(calculation),
-            Calculation::Refused { detail, .. } => {
-                json!({"error": detail, "calculation": calculation})
-            }
+        let (output, evidence) = match &calculation {
+            Calculation::Evaluated(value) => (json!(calculation), value.evidence.clone()),
+            Calculation::Refused { detail, .. } => (
+                json!({"error": detail, "calculation": calculation}),
+                EvidenceClass::Unresolved,
+            ),
         };
         ExecutionReceipt::finalize(operation, ExecutorKind::CpuAffordance, cost, output)
+            .with_evidence(vec![evidence])
             .with_unobserved_cpu()
     }
 }

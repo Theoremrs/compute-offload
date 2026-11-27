@@ -102,6 +102,21 @@ Lowered DAGs that contain `neural_synthesis` run through the resumable executor,
 so model-bound fragments return as synthesis requests and exact fragments keep
 their evidence; cross-turn reuse through the computation cache.
 
+On `Frontend::offload` and `offload_resume`, an outcome can carry
+`pending_synthesis` beside the exact evidence produced so far. A Rust host
+can use `ObligationOutcome::resume_synthesis` with the correlated replies.
+The existing resumable APIs handle durable checkpointing and append-only
+fragments. Over MCP, pass the pending state and replies to `resume_plan`
+with the original session ID. A successful synthesis is kept in the run's
+receipts for dependent operations. The evidence list still cites the work
+that the executors established.
+
+For cross-turn reuse, the host selects a recorded artifact and nominates
+its current dependency versions to `FileDependencyCache::lookup_exact_computation`.
+A fresh numeric or set result with exact evidence can seed that turn's
+planner cache. Changed inputs, dependencies, and operations with unresolved
+bindings must execute against their current inputs.
+
 ## Blocked
 
 - **p5-learned (learned opportunity detection).** The scorer port exists in

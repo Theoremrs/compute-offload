@@ -13,7 +13,7 @@ stands, not how it is designed.
 | p1-mcp | Done | same PR (`bins/offload-mcp.rs`, `tests/mcp_stdio.rs`) |
 | p1-theorem | Merged | Theorem PR #1181, on `main` |
 | p3-exact | Done | Built-in exact lowerers and independent fixtures on `automatic-frontend` |
-| p4-adaptive | Not started | |
+| p4-adaptive | Done in compute-offload | Resumable frontend outcomes, MCP continuation, and scoped exact reuse |
 | p5-learned | Blocked | needs independently evaluated episodes |
 | p6-procedures | Blocked | needs recorded workloads with accepted outcomes |
 
@@ -46,9 +46,12 @@ Theorem, after #1181:
   - `NativeQueryLowerer` lowers SQL, Cypher and query IR.
   - The decomposer is the formulation transport.
 
-## Next: p4-adaptive
+## Theorem follow-up
 
-When a lowered DAG contains `neural_synthesis`, run it through the resumable executor (`src/resumable.rs`, `src/resumable/adaptive.rs`). Model-bound fragments come back as synthesis requests, and exact fragments keep their evidence. Today `frontend/execute.rs` marks model-routed operations as `UnresolvedReason::ModelRouted`; that is the seam to replace. Cross-turn reuse goes through `src/cache/`. Existing coverage to extend is `tests/adaptive_fragments.rs` and `tests/w2_dependency_cache.rs`.
+Theorem's native agent and proxy consume the vendored revision. After the
+vendor update, wire their model transports and context admission to the
+new synthesis frontier where they own inference. Run their workstation
+verification and the deployment-backed evaluation described below.
 
 ## Working conventions
 

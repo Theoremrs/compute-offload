@@ -587,9 +587,20 @@ impl InMemoryComputationCache {
         graph_version: u64,
         receipt: &executors::ExecutionReceipt,
     ) -> CachedComputation {
-        let mut entry = self.put(
-            operation,
+        let entry = Self::entry_from_receipt(operation, graph_version, receipt);
+        self.insert_entry(entry.clone());
+        entry
+    }
+
+    pub(crate) fn entry_from_receipt(
+        operation: &Operation,
+        graph_version: u64,
+        receipt: &executors::ExecutionReceipt,
+    ) -> CachedComputation {
+        let mut entry = Self::entry_for(
+            &operation.clone().normalized(),
             graph_version,
+            CacheMaintenance::Versioned,
             receipt.output.clone(),
             json!({"source_receipt": receipt.receipt_hash}),
         );
@@ -598,7 +609,6 @@ impl InMemoryComputationCache {
         entry.coverage = receipt.coverage.clone();
         entry.quality_reports = receipt.quality_reports.clone();
         entry.source_receipt = Some(receipt.receipt_hash.clone());
-        self.insert_entry(entry.clone());
         entry
     }
 

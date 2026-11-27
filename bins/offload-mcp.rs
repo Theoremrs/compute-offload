@@ -419,17 +419,19 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "offload",
-                "description": "Compile a task into exact work before the model reasons about it. Ordinary conversation returns { status: \"pass\" } without inference. An explicit structured.operations DAG is lowered and executed directly. Otherwise the capability index nominates kinds and the result is { status: \"needs_formulation\", request, state }: answer request.prompt with JSON matching request.output_schema (only the nominated kinds plus neural_synthesis), then call offload_resume with that state and your emission. { status: \"executed\" } carries outcomes (evidence cited by offload:<receipt> handle and evidence class, plus obligations left to the model) and context, a block ready to place in the model's context. The task text stays the objective; a formulation's own objective is kept only as its interpretation.",
+                "description": "Compile a task into exact work before the model reasons about it. Ordinary conversation returns { status: \"pass\" } without inference. An explicit structured.operations DAG is lowered and executed directly. Otherwise the capability index nominates kinds and the result is { status: \"needs_formulation\", request, state }: answer request.prompt with JSON matching request.output_schema (only the nominated kinds plus neural_synthesis), then call offload_resume with that state and your emission. { status: \"executed\" } carries outcomes (evidence cited by offload:<receipt> handle and evidence class, plus obligations left to the model) and context, a block ready to place in the model's context. The task text stays the objective; a formulation's own objective is kept only as its interpretation. When an outcome has pending_synthesis, supply its correlated replies to resume_plan with its request_state and the original session_id.",
                 "inputSchema": { "type": "object", "properties": {
                     "text": { "type": "string" }, "task_id": { "type": "string" },
-                    "structured": { "type": "object" }, "snapshot": { "type": "object" }
+                    "structured": { "type": "object" }, "snapshot": { "type": "object" },
+                    "session_id": { "type": "string" }
                 }, "required": ["text"] }
             },
             {
                 "name": "offload_resume",
                 "description": "Resume an offload that asked for formulation. Input: { state: <the state offload returned, unmodified>, emission: <JSON answering its request.prompt>, snapshot? }. An emission with no operations passes the task back to the model. Kinds outside the nominated set, malformed DAGs and edited state are tool errors. Returns the same shape as offload.",
                 "inputSchema": { "type": "object", "properties": {
-                    "state": { "type": "object" }, "emission": { "type": "object" }, "snapshot": { "type": "object" }
+                    "state": { "type": "object" }, "emission": { "type": "object" }, "snapshot": { "type": "object" },
+                    "session_id": { "type": "string" }
                 }, "required": ["state", "emission"] }
             }
         ]
@@ -491,19 +493,26 @@ fn dispatch_execution(
             record_complete_run(arguments, &run);
             complete(run)
         }
-        ExecutionOutcome::PendingSynthesis(mut pending) => {
-            pending.request_state = sign_state(pending.request_state)?;
-            insert_session_value(
-                pending_sessions(),
-                stable_hash(&pending.request_state),
-                session_id(arguments),
-            );
-            Ok(ToolDispatch::Pending(pending))
+        ExecutionOutcome::PendingSynthesis(pending) => {
+            protect_portable_pending(arguments, pending).map(ToolDispatch::Pending)
         }
         ExecutionOutcome::Failed(failure) | ExecutionOutcome::Blocked(failure) => {
             Ok(ToolDispatch::Failed(Box::new(failure)))
         }
     }
+}
+
+fn protect_portable_pending(
+    arguments: &Value,
+    mut pending: PendingSynthesis,
+) -> Result<PendingSynthesis, String> {
+    pending.request_state = sign_state(pending.request_state)?;
+    insert_session_value(
+        pending_sessions(),
+        stable_hash(&pending.request_state),
+        session_id(arguments),
+    );
+    Ok(pending)
 }
 
 fn legacy_resume(
@@ -601,12 +610,34 @@ fn run_frontend(
         planner: &planner,
         registry: &registry,
     };
-    let offload = step(
+    let mut offload = step(
         &Frontend::new(CapabilityIndex::builtin(&registry)),
         &runtime,
     )?;
-    let context = match &offload {
-        Offload::Executed { outcomes, .. } => Some(render_context(outcomes)),
+    let context = match &mut offload {
+        Offload::Executed { outcomes, .. } => {
+            if outcomes
+                .iter()
+                .any(|outcome| outcome.pending_synthesis.is_some())
+            {
+                let store = match checkpoint_store() {
+                    Ok(store) => store,
+                    Err(error) => return Ok(ToolDispatch::CheckpointRejected(error)),
+                };
+                for outcome in outcomes.iter_mut() {
+                    if let Some(pending) = outcome.pending_synthesis.take() {
+                        outcome.pending_synthesis = Some(match &store {
+                            Some(store) => match store.save(&session_id(arguments), pending) {
+                                Ok(pending) => pending,
+                                Err(error) => return Ok(ToolDispatch::CheckpointRejected(error)),
+                            },
+                            None => protect_portable_pending(arguments, pending)?,
+                        });
+                    }
+                }
+            }
+            Some(render_context(outcomes))
+        }
         Offload::Pass { .. } | Offload::NeedsFormulation { .. } => None,
     };
     let mut value = serde_json::to_value(offload).map_err(|e| e.to_string())?;

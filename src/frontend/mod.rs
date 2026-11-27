@@ -253,6 +253,10 @@ pub enum FrontendError {
     IntegrityMismatch,
     #[error("formulation state version {0} is not supported")]
     UnsupportedVersion(u32),
+    #[error("operation graph has no pending synthesis requests")]
+    NoPendingSynthesis,
+    #[error("synthesis continuation failed: {0}")]
+    Synthesis(#[from] crate::resumable::ResumeError),
 }
 
 /// What a host does next with a task, after any ready work has run.
@@ -261,8 +265,8 @@ pub enum FrontendError {
 pub enum Offload {
     /// Leave the task to the model.
     Pass { record: DetectionRecord },
-    /// Ready obligations ran; put [`render_context`] of `outcomes` in front of
-    /// the model.
+    /// Ready obligations made progress. Use [`render_context`] for the
+    /// evidence and answer any pending synthesis requests.
     Executed {
         outcomes: Vec<ObligationOutcome>,
         record: DetectionRecord,
@@ -283,19 +287,17 @@ pub struct Runtime<'a> {
 }
 
 impl Runtime<'_> {
-    fn advance(&self, compilation: Compilation) -> Offload {
-        match compilation {
+    fn advance(&self, compilation: Compilation) -> Result<Offload, FrontendError> {
+        Ok(match compilation {
             Compilation::Pass { record } => Offload::Pass { record },
             Compilation::Ready {
                 obligations,
                 record,
             } => Offload::Executed {
-                outcomes: execute(
-                    obligations,
-                    self.snapshot.clone(),
-                    self.planner,
-                    self.registry,
-                ),
+                outcomes: obligations
+                    .into_iter()
+                    .map(|obligation| execute::start(obligation, self))
+                    .collect::<Result<_, _>>()?,
                 record,
             },
             Compilation::NeedsFormulation {
@@ -307,7 +309,7 @@ impl Runtime<'_> {
                 state,
                 record,
             },
-        }
+        })
     }
 }
 
@@ -473,21 +475,23 @@ impl Frontend {
     ///
     /// # Errors
     ///
-    /// As [`Frontend::compile`].
+    /// As [`Frontend::compile`]. A malformed synthesis checkpoint also
+    /// returns a typed execution-state error.
     pub fn offload(
         &self,
         task: &TaskState,
         runtime: &Runtime<'_>,
     ) -> Result<Offload, FrontendError> {
         self.compile(task)
-            .map(|compilation| runtime.advance(compilation))
+            .and_then(|compilation| runtime.advance(compilation))
     }
 
     /// [`Frontend::resume`], then run the lowered work.
     ///
     /// # Errors
     ///
-    /// As [`Frontend::resume`].
+    /// As [`Frontend::resume`]. A malformed synthesis checkpoint also
+    /// returns a typed execution-state error.
     pub fn offload_resume(
         &self,
         state: &FormulationState,
@@ -495,7 +499,7 @@ impl Frontend {
         runtime: &Runtime<'_>,
     ) -> Result<Offload, FrontendError> {
         self.resume(state, emission)
-            .map(|compilation| runtime.advance(compilation))
+            .and_then(|compilation| runtime.advance(compilation))
     }
 
     /// Accept the host model's emission for a formulation request.

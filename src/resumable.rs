@@ -222,12 +222,28 @@ impl fmt::Display for ResumeError {
 
 impl std::error::Error for ResumeError {}
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReadyOrder {
+    #[default]
+    SynthesisFirst,
+    LocalFirst,
+}
+
+impl ReadyOrder {
+    fn is_synthesis_first(&self) -> bool {
+        *self == Self::SynthesisFirst
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct ResumeState {
     version: u8,
     operations: Vec<Operation>,
     snapshot: Option<GraphSnapshot>,
     config: PlannerConfig,
+    #[serde(default, skip_serializing_if = "ReadyOrder::is_synthesis_first")]
+    ready_order: ReadyOrder,
     plan: OffloadPlan,
     receipts: Vec<ExecutionReceipt>,
     resolved_inputs: BTreeMap<String, Value>,
@@ -291,6 +307,13 @@ fn decode_state(request_state: &str) -> Result<ResumeState, ResumeError> {
     Ok(state)
 }
 
+/// Snapshot already committed work without admitting any pending replies.
+pub(crate) fn pending_progress(pending: &PendingSynthesis) -> Result<ExecutionRun, ResumeError> {
+    let mut state = decode_state(&pending.request_state)?;
+    let budget = restore_budget(&mut state)?;
+    Ok(state.into_run(budget.as_ref()))
+}
+
 /// Identify the pending replies that require a schema-constrained output.
 /// Transport adapters can use this to decode their reply envelopes before resume.
 pub fn schema_constrained_synthesis_ids(
@@ -332,6 +355,24 @@ pub fn execute_until_synthesis_with(
     registry: &ExecutorRegistry,
     planner: &OperationPlanner,
 ) -> ExecutionOutcome {
+    execute_with_ready_order(
+        operations,
+        snapshot,
+        config,
+        registry,
+        planner,
+        ReadyOrder::SynthesisFirst,
+    )
+}
+
+pub(crate) fn execute_with_ready_order(
+    operations: Vec<Operation>,
+    snapshot: Option<GraphSnapshot>,
+    config: PlannerConfig,
+    registry: &ExecutorRegistry,
+    planner: &OperationPlanner,
+    ready_order: ReadyOrder,
+) -> ExecutionOutcome {
     let operations = crate::executors::with_binding_dependencies(operations);
     let plan = planner.plan(operations.clone());
     let mut ledger = OffloadLedger::default();
@@ -342,6 +383,7 @@ pub fn execute_until_synthesis_with(
         operations,
         snapshot,
         config,
+        ready_order,
         plan,
         receipts: Vec::new(),
         resolved_inputs: BTreeMap::new(),
@@ -701,8 +743,9 @@ enum ReadyOutcome {
     Blocked(Box<ExecutionFailure>),
 }
 
-/// Pend ready external model routes. If there are none, run the ready local
-/// routes and pend any external fallbacks they select.
+/// Pend ready external model routes and any fallbacks selected by local work.
+/// The frontend settles ready local siblings first so their evidence travels
+/// with the synthesis request.
 fn dispatch_ready(
     state: &mut ResumeState,
     ready: Vec<usize>,
@@ -721,17 +764,21 @@ fn dispatch_ready(
         })
         .map(|index| (index, None))
         .collect();
-    if synthesis_ready.is_empty() {
+    if synthesis_ready.is_empty() || state.ready_order == ReadyOrder::LocalFirst {
+        let local = ready
+            .into_iter()
+            .filter(|&index| !is_external_synthesis(&state.plan.steps[index]))
+            .collect();
         match run_local_ready(
             state,
-            ready,
+            local,
             receipts_by_id,
             registry,
             context,
             planner,
             budget,
         ) {
-            Ok(fallbacks) => synthesis_ready = fallbacks,
+            Ok(fallbacks) => synthesis_ready.extend(fallbacks),
             Err(failure) => return ReadyOutcome::Blocked(failure),
         }
     }

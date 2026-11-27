@@ -2039,3 +2039,70 @@ fn portable_resume_returns_structured_evidence_for_rejected_metering() {
     assert_eq!(evidence["reported_cost"]["prompt_tokens"], 100.0);
     assert!(!refused.to_string().contains("not an accepted result"));
 }
+
+#[test]
+fn frontend_frontiers_use_the_existing_signed_or_durable_mcp_resume_route() {
+    use serde_json::json;
+
+    let arguments = json!({
+        "text": "Compute the overlap and explain it.",
+        "session_id": "mixed-frontend",
+        "structured": {"operations": [
+            {"operation_id": "overlap", "kind": "set_intersection",
+             "input_key": {"left": ["x", "y"], "right": ["y"]}},
+            {"operation_id": "explain", "kind": "neural_synthesis", "dependencies": ["overlap"]}
+        ]}
+    });
+    let replies = json!([{"operation_id": "explain", "output": {"text": "y appears in both"}}]);
+    let key = Some("a frontend key of at least thirty-two bytes");
+    let temp = tempfile::tempdir().unwrap();
+    for (durable, prefix) in [(false, "offload-signed:"), (true, "offload-checkpoint:")] {
+        let call = |name, arguments| {
+            if durable {
+                checkpoint_call(temp.path(), name, arguments)
+            } else {
+                keyed_call(key, json!({"name": name, "arguments": arguments}))
+            }
+        };
+        let started = call("offload", arguments.clone());
+        assert_eq!(started["isError"], false, "{started}");
+        let outcome = &started["structuredContent"]["outcomes"][0];
+        assert_eq!(
+            outcome["evidence"][0]["value"]["intersection"],
+            json!(["y"])
+        );
+        let frontier = &outcome["pending_synthesis"];
+        assert_eq!(frontier["requests"][0]["operation_id"], "explain");
+        let state = frontier["request_state"]
+            .as_str()
+            .expect("protected continuation");
+        assert!(state.starts_with(prefix));
+        if durable {
+            let wrong_scope = call(
+                "resume_plan",
+                json!({
+                    "session_id": "different-frontend", "request_state": state, "results": replies
+                }),
+            );
+            assert_eq!(
+                wrong_scope["structuredContent"]["error"]["code"],
+                "scope_mismatch"
+            );
+        }
+        let finished = call(
+            "resume_plan",
+            json!({
+                "session_id": "mixed-frontend", "request_state": state, "results": replies
+            }),
+        );
+        assert_eq!(finished["isError"], false, "{finished}");
+        let receipts = finished["structuredContent"]["receipts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(
+            receipts[0]["receipt_hash"],
+            outcome["run"]["receipts"][0]["receipt_hash"]
+        );
+    }
+}

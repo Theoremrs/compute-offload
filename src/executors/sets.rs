@@ -3,6 +3,7 @@ use super::{
     CostEstimate, ExecutionContext, ExecutionReceipt, ExecutorKind, Operation, OperationExecutor,
     OperationKind,
 };
+use crate::contracts::EvidenceClass;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -49,11 +50,12 @@ impl OperationExecutor for SetExecutor {
             quality: if evaluated.is_ok() { 1.0 } else { 0.0 },
             ..Default::default()
         };
-        let output = match evaluated {
-            Ok(v) => serde_json::to_value(v).expect("finite exact set result"),
-            Err(e) => json!({"error":e}),
+        let (output, evidence) = match evaluated {
+            Ok(value) => (json!(value), EvidenceClass::ExactComputation),
+            Err(error) => (json!({"error":error}), EvidenceClass::Unresolved),
         };
         ExecutionReceipt::finalize_with_model(op, ExecutorKind::CpuAffordance, None, cost, output)
+            .with_evidence(vec![evidence])
             .with_unobserved_cpu()
     }
 }
