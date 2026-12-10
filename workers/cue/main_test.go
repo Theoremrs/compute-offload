@@ -3,14 +3,30 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
 )
 
 const testEngineVersion = "v0.17.1"
+
+func expectedManifest() hello {
+	return hello{
+		Type:                    "hello",
+		Protocol:                1,
+		Capability:              "structured_problem.prepare",
+		OperationVersion:        1,
+		Engine:                  "cue",
+		EngineVersion:           testEngineVersion,
+		AdapterVersion:          1,
+		MaxFields:               128,
+		MaxObservationsPerField: 32,
+	}
+}
 
 func prepareFrame(fields string) string {
 	return fmt.Sprintf("{\"type\":\"prepare\",\"request_id\":\"prepared:1\",\"fields\":%s}\n", fields)
@@ -27,7 +43,7 @@ func assess(t *testing.T, fields string) []fieldResult {
 	if err := frames.Decode(&advertised); err != nil {
 		t.Fatal(err)
 	}
-	if advertised != manifest(testEngineVersion) {
+	if advertised != expectedManifest() {
 		t.Fatalf("unexpected manifest: %+v", advertised)
 	}
 	var response result
@@ -90,6 +106,8 @@ func TestCUEDomainAndExactValues(t *testing.T) {
 			assessment{true, true, true}},
 		{"text is data", `{"id":"field:price","kind":"text","nullable":false,"observations":[{"kind":"text","value":"\" | _|_ // 日本語\u0000"}]}`,
 			assessment{true, true, true}},
+		{"max length text accepted", fmt.Sprintf(`{"id":"field:price","kind":"text","nullable":false,"observations":[{"kind":"text","value":%q}]}`, strings.Repeat("a", maxTextBytes)),
+			assessment{true, true, true}},
 		{"mismatched kind decimal for integer", `{"id":"field:price","kind":"integer","nullable":false,"observations":[{"kind":"decimal","value":"1.0"}]}`,
 			assessment{true, false, true}},
 		{"mismatched kind integer for decimal", `{"id":"field:price","kind":"decimal","nullable":false,"observations":[{"kind":"integer","value":"1"}]}`,
@@ -120,7 +138,7 @@ func TestDiscoveryExitsCleanlyWithoutRequest(t *testing.T) {
 	}
 	frames := json.NewDecoder(&output)
 	var advertised hello
-	if err := frames.Decode(&advertised); err != nil || advertised != manifest(testEngineVersion) {
+	if err := frames.Decode(&advertised); err != nil || advertised != expectedManifest() {
 		t.Fatalf("got %+v and %v", advertised, err)
 	}
 	if err := frames.Decode(new(any)); err != io.EOF {
@@ -164,8 +182,8 @@ func TestMalformedProtocolDoesNotProduceResult(t *testing.T) {
 		strings.TrimSuffix(prepareFrame("[]"), "\n"),
 		strings.Repeat(" ", (1<<20)+1) + "\n",
 		strings.TrimSuffix(prepareFrame("[]"), "\n") + "{}\n",
-		"{\"type\":\"other\",\"request_id\":\"1\",\"fields\":[]}\n",
-		"{\"type\":\"prepare\",\"request_id\":\"\",\"fields\":[]}\n",
+		"{\"type\":\"other\",\"request_id\":\"1\",\"fields\":[" + basicField + "]}\n",
+		"{\"type\":\"prepare\",\"request_id\":\"\",\"fields\":[" + basicField + "]}\n",
 		"{\"type\":\"prepare\",\"request_id\":\"" + strings.Repeat("r", 129) + "\",\"fields\":[" + basicField + "]}\n",
 		"{\"type\":\"prepare\",\"request_id\":\"1\",\"fields\":null}\n",
 		prepareFrame("[null]"),
@@ -175,11 +193,14 @@ func TestMalformedProtocolDoesNotProduceResult(t *testing.T) {
 		prepareFrame(`[{"id":"field 日本語","kind":"integer","nullable":false,"observations":[]}]`),
 		prepareFrame(`[{"id":"` + strings.Repeat("x", 129) + `","kind":"integer","nullable":false,"observations":[]}]`),
 		prepareFrame("[" + basicField + "," + basicField + "]"),
+		prepareFrame("[{\"id\":\"field:price\",\"kind\":\"float\",\"nullable\":false,\"observations\":[]}]"),
 		prepareFrame("[{\"id\":\"field:price\",\"kind\":\"integer\",\"observations\":[]}]"),
 		prepareFrame("[{\"id\":\"field:price\",\"kind\":\"integer\",\"nullable\":null,\"observations\":[]}]"),
 		prepareFrame("[{\"id\":\"field:price\",\"kind\":\"integer\",\"nullable\":false,\"observations\":null}]"),
 		prepareFrame("[{\"id\":\"field:price\",\"kind\":\"boolean\",\"nullable\":false,\"minimum\":\"0\",\"observations\":[]}]"),
 		prepareFrame("[{\"id\":\"field:price\",\"kind\":\"integer\",\"nullable\":false,\"minimum\":\"0 | _\",\"observations\":[]}]"),
+		prepareFrame("[{\"id\":\"field:price\",\"kind\":\"integer\",\"nullable\":false,\"maximum\":\"0 | _\",\"observations\":[]}]"),
+		prepareFrame("[{\"id\":\"field:price\",\"kind\":\"integer\",\"nullable\":false,\"default\":{\"kind\":\"integer\",\"value\":\"01\"},\"observations\":[]}]"),
 		prepareFrame("[" + tooMany(129, basicField) + "]"),
 		prepareFrame("[{\"id\":\"field:price\",\"kind\":\"integer\",\"nullable\":false,\"observations\":[" + tooMany(33, "{\"kind\":\"integer\",\"value\":\"1\"}") + "]}]"),
 		invalidScalar("{\"kind\":\"integer\",\"value\":\"0 | _\"}"),
@@ -237,9 +258,92 @@ func TestMaximumFieldAndObservationCounts(t *testing.T) {
 
 func TestFieldIdentityAcceptsRustGrammarAndByteLimit(t *testing.T) {
 	longID := strings.Repeat("z", 128)
-	fields := fmt.Sprintf(`[{"id":"Z._:/-","kind":"text","nullable":false,"observations":[]},{"id":%q,"kind":"integer","nullable":false,"observations":[]}]`, longID)
-	results := assess(t, fields)
-	if len(results) != 2 || results[0].ID != "Z._:/-" || results[1].ID != longID {
-		t.Fatalf("unexpected field identities: %+v", results)
+	reqID := strings.Repeat("r", 128)
+	frame := fmt.Sprintf(
+		"{\"type\":\"prepare\",\"request_id\":%q,\"fields\":[{\"id\":\"Z._:/-\",\"kind\":\"text\",\"nullable\":false,\"observations\":[]},{\"id\":%q,\"kind\":\"integer\",\"nullable\":false,\"observations\":[]}]}\n",
+		reqID,
+		longID,
+	)
+	var output bytes.Buffer
+	if err := serve(strings.NewReader(frame), &output, testEngineVersion); err != nil {
+		t.Fatal(err)
+	}
+	frames := json.NewDecoder(&output)
+	var advertised hello
+	if err := frames.Decode(&advertised); err != nil || advertised != expectedManifest() {
+		t.Fatalf("unexpected manifest: %+v (%v)", advertised, err)
+	}
+	var response result
+	if err := frames.Decode(&response); err != nil || response.RequestID != reqID {
+		t.Fatalf("unexpected response: %+v (%v)", response, err)
+	}
+	if len(response.Fields) != 2 || response.Fields[0].ID != "Z._:/-" || response.Fields[1].ID != longID {
+		t.Fatalf("unexpected field identities: %+v", response.Fields)
+	}
+}
+
+type failAfterWriter struct {
+	remaining int
+}
+
+func (w *failAfterWriter) Write(p []byte) (int, error) {
+	if len(p) > w.remaining {
+		return 0, errors.New("broken output pipe")
+	}
+	w.remaining -= len(p)
+	return len(p), nil
+}
+
+func TestRunAndBuildInfoValidation(t *testing.T) {
+	validInfo := func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{
+			Deps: []*debug.Module{
+				{Path: "example.com/other", Version: "v1.0.0"},
+				{Path: cueModule, Version: testEngineVersion},
+			},
+		}, true
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run(strings.NewReader(""), &stdout, &stderr, validInfo); code != 0 || stderr.Len() != 0 {
+		t.Fatalf("expected exit 0 with empty stderr, got code=%d stderr=%q", code, stderr.String())
+	}
+
+	stderr.Reset()
+	if code := run(strings.NewReader("\n"), io.Discard, &stderr, validInfo); code != 1 || !strings.Contains(stderr.String(), "cue worker:") {
+		t.Fatalf("expected exit 1 on malformed request, got code=%d stderr=%q", code, stderr.String())
+	}
+
+	invalidInfos := []func() (*debug.BuildInfo, bool){
+		func() (*debug.BuildInfo, bool) {
+			info, _ := validInfo()
+			return info, false
+		},
+		func() (*debug.BuildInfo, bool) {
+			return &debug.BuildInfo{Deps: []*debug.Module{{Path: "example.com/other", Version: testEngineVersion}}}, true
+		},
+		func() (*debug.BuildInfo, bool) {
+			return &debug.BuildInfo{Deps: []*debug.Module{{Path: cueModule, Version: testEngineVersion, Replace: &debug.Module{Path: "fork"}}}}, true
+		},
+		func() (*debug.BuildInfo, bool) {
+			return &debug.BuildInfo{Deps: []*debug.Module{{Path: cueModule, Version: ""}}}, true
+		},
+	}
+	for i, readInfo := range invalidInfos {
+		var out, errOut bytes.Buffer
+		if code := run(strings.NewReader(""), &out, &errOut, readInfo); code != 1 || out.Len() != 0 || !strings.Contains(errOut.String(), "missing pinned CUE build metadata") {
+			t.Fatalf("case %d: expected exit 1 without manifest output, got code=%d out=%q err=%q", i, code, out.String(), errOut.String())
+		}
+	}
+
+	// Verify output encode failure paths in serve (both manifest and result frames).
+	if err := serve(strings.NewReader(""), &failAfterWriter{remaining: 0}, testEngineVersion); err == nil {
+		t.Fatal("expected manifest encode failure")
+	}
+	var manifestBuf bytes.Buffer
+	_ = json.NewEncoder(&manifestBuf).Encode(expectedManifest())
+	req := prepareFrame(`[{"id":"field:price","kind":"boolean","nullable":false,"observations":[]}]`)
+	if err := serve(strings.NewReader(req), &failAfterWriter{remaining: manifestBuf.Len()}, testEngineVersion); err == nil {
+		t.Fatal("expected result encode failure")
 	}
 }

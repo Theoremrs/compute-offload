@@ -62,18 +62,23 @@ type fieldResult struct {
 }
 
 func main() {
-	version, err := engineVersion()
-	if err == nil {
-		err = serve(os.Stdin, os.Stdout, version)
-	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "cue worker:", err)
-		os.Exit(1)
-	}
+	os.Exit(run(os.Stdin, os.Stdout, os.Stderr, debug.ReadBuildInfo))
 }
 
-func engineVersion() (string, error) {
-	if info, ok := debug.ReadBuildInfo(); ok {
+func run(input io.Reader, output, errOut io.Writer, readInfo func() (*debug.BuildInfo, bool)) int {
+	version, err := cueVersion(readInfo())
+	if err == nil {
+		err = serve(input, output, version)
+	}
+	if err != nil {
+		fmt.Fprintln(errOut, "cue worker:", err)
+		return 1
+	}
+	return 0
+}
+
+func cueVersion(info *debug.BuildInfo, ok bool) (string, error) {
+	if ok {
 		for _, dep := range info.Deps {
 			if dep.Path == cueModule && dep.Replace == nil && dep.Version != "" {
 				return dep.Version, nil

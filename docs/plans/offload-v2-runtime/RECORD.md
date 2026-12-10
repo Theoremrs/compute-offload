@@ -314,11 +314,13 @@ observations stay in the coordinator and prevent default substitution.
 
 The Go unit suite exercises exact scalar semantics (including integers beyond
 JavaScript's safe range, 128-byte fixed-point decimals, negative zero, nullable
-contradictory bounds and kind mismatches) and malformed protocol refusal. The
-Rust and MCP suites cover input validation, manifest negotiation, stale or
-inconsistent worker replies, unavailable/unconfigured errors, and installed
-worker library/MCP parity. The `cue-profile` CI job builds and qualifies the
-locked Go worker separately from the exact-only Rust build.
+contradictory bounds and kind mismatches), build-metadata verification and
+malformed protocol refusal (99.2% statement coverage, max CRAP 9.0, 82/82
+mutants killed). The Rust and MCP suites cover input validation, manifest
+negotiation, stale or inconsistent worker replies, unavailable/unconfigured
+errors, and installed-worker library/MCP parity (max CRAP 8.0 across
+`workers::structured_problem`, 69/69 mutants killed). Both local macOS arm64
+and Linux CI (`cue-profile`, Rust 1.96.1 and stable) passed.
 
 This is the scalar slice of T21 and T22. Collections, temporal types, unit
 conversion, coupled constraints and solver handoff remain open.

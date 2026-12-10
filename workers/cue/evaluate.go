@@ -38,17 +38,11 @@ func (f field) assess(ctx *cue.Context) (assessment, error) {
 	if f.Nullable == nil || f.Observations == nil || len(f.Observations) > maxObservationsPerField {
 		return assessment{}, errors.New("expected nullable and an array of at most 32 observations")
 	}
-	expression, err := f.constraintExpression()
+	nonNullDomain, domain, err := f.compileDomain(ctx)
 	if err != nil {
 		return assessment{}, err
 	}
-	nonNullDomain := ctx.CompileString(expression)
-	domain := nonNullDomain
-	if *f.Nullable {
-		domain = ctx.CompileString("(" + expression + ") | null")
-	}
-
-	observationsValid, err := checkObservations(ctx, domain, f.Observations)
+	observed, err := unifyObservations(ctx, domain, f.Observations)
 	if err != nil {
 		return assessment{}, err
 	}
@@ -59,25 +53,37 @@ func (f field) assess(ctx *cue.Context) (assessment, error) {
 		if err != nil {
 			return assessment{}, err
 		}
-		defaultValid = domain.Unify(value).Validate(cue.Concrete(true)) == nil
+		defaultValid = domain.Unify(value).Validate() == nil
 	}
 	return assessment{
 		DomainValid:       nonNullDomain.Validate() == nil,
-		ObservationsValid: observationsValid,
+		ObservationsValid: len(f.Observations) == 0 || observed.Validate() == nil,
 		DefaultValid:      defaultValid,
 	}, nil
 }
 
-func checkObservations(ctx *cue.Context, domain cue.Value, observations []scalar) (bool, error) {
+func (f field) compileDomain(ctx *cue.Context) (cue.Value, cue.Value, error) {
+	expression, err := f.constraintExpression()
+	if err != nil {
+		return cue.Value{}, cue.Value{}, err
+	}
+	nonNull := ctx.CompileString(expression)
+	if *f.Nullable {
+		return nonNull, ctx.CompileString("(" + expression + ") | null"), nil
+	}
+	return nonNull, nonNull, nil
+}
+
+func unifyObservations(ctx *cue.Context, domain cue.Value, observations []scalar) (cue.Value, error) {
 	observed := domain
 	for _, scalar := range observations {
 		value, err := scalar.concreteValue(ctx)
 		if err != nil {
-			return false, err
+			return cue.Value{}, err
 		}
 		observed = observed.Unify(value)
 	}
-	return len(observations) == 0 || observed.Validate(cue.Concrete(true)) == nil, nil
+	return observed, nil
 }
 
 func (f field) constraintExpression() (string, error) {
