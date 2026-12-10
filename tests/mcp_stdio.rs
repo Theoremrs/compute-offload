@@ -1,7 +1,7 @@
 //! Scripted stdio session against the real offload-mcp binary (D7 acceptance,
 //! extended for the W2 compact route and the W4 ledger tap).
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::Duration;
 
@@ -10,23 +10,41 @@ use wait_timeout::ChildExt;
 
 const MCP_CHILD_TIMEOUT: Duration = Duration::from_secs(15);
 
+fn drain_pipe(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut reader) = pipe {
+            reader
+                .read_to_end(&mut bytes)
+                .expect("read offload-mcp pipe");
+        }
+        bytes
+    })
+}
+
 fn wait_with_output_bounded(mut child: Child) -> Output {
+    // Drain stdout/stderr concurrently so responses exceeding the OS pipe
+    // capacity (64 KiB on Linux) never block the child before it can exit.
+    let stdout = drain_pipe(child.stdout.take());
+    let stderr = drain_pipe(child.stderr.take());
     match child
         .wait_timeout(MCP_CHILD_TIMEOUT)
         .expect("wait for offload-mcp")
     {
-        Some(_) => child
-            .wait_with_output()
-            .expect("collect offload-mcp output"),
+        Some(status) => Output {
+            status,
+            stdout: stdout.join().expect("join offload-mcp stdout reader"),
+            stderr: stderr.join().expect("join offload-mcp stderr reader"),
+        },
         None => {
             let _ = child.kill();
-            let output = child
-                .wait_with_output()
-                .expect("reap timed-out offload-mcp");
+            let _ = child.wait();
+            let stdout = stdout.join().expect("join timed-out offload-mcp stdout");
+            let _ = stderr.join();
             panic!(
                 "offload-mcp did not exit within {:?}; stdout: {}",
                 MCP_CHILD_TIMEOUT,
-                String::from_utf8_lossy(&output.stdout)
+                String::from_utf8_lossy(&stdout)
             );
         }
     }
@@ -109,7 +127,9 @@ fn stdio_session_covers_all_tools() {
             "route_ledger",
             "validate_plan_v1",
             "offload",
-            "offload_resume"
+            "offload_resume",
+            "structured_problem_profile",
+            "prepare_structured_problem"
         ]
     );
 
@@ -901,6 +921,10 @@ fn stdio_call(checkpoint_root: Option<&std::path::Path>, params: Value) -> Value
     } else {
         command.env_remove("OFFLOAD_CHECKPOINT_DIR");
     }
+    stdio_tool_rpc(command, params)
+}
+
+fn stdio_tool_rpc(mut command: Command, params: Value) -> Value {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2105,4 +2129,171 @@ fn frontend_frontiers_use_the_existing_signed_or_durable_mcp_resume_route() {
             outcome["run"]["receipts"][0]["receipt_hash"]
         );
     }
+}
+
+fn structured_problem_fixture() -> Value {
+    serde_json::json!({
+        "version": 1,
+        "id": "library-capacity",
+        "objective": "Prepare the proposed library capacity",
+        "fields": [
+            {
+                "id": "books",
+                "kind": "integer",
+                "minimum": "1",
+                "observations": [{
+                    "basis": "observed",
+                    "value": {"kind": "integer", "value": "9007199254740993"},
+                    "sources": [{
+                        "id": "inventory",
+                        "revision": "r1",
+                        "extraction": "e1",
+                        "locator": {"kind": "whole"}
+                    }]
+                }]
+            },
+            {"id": "overflow-room", "kind": "text"},
+            {"id": "reserve", "kind": "integer", "default": {"value": {"kind": "integer", "value": "5"}}},
+            {
+                "id": "demand",
+                "kind": "integer",
+                "default": {"value": {"kind": "integer", "value": "5"}},
+                "observations": [{"basis": "uncertain", "value": {"kind": "integer", "value": "12"}}]
+            }
+        ]
+    })
+}
+
+fn structured_problem_call(
+    worker: Option<&std::path::Path>,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_offload-mcp"));
+    match worker {
+        Some(worker) => command.env("OFFLOAD_CUE_WORKER", worker),
+        None => command.env_remove("OFFLOAD_CUE_WORKER"),
+    };
+    stdio_tool_rpc(
+        command,
+        serde_json::json!({"name": name, "arguments": arguments}),
+    )
+}
+
+#[test]
+fn structured_problem_reports_unavailable_when_no_worker_is_configured() {
+    use serde_json::json;
+
+    for (name, arguments) in [
+        ("structured_problem_profile", json!({})),
+        (
+            "prepare_structured_problem",
+            json!({"problem": structured_problem_fixture()}),
+        ),
+    ] {
+        let reply = structured_problem_call(None, name, arguments);
+        assert_eq!(reply["isError"], true, "{reply}");
+        assert_eq!(
+            reply["structuredContent"],
+            json!({"status": "error", "error": {"code": "unavailable"}}),
+            "{reply}"
+        );
+    }
+}
+
+#[test]
+fn structured_problem_call_cannot_supply_a_worker_path() {
+    use serde_json::json;
+
+    let reply = structured_problem_call(
+        None,
+        "prepare_structured_problem",
+        json!({"problem": structured_problem_fixture(), "worker_path": "/usr/bin/false"}),
+    );
+    assert_eq!(reply["isError"], true, "{reply}");
+    assert!(reply["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("worker_path"));
+
+    let profile = structured_problem_call(
+        None,
+        "structured_problem_profile",
+        json!({"worker_path": "/usr/bin/false"}),
+    );
+    assert_eq!(profile["isError"], true, "{profile}");
+    assert!(profile["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("takes no arguments"));
+}
+
+#[test]
+fn structured_problem_refuses_relative_worker_env_path() {
+    use serde_json::json;
+
+    let reply = structured_problem_call(
+        Some(std::path::Path::new("compute-offload-cue-worker")),
+        "structured_problem_profile",
+        json!({}),
+    );
+    assert_eq!(reply["isError"], true, "{reply}");
+    assert_eq!(
+        reply["structuredContent"],
+        json!({
+            "status": "error",
+            "error": {"code": "transport", "detail": {"code": "invalid_command"}}
+        }),
+        "{reply}"
+    );
+}
+
+#[test]
+#[ignore = "requires the built CUE executable in OFFLOAD_CUE_WORKER"]
+fn installed_cue_profile_has_library_and_mcp_parity() {
+    use compute_offload::workers::structured_problem::{
+        discover_profile, prepare_problem, StructuredProblem,
+    };
+    use compute_offload::workers::WorkerCommand;
+    use serde_json::json;
+
+    let worker = std::path::PathBuf::from(
+        std::env::var_os("OFFLOAD_CUE_WORKER").expect("configure the CUE worker executable"),
+    );
+    let command = WorkerCommand::new(&worker);
+    let fixture = structured_problem_fixture();
+    let problem: StructuredProblem = serde_json::from_value(fixture.clone()).unwrap();
+    let manifest = discover_profile(Some(&command)).unwrap();
+    let preparation = prepare_problem(&problem, Some(&command)).unwrap();
+
+    let advertised =
+        structured_problem_call(Some(&worker), "structured_problem_profile", json!({}));
+    assert_eq!(advertised["isError"], false, "{advertised}");
+    assert_eq!(
+        advertised["structuredContent"],
+        json!({"status": "available", "manifest": manifest}),
+        "{advertised}"
+    );
+    let reply = structured_problem_call(
+        Some(&worker),
+        "prepare_structured_problem",
+        json!({"problem": fixture}),
+    );
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert_eq!(
+        reply["structuredContent"],
+        json!({"status": "prepared", "preparation": preparation}),
+        "{reply}"
+    );
+    let fields = &reply["structuredContent"]["preparation"]["fields"];
+    assert_eq!(fields[0]["state"], "observed");
+    assert_eq!(
+        fields[0]["value"],
+        json!({"kind": "integer", "value": "9007199254740993"})
+    );
+    assert_eq!(fields[1]["state"], "missing");
+    assert_eq!(fields[2]["state"], "defaulted");
+    assert_eq!(fields[2]["value"], json!({"kind": "integer", "value": "5"}));
+    assert_eq!(fields[3]["state"], "uncertain");
+    assert!(fields[3]["value"].is_null());
 }

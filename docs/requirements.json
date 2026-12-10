@@ -1888,13 +1888,23 @@
         "CO-OWN-02"
       ],
       "status": "partial",
-      "implementation": ["src/contracts/model.rs", "src/executors/sygus.rs", "bins/offload-mcp.rs"],
+      "implementation": [
+        "src/contracts/model.rs",
+        "src/executors/sygus.rs",
+        "bins/offload-mcp.rs",
+        "src/workers/structured_problem.rs",
+        "workers/cue/"
+      ],
       "acceptance_tests": [
         "tests/planner_contracts.rs::independent_host_registers_an_operator_and_reopens_a_neutral_plan",
-        "tests/w9_unary_synthesis.rs::mcp_execute_plan_runs_the_same_profiles_as_the_library_route"
+        "tests/w9_unary_synthesis.rs::mcp_execute_plan_runs_the_same_profiles_as_the_library_route",
+        "tests/mcp_stdio.rs::installed_cue_profile_has_library_and_mcp_parity"
       ],
-      "evidence": [{"class": "real_native_backend_integration", "path": "docs/plans/w9-synthesis/RECORD.md"}],
-      "remaining": "A registered standalone host can reopen a neutral plan and the unary cvc5 problem runs through both Rust and MCP without a backend SDK object in the request. Independent deployment and wider problem/profile parity remain open.",
+      "evidence": [
+        {"class": "real_native_backend_integration", "path": "docs/plans/w9-synthesis/RECORD.md"},
+        {"class": "real_native_backend_integration", "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"}
+      ],
+      "remaining": "A registered standalone host can reopen a neutral plan, unary cvc5 synthesis runs through Rust and MCP, and the scalar structured-problem profile accepts equivalent typed requests through Rust and MCP behind the Go/CUE worker. Independent deployment and wider problem/profile parity remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T21",
@@ -1912,16 +1922,27 @@
         "CO-DATA-02"
       ],
       "status": "partial",
-      "implementation": ["src/record.rs"],
+      "implementation": [
+        "src/record.rs",
+        "src/workers/structured_problem.rs",
+        "workers/cue/"
+      ],
       "acceptance_tests": [
         "tests/record.rs::a_revised_declaration_or_statement_changes_the_interpretation_revision",
-        "tests/record.rs::a_conflicting_observation_is_reported_against_the_conjunct_it_breaks"
+        "tests/record.rs::a_conflicting_observation_is_reported_against_the_conjunct_it_breaks",
+        "tests/structured_problem.rs::real_cue_preserves_exact_values_and_evidence_in_partial_interpretations"
       ],
-      "evidence": [{
-        "class": "real_native_backend_integration",
-        "path": "docs/plans/offload-v2-runtime/RECORD.md#typed-cue-record-preparation"
-      }],
-      "remaining": "The typed record profile binds declarations and source-labelled observations to an emitted, revisioned interpretation. General objective and unit contracts, corpus-resolved locators, and planner integration remain open.",
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#typed-cue-record-preparation"
+        },
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"
+        }
+      ],
+      "remaining": "The typed record profile and scalar structured-problem profile bind objectives, assumptions, domains, units and source references to versioned interpretations. Coupled constraints, entity interpretation and solver handoff remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T22",
@@ -1939,16 +1960,27 @@
         "CO-CAP-02"
       ],
       "status": "partial",
-      "implementation": ["src/record.rs"],
+      "implementation": [
+        "src/record.rs",
+        "src/workers/structured_problem.rs",
+        "workers/cue/"
+      ],
       "acceptance_tests": [
         "tests/record.rs::stated_alternatives_are_never_collapsed_even_when_the_engine_prints_one",
-        "tests/record.rs::a_singleton_domain_does_not_supply_a_missing_observation"
+        "tests/record.rs::a_singleton_domain_does_not_supply_a_missing_observation",
+        "tests/structured_problem.rs::real_cue_preserves_exact_values_and_evidence_in_partial_interpretations"
       ],
-      "evidence": [{
-        "class": "real_native_backend_integration",
-        "path": "docs/plans/offload-v2-runtime/RECORD.md#typed-cue-record-preparation"
-      }],
-      "remaining": "The bounded CUE record profile distinguishes stated, missing, defaulted, conflicting, absent and uncertain values. General preparation, entity alternatives and runtime integration remain open.",
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#typed-cue-record-preparation"
+        },
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"
+        }
+      ],
+      "remaining": "The bounded CUE record and structured-problem profiles distinguish observed, defaulted, missing, uncertain and conflicting values. Nested and coupled interpretations, entity alternatives and solver handoff remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T22",
@@ -1966,13 +1998,26 @@
         "CO-OWN-03"
       ],
       "status": "partial",
-      "implementation": ["src/capabilities.rs"],
-      "acceptance_tests": ["tests/capabilities.rs"],
-      "evidence": [{
-        "class": "local_runtime_tests",
-        "path": "docs/plans/offload-v2-runtime/RECORD.md#mathematical-capability-report"
-      }],
-      "remaining": "The Rust report separates built-in profiles, missing features and observed registrations, with published CP and temporal limits. Versioned deployment negotiation and backend/theory qualification before dispatch remain open.",
+      "implementation": [
+        "src/capabilities.rs",
+        "src/workers/structured_problem.rs",
+        "workers/cue/"
+      ],
+      "acceptance_tests": [
+        "tests/capabilities.rs",
+        "tests/mcp_stdio.rs::installed_cue_profile_has_library_and_mcp_parity"
+      ],
+      "evidence": [
+        {
+          "class": "local_runtime_tests",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#mathematical-capability-report"
+        },
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"
+        }
+      ],
+      "remaining": "The Rust report separates built-in profiles, missing features and observed registrations, and the optional scalar structured-problem profile advertises its negotiated manifest and size limits over Rust and MCP. Discovery of the remaining solver and worker profiles remains open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T21",
@@ -1992,21 +2037,28 @@
       ],
       "status": "partial",
       "implementation": [
-        "src/numeric.rs"
+        "src/numeric.rs",
+        "src/workers/structured_problem.rs",
+        "workers/cue/"
       ],
       "acceptance_tests": [
         "tests/numerical_profile.rs::incompatible_units_are_refused_before_any_value_is_reported",
         "tests/numerical_profile.rs::rounding_rules_hold_as_properties_over_the_admitted_domain",
         "tests/numerical_profile.rs::problem_identity_tracks_the_declared_semantics",
-        "tests/numerical_profile.rs::declared_limits_are_refused_at_the_boundary"
+        "tests/numerical_profile.rs::declared_limits_are_refused_at_the_boundary",
+        "tests/structured_problem.rs::real_cue_preserves_exact_values_and_evidence_in_partial_interpretations"
       ],
       "evidence": [
         {
           "class": "local_runtime_tests",
           "path": "docs/plans/w12-numeric/RECORD.md"
+        },
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"
         }
       ],
-      "remaining": "The standalone exact unit profile preserves declared rational and bounded decimal semantics. Symbolic, floating, interval, and common runtime profiles remain open.",
+      "remaining": "The standalone exact unit profile preserves declared rational and bounded decimal semantics, and the scalar structured-problem profile preserves exact integer and fixed-point decimal spellings with unit metadata. Unit conversion, symbolic, floating, interval and common runtime profiles remain open.",
       "next_gate": "Wire exact unit calculation into the common capability registry and qualify additional representations separately.",
       "acceptance_cases": [
         "T22",
@@ -2796,19 +2848,28 @@
       "status": "partial",
       "implementation": [
         "src/workers.rs",
-        "spec/SPEC-SEMANTIC-WORKER-v1.md"
+        "spec/SPEC-SEMANTIC-WORKER-v1.md",
+        "src/workers/structured_problem.rs",
+        "workers/cue/",
+        "spec/SPEC-STRUCTURED-PROBLEM-v1.md"
       ],
       "acceptance_tests": [
         "tests/semantic_workers.rs::qualifies_the_manifest_and_prices_host_mapped_tokens",
-        "tests/semantic_workers.rs::refuses_a_map_on_a_filter_only_worker_before_any_expenditure"
+        "tests/semantic_workers.rs::refuses_a_map_on_a_filter_only_worker_before_any_expenditure",
+        "tests/structured_problem.rs::manifest_negotiation_and_reply_identity_are_mandatory",
+        "tests/structured_problem.rs::real_cue_preserves_exact_values_and_evidence_in_partial_interpretations"
       ],
       "evidence": [
         {
           "class": "local_runtime_tests",
           "path": "docs/plans/offload-v2-runtime/RECORD.md#semantic-workers"
+        },
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"
         }
       ],
-      "remaining": "Semantic workers negotiate protocol, installed backend revision, requested filter or map operator and model count before inference. Wider engine contracts, types and platform qualification remain open.",
+      "remaining": "Semantic workers and the CUE structured-problem worker negotiate protocol, installed backend revision, supported operation versions and profile limits before work runs. Wider engine contracts, types and platform qualification remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T21",
@@ -2826,13 +2887,22 @@
         "CO-IR-01"
       ],
       "status": "partial",
-      "implementation": ["src/numeric.rs", "src/contracts/result.rs"],
+      "implementation": [
+        "src/numeric.rs",
+        "src/contracts/result.rs",
+        "src/workers/structured_problem.rs",
+        "workers/cue/"
+      ],
       "acceptance_tests": [
         "tests/polyglot_values.rs::a_python_host_checks_exact_values_and_authors_a_neutral_result",
-        "tests/polyglot_value_host.py"
+        "tests/polyglot_value_host.py",
+        "tests/structured_problem.rs::real_cue_preserves_exact_values_and_evidence_in_partial_interpretations"
       ],
-      "evidence": [{"class": "fixture_contract", "path": "docs/plans/w12-numeric/RECORD.md#cross-language-value-fixture"}],
-      "remaining": "A separate Python host checks exact numeric text and fixed-scale reports, then authors neutral results that preserve null, omission, false, zero, empty collections and Unicode. Temporal values, non-finite representations, ordering/ties and engine-wide conformance remain open.",
+      "evidence": [
+        {"class": "fixture_contract", "path": "docs/plans/w12-numeric/RECORD.md#cross-language-value-fixture"},
+        {"class": "real_native_backend_integration", "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"}
+      ],
+      "remaining": "Separate Python and Go/CUE adapters preserve exact integers beyond JavaScript's safe range, decimal scale, Unicode and null/missing/false/zero. Collections, temporal values, non-finite representations, ordering/ties and engine-wide conformance remain open.",
       "next_gate": "W8 acceptance in docs/architecture.md",
       "acceptance_cases": [
         "T21",
@@ -3937,11 +4007,17 @@
       "acceptance_cases": [
         "T22"
       ],
-      "next_gate": "Qualify additional CUE problem shapes and host integration beyond bounded record preparation.",
-      "evidence": [{
-        "class": "real_native_backend_integration",
-        "path": "docs/plans/offload-v2-runtime/RECORD.md#typed-cue-record-preparation"
-      }]
+      "next_gate": "Extend the qualified CLI record and Go/CUE scalar profiles to coupled constraints, collections, temporal values, unit conversion and solver handoff.",
+      "evidence": [
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#typed-cue-record-preparation"
+        },
+        {
+          "class": "real_native_backend_integration",
+          "path": "docs/plans/offload-v2-runtime/RECORD.md#cue-structured-problem-preparation"
+        }
+      ]
     },
     "predicates_and_json": {
       "title": "Portable predicates and JSON transformation",

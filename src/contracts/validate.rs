@@ -265,7 +265,7 @@ fn validate_relations(
     Ok(())
 }
 
-pub(super) fn validate_source(source: &SourceRef) -> Result<(), ContractError> {
+pub(crate) fn validate_source(source: &SourceRef) -> Result<(), ContractError> {
     let valid = match source.locator {
         SourceLocator::Bytes { start, end } => start < end,
         SourceLocator::Cells {
