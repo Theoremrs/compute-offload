@@ -1,7 +1,7 @@
 //! Scripted stdio session against the real offload-mcp binary (D7 acceptance,
 //! extended for the W2 compact route and the W4 ledger tap).
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::Duration;
 
@@ -10,23 +10,41 @@ use wait_timeout::ChildExt;
 
 const MCP_CHILD_TIMEOUT: Duration = Duration::from_secs(15);
 
+fn drain_pipe(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut reader) = pipe {
+            reader
+                .read_to_end(&mut bytes)
+                .expect("read offload-mcp pipe");
+        }
+        bytes
+    })
+}
+
 fn wait_with_output_bounded(mut child: Child) -> Output {
+    // Drain stdout/stderr concurrently so responses exceeding the OS pipe
+    // capacity (64 KiB on Linux) never block the child before it can exit.
+    let stdout = drain_pipe(child.stdout.take());
+    let stderr = drain_pipe(child.stderr.take());
     match child
         .wait_timeout(MCP_CHILD_TIMEOUT)
         .expect("wait for offload-mcp")
     {
-        Some(_) => child
-            .wait_with_output()
-            .expect("collect offload-mcp output"),
+        Some(status) => Output {
+            status,
+            stdout: stdout.join().expect("join offload-mcp stdout reader"),
+            stderr: stderr.join().expect("join offload-mcp stderr reader"),
+        },
         None => {
             let _ = child.kill();
-            let output = child
-                .wait_with_output()
-                .expect("reap timed-out offload-mcp");
+            let _ = child.wait();
+            let stdout = stdout.join().expect("join timed-out offload-mcp stdout");
+            let _ = stderr.join();
             panic!(
                 "offload-mcp did not exit within {:?}; stdout: {}",
                 MCP_CHILD_TIMEOUT,
-                String::from_utf8_lossy(&output.stdout)
+                String::from_utf8_lossy(&stdout)
             );
         }
     }
