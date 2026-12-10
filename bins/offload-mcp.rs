@@ -40,6 +40,10 @@ use compute_offload::resumable::{
     execute_until_synthesis_with, resume_plan_with, schema_constrained_synthesis_ids,
     ExecutionFailure, ExecutionOutcome, PendingSynthesis, ResumeError, SynthesisResult,
 };
+use compute_offload::workers::structured_problem::{
+    discover_profile, prepare_problem, PreparationError, StructuredProblem,
+};
+use compute_offload::workers::WorkerCommand;
 use compute_offload::{
     plan_from_json, CalibrationSample, OffloadLedger, Operation, OperationPlanner, PlannerConfig,
     DEFAULT_FACT_TOKEN_BUDGET,
@@ -50,6 +54,7 @@ const LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
 const MRTR_PROTOCOL_VERSION: &str = "2026-07-28";
 const MAX_SESSION_RECORDS: usize = 256;
 const CHECKPOINT_DIR_ENV: &str = "OFFLOAD_CHECKPOINT_DIR";
+const CUE_WORKER_ENV: &str = "OFFLOAD_CUE_WORKER";
 static SESSION_TICK: AtomicU64 = AtomicU64::new(1);
 
 fn checkpoint_store() -> Result<Option<&'static FileCheckpointStore>, CheckpointError> {
@@ -356,6 +361,12 @@ fn context_from_receipts(run: &ExecutionRun) -> ResolvedContext {
     )
 }
 
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrepareProblemArguments {
+    problem: StructuredProblem,
+}
+
 fn tool_definitions() -> Value {
     let mut definitions = json!({
         "tools": [
@@ -433,6 +444,16 @@ fn tool_definitions() -> Value {
                     "state": { "type": "object" }, "emission": { "type": "object" }, "snapshot": { "type": "object" },
                     "session_id": { "type": "string" }
                 }, "required": ["state", "emission"] }
+            },
+            {
+                "name": "structured_problem_profile",
+                "description": "Discover the installed structured problem worker, contract version and profile limits.",
+                "inputSchema": { "type": "object", "additionalProperties": false }
+            },
+            {
+                "name": "prepare_structured_problem",
+                "description": "Check a versioned structured problem against its field constraints. Returns source observations, defaults, unresolved fields and conflicts.",
+                "inputSchema": schemars::schema_for!(PrepareProblemArguments)
             }
         ]
     });
@@ -476,6 +497,7 @@ enum ToolDispatch {
     Failed(Box<ExecutionFailure>),
     CheckpointRejected(CheckpointError),
     ResumeRejected(ResumeError),
+    PreparationRejected(PreparationError),
 }
 
 fn complete<T: serde::Serialize>(value: T) -> Result<ToolDispatch, String> {
@@ -573,6 +595,8 @@ fn call_routing_tool(name: &str, arguments: &Value) -> Result<ToolDispatch, Stri
         "route_operation" => tool_route_operation(arguments),
         "offload" => tool_offload(arguments),
         "offload_resume" => tool_offload_resume(arguments),
+        "structured_problem_profile" => tool_structured_problem_profile(arguments),
+        "prepare_structured_problem" => tool_prepare_structured_problem(arguments),
         "route_ledger" => Ok(ToolDispatch::Complete(
             json!({ "entries": route_ledger().lock().unwrap().clone() }),
         )),
@@ -669,6 +693,51 @@ fn tool_offload_resume(arguments: &Value) -> Result<ToolDispatch, String> {
 fn tool_validate_plan_v1(arguments: &Value) -> Result<ToolDispatch, String> {
     let bytes = serde_json::to_vec(arguments).map_err(|error| error.to_string())?;
     complete(compute_offload::contracts::inspect_json(&bytes))
+}
+
+fn cue_worker_command() -> Option<WorkerCommand> {
+    std::env::var_os(CUE_WORKER_ENV).map(WorkerCommand::new)
+}
+
+fn tool_structured_problem_profile(arguments: &Value) -> Result<ToolDispatch, String> {
+    if !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Err("structured_problem_profile takes no arguments".to_string());
+    }
+    match discover_profile(cue_worker_command().as_ref()) {
+        Ok(manifest) => complete(json!({"status": "available", "manifest": manifest})),
+        Err(error) => Ok(ToolDispatch::PreparationRejected(error)),
+    }
+}
+
+fn tool_prepare_structured_problem(arguments: &Value) -> Result<ToolDispatch, String> {
+    if let Some(version) = unsupported_problem_version(arguments)? {
+        return Ok(ToolDispatch::PreparationRejected(
+            PreparationError::UnsupportedVersion(version),
+        ));
+    }
+    let arguments: PrepareProblemArguments =
+        serde_json::from_value(arguments.clone()).map_err(|error| error.to_string())?;
+    match prepare_problem(&arguments.problem, cue_worker_command().as_ref()) {
+        Ok(preparation) => complete(json!({"status": "prepared", "preparation": preparation})),
+        Err(error) => Ok(ToolDispatch::PreparationRejected(error)),
+    }
+}
+
+/// Check top-level wrapper keys and detect unsupported problem versions before
+/// `deny_unknown_fields` deserialization, matching `validate_plan_v1` semantics.
+fn unsupported_problem_version(arguments: &Value) -> Result<Option<u16>, String> {
+    let Some(object) = arguments.as_object() else {
+        return Ok(None);
+    };
+    if let Some(unknown) = object.keys().find(|key| key.as_str() != "problem") {
+        return Err(format!("unknown field `{unknown}`, expected `problem`"));
+    }
+    let version = object
+        .get("problem")
+        .and_then(|problem| problem.get("version"))
+        .and_then(Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok());
+    Ok(version.filter(|&value| value != 1))
 }
 
 fn tool_decompose_and_plan(arguments: &Value) -> Result<ToolDispatch, String> {
@@ -1367,41 +1436,7 @@ pub fn handle_request(request: &Value) -> Option<Value> {
             } else {
                 call_tool(name, &arguments)
             };
-            match dispatch {
-                Ok(ToolDispatch::Complete(structured)) => Ok(wrap_complete_tool_result(structured)),
-                Ok(ToolDispatch::Pending(pending))
-                    if protocol_is_mrtr(&request_protocol(&params)) =>
-                {
-                    Ok(input_required_result(pending))
-                }
-                Ok(ToolDispatch::Pending(pending)) => {
-                    Ok(wrap_complete_tool_result(pending_fallback(pending)))
-                }
-                Ok(ToolDispatch::Failed(failure)) => {
-                    let structured =
-                        serde_json::to_value(failure).expect("execution failure serializes");
-                    Ok(json!({
-                        "content": [{ "type": "text", "text": structured.to_string() }],
-                        "structuredContent": structured,
-                        "isError": true
-                    }))
-                }
-                Ok(ToolDispatch::CheckpointRejected(error)) => Ok(json!({
-                    "content": [{ "type": "text", "text": error.to_string() }],
-                    "structuredContent": { "error": error },
-                    "isError": true
-                })),
-                Ok(ToolDispatch::ResumeRejected(error)) => Ok(json!({
-                    "content": [{ "type": "text", "text": error.to_string() }],
-                    "structuredContent": { "error": error },
-                    "isError": true
-                })),
-                // A tool-level failure is a successful call with isError set.
-                Err(message) => Ok(json!({
-                    "content": [{ "type": "text", "text": message }],
-                    "isError": true
-                })),
-            }
+            Ok(dispatch_tool_response(dispatch, &params))
         }
         other => Err((-32601, format!("method not found: {other}"))),
     };
@@ -1412,6 +1447,44 @@ pub fn handle_request(request: &Value) -> Option<Value> {
             json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
         }
     })
+}
+
+fn dispatch_tool_response(dispatch: Result<ToolDispatch, String>, params: &Value) -> Value {
+    match dispatch {
+        Ok(ToolDispatch::Complete(structured)) => wrap_complete_tool_result(structured),
+        Ok(ToolDispatch::Pending(pending)) if protocol_is_mrtr(&request_protocol(params)) => {
+            input_required_result(pending)
+        }
+        Ok(ToolDispatch::Pending(pending)) => wrap_complete_tool_result(pending_fallback(pending)),
+        Ok(ToolDispatch::Failed(failure)) => {
+            let structured = serde_json::to_value(failure).expect("execution failure serializes");
+            json!({
+                "content": [{ "type": "text", "text": structured.to_string() }],
+                "structuredContent": structured,
+                "isError": true
+            })
+        }
+        Ok(ToolDispatch::CheckpointRejected(error)) => json!({
+            "content": [{ "type": "text", "text": error.to_string() }],
+            "structuredContent": { "error": error },
+            "isError": true
+        }),
+        Ok(ToolDispatch::ResumeRejected(error)) => json!({
+            "content": [{ "type": "text", "text": error.to_string() }],
+            "structuredContent": { "error": error },
+            "isError": true
+        }),
+        Ok(ToolDispatch::PreparationRejected(error)) => json!({
+            "content": [{ "type": "text", "text": error.to_string() }],
+            "structuredContent": { "status": "error", "error": error },
+            "isError": true
+        }),
+        // A tool-level failure is a successful call with isError set.
+        Err(message) => json!({
+            "content": [{ "type": "text", "text": message }],
+            "isError": true
+        }),
+    }
 }
 
 fn main() -> io::Result<()> {
@@ -1471,7 +1544,9 @@ mod tests {
                 "route_ledger",
                 "validate_plan_v1",
                 "offload",
-                "offload_resume"
+                "offload_resume",
+                "structured_problem_profile",
+                "prepare_structured_problem"
             ]
         );
         let ledger = list["result"]["tools"]
@@ -1482,6 +1557,53 @@ mod tests {
             .unwrap();
         assert!(ledger["inputSchema"]["properties"]["session_id"].is_object());
         assert!(ledger["inputSchema"].get("required").is_none());
+        let profile = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "structured_problem_profile")
+            .unwrap();
+        assert_eq!(profile["inputSchema"]["additionalProperties"], false);
+        let prepare = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "prepare_structured_problem")
+            .unwrap();
+        assert_eq!(prepare["inputSchema"]["required"], json!(["problem"]));
+        assert!(prepare["inputSchema"]["$defs"]["StructuredProblem"].is_object());
+        assert_eq!(prepare["inputSchema"]["additionalProperties"], false);
+    }
+
+    #[test]
+    fn structured_problem_profile_rejects_extra_arguments() {
+        let response = call(
+            3,
+            "structured_problem_profile",
+            json!({"worker": "/bin/sh"}),
+        );
+        assert_eq!(response["result"]["isError"], true);
+        assert!(response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("takes no arguments"));
+    }
+
+    #[test]
+    fn prepare_structured_problem_reports_unsupported_version_before_unknown_fields() {
+        let response = call(
+            4,
+            "prepare_structured_problem",
+            json!({"problem": {"version": 2, "future_field": true}}),
+        );
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(
+            response["result"]["structuredContent"],
+            json!({
+                "status": "error",
+                "error": {"code": "unsupported_version", "detail": 2}
+            })
+        );
     }
 
     #[test]
