@@ -302,6 +302,14 @@ run the same key. With neither variable set, the token is unsigned as before. A 
 projected message while being handed the unchanged v0 string, so opting in
 protects a later transport upgrade.
 
+## Structured problem preparation
+
+The optional [CUE profile](spec/SPEC-STRUCTURED-PROBLEM-v1.md) checks scalar
+domains and source observations through the Rust library and MCP. It reports
+missing inputs, uncertainty, explicit defaults and conflicts while retaining
+the interpretation and source references. Build the worker separately and
+set `OFFLOAD_CUE_WORKER` when launching the MCP server.
+
 ## Semantic workers
 
 The public Rust `workers::execute_semantic_filter` entry point runs text

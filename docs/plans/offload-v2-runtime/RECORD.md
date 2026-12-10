@@ -295,3 +295,30 @@ not run caller-supplied CUE, check factual truth, encode optimization objectives
 or provide an MCP operation. The host chooses a trusted executable. The
 evaluation subprocess and output collection have a wall deadline and bounded
 pipe reads, not OS sandbox or hard memory isolation.
+
+## CUE structured problem preparation
+
+The optional [scalar preparation profile](../../../spec/SPEC-STRUCTURED-PROBLEM-v1.md)
+runs a separately locked Go/CUE (`cuelang.org/go v0.17.1`) worker behind the
+versioned Rust contract (`workers::structured_problem`) and its stdio MCP
+projection (`structured_problem_profile`, `prepare_structured_problem`),
+complementing the host CLI single-record profile (`record::prepare`) without
+replacing it or hooking into the automatic semantic frontend.
+
+The Rust and MCP entry points negotiate the worker manifest before sending
+scalar data and correlate returned field assessments against the admitted
+interpretation digest and field order. Interpretation revisions retain
+objectives, assumptions, domains, units and source references. CUE checks exact
+scalar domains, observed values and declared defaults, while uncertain
+observations stay in the coordinator and prevent default substitution.
+
+The Go unit suite exercises exact scalar semantics (including integers beyond
+JavaScript's safe range, 128-byte fixed-point decimals, negative zero, nullable
+contradictory bounds and kind mismatches) and malformed protocol refusal. The
+Rust and MCP suites cover input validation, manifest negotiation, stale or
+inconsistent worker replies, unavailable/unconfigured errors, and installed
+worker library/MCP parity. The `cue-profile` CI job builds and qualifies the
+locked Go worker separately from the exact-only Rust build.
+
+This is the scalar slice of T21 and T22. Collections, temporal types, unit
+conversion, coupled constraints and solver handoff remain open.
